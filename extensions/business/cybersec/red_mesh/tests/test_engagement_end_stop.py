@@ -384,6 +384,50 @@ class TestContinuousJobHoldsItsNextPassWhileSuspended(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0]["meta"], {"operation": "new_pass", "reason": reason, "pass_nr": 1})
 
+  def test_a_new_hold_reason_gets_its_own_timeline_entry(self):
+    owner = self.held()
+    for now, reason in ((100, "engagement_suspended"), (161, "contract_not_yet_effective"),
+                        (222, "contract_not_yet_effective"), (283, "engagement_suspended")):
+      owner.now, owner.new_pass_denial = now, reason
+      maybe_finalize_pass(owner)
+    self.assertEqual([event["meta"]["reason"] for event in owner.job["timeline"] if event["type"] == "execution_denied"],
+                     ["engagement_suspended", "contract_not_yet_effective"])
+
+  def test_a_soft_stop_of_a_held_job_ends_it_after_its_last_pass(self):
+    held = {"engagement_suspended": {}, None: {"PRIVATE_KEY": "0x" + "11" * 32}}  # None: held by the missing registry
+    for denial, attestation in held.items():
+      with self.subTest(denial=denial):
+        owner = self.held()
+        owner.new_pass_denial, owner.cfg_attestation = denial, attestation
+        owner.job["pass_reports"] = [{"pass_nr": 1, "report_cid": "pass-report", "risk_score": 0}]
+        maybe_finalize_pass(owner)
+        self.assertEqual(owner.job["job_status"], "RUNNING")
+        owner.job["job_status"] = "SCHEDULED_FOR_STOP"
+        owner.now = 161
+        maybe_finalize_pass(owner)
+        self.assertEqual((owner.job["job_status"], owner.job["job_pass"]), ("STOPPED", 1))
+        self.assertEqual(owner.job["stop_info"]["reason"], "soft_stop")
+        self.assertIsNone(owner.job["next_pass_at"])
+        self.assertEqual(len(owner.archives), 1)
+        if denial is None:
+          self.assertEqual([i["key"] for i in owner.job["anchor_intents"]], ["completed:1"])
+
+  def test_a_soft_stop_of_a_held_job_reads_100_percent_only_after_a_completed_pass(self):
+    aborted = {"aborted": True, "abort_reason": "unreachable", "abort_phase": "scan", "abort_reason_class": "host_failed"}
+    for name, report, progress in (("completed", {"pass_nr": 2}, 100.0), ("aborted", {"pass_nr": 2, **aborted}, None),
+                                   ("unreadable", None, None)):
+      with self.subTest(last_pass=name):
+        owner = self.held()
+        owner.r1fs.values["last-pass"] = report
+        owner.job.update(job_pass=2, job_status="SCHEDULED_FOR_STOP",
+                         pass_reports=[{"pass_nr": 2, "report_cid": "last-pass", "risk_score": 0}])
+        maybe_finalize_pass(owner)
+        self.assertEqual(owner.job["job_status"], "STOPPED")
+        self.assertEqual(owner.job["stop_info"]["progress"], progress)
+        completed = next(e for e in owner.job["timeline"] if e["type"] == "scan_completed")
+        self.assertEqual((completed.get("meta") or {}).get("aborted", False), name == "aborted")
+        self.assertNotIn("pass_aborted", [e["type"] for e in owner.job["timeline"]])  # announced when the pass ended
+
   def test_a_held_pass_is_rechecked_at_most_once_a_minute_and_written_once(self):
     owner = self.held()
     for now in (100, 130, 159, 161):
@@ -429,6 +473,21 @@ class TestContinuousJobStopsBeforeTheNextPassOnNodeIpDrift(unittest.TestCase):
     self.assertEqual((owner.job["stop_info"]["reason"], owner.job["stop_info"]["actor"]), ("ip_changed", "system"))
     self.assertIn(("continuous_stopped_node_ip_changed", {"job_id": "job-1", "reason": "ip_changed", "pass_nr": 1}),
                   owner.audit)
+
+
+class TestContinuousJobStopsBeforeTheNextPassOfAReplacedEngagement(unittest.TestCase):
+  def test_the_next_pass_is_not_started_and_the_job_is_stopped_not_held(self):
+    owner = SuspendedOwner()
+    owner.new_pass_denial = "engagement_replaced"
+    owner.job["next_pass_at"] = 50
+    maybe_finalize_pass(owner)
+    self.assertEqual((owner.job["job_status"], owner.job["job_pass"]), ("STOPPED", 1))
+    self.assertEqual([event["meta"] for event in owner.job["timeline"] if event["type"] == "stopped"],
+                     [{"reason": "engagement_replaced"}])
+    self.assertEqual((owner.job["stop_info"]["reason"], owner.job["stop_info"]["actor"]),
+                     ("engagement_replaced", "system"))
+    self.assertIn(("continuous_stopped_engagement_replaced",
+                   {"job_id": "job-1", "reason": "engagement_replaced", "pass_nr": 1}), owner.audit)
 
 
 class TestPluginHoldsOnlyANewPass(unittest.TestCase):

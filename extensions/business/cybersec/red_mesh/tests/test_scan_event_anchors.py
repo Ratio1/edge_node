@@ -8,6 +8,8 @@ import tempfile
 import threading
 import time
 import unittest
+from copy import deepcopy
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from .conftest import mock_plugin_modules  # noqa: F401  (installs the plugin stubs)
@@ -19,7 +21,7 @@ from extensions.business.cybersec.red_mesh.attestation_v2 import scan_events
 from extensions.business.cybersec.red_mesh.attestation_v2.log import attestation_log
 from extensions.business.cybersec.red_mesh.attestation_v2.outbox import drain
 from extensions.business.cybersec.red_mesh.attestation_v2.registry import RegistrySink
-from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
+from extensions.business.cybersec.red_mesh.repositories import ArtifactRepository, JobStateRepository
 from extensions.business.cybersec.red_mesh.services import control, finalization, launch_api
 
 BINDING = test_api._bound_context(candidates=("0xai_node1",)).build_binding("0xai_node1", ["0xai_node1"]).to_dict()
@@ -772,14 +774,6 @@ class TestScanEventWiring(unittest.TestCase):
     body = _full_body(owner, rows[0], job["execution_binding"]["tenant_id"])["payload"]
     self.assertEqual((body["scan_type"], body["engagement_hash"]), ("webapp", "e" * 64))
 
-  def test_launch_succeeds_when_recording_the_intent_fails(self):
-    harness = test_api.TestPhase1ConfigCID()
-    plugin = harness._build_mock_plugin(job_id="job-anchor-down")
-    with patch.object(scan_events, "_tenant_id", side_effect=RuntimeError("binding broke")):
-      result = harness._launch_network(plugin)
-    self.assertNotIn("error", result)
-    self.assertNotIn("anchor_intents", result["job_specs"])
-
   def test_stop_records_a_hard_and_a_soft_intent_and_survives_a_recorder_failure(self):
     harness = test_api.TestPhase2PassFinalization()
     for run_mode, stop_type in (("SINGLEPASS", "HARD"), ("CONTINUOUS_MONITORING", "SOFT")):
@@ -811,6 +805,218 @@ class TestScanEventWiring(unittest.TestCase):
         self.assertEqual(job_specs["job_status"], "FINALIZED")
         if expected:
           self.assertTrue(intents[0]["report_cid"])
+
+
+class TestLaunchProofGate(unittest.TestCase):
+  """RM-367: with attestation on, a launch or a next pass whose anchor cannot be recorded starts nothing."""
+
+  def _plugin(self, **attestation):
+    plugin = test_api.TestPhase1ConfigCID._build_mock_plugin(job_id="job-gate")
+    plugin.cfg_attestation = {**plugin.cfg_attestation, **attestation}
+    return plugin
+
+  def _launch(self, plugin):
+    return test_api.TestPhase1ConfigCID()._launch_network(plugin)
+
+  def _audited(self, plugin):
+    return [call.args[0] for call in plugin._log_audit_event.call_args_list]
+
+  def test_attestation_off_admits_a_launch_and_marks_nothing(self):
+    plugin = self._plugin(PRIVATE_KEY="", REGISTRY_ADDRESS="")
+    plugin.chainstore_hget.return_value = None  # no anchor row anywhere
+    result = self._launch(plugin)
+    self.assertNotIn("error", result)
+    self.assertNotIn("unanchored", result)
+    self.assertNotIn("anchor_intents", result["job_specs"])
+
+  def test_an_unreachable_chain_never_refuses_a_launch(self):
+    plugin = self._plugin(RPC_URL="http://127.0.0.1:9", CHAIN_ID=1)
+    with patch.object(RegistrySink, "__init__", side_effect=AssertionError("the gate must not reach the chain")):
+      result = self._launch(plugin)
+    self.assertNotIn("error", result)
+    self.assertEqual([i["key"] for i in result["job_specs"]["anchor_intents"]], ["launched"])
+
+  def test_a_launch_with_no_registry_address_is_refused_and_leaves_nothing(self):
+    plugin = self._plugin(REGISTRY_ADDRESS="  ")
+    with patch.object(launch_api, "emit_lifecycle_event") as emitted:
+      result = self._launch(plugin)
+    self.assertEqual((result["error"], result["status_code"], result["reason"]),
+                     ("attestation_not_recordable", 409, "registry_missing"))
+    plugin.r1fs.add_json.assert_not_called()
+    plugin.chainstore_hset.assert_not_called()
+    plugin._emit_timeline_event.assert_not_called()
+    emitted.assert_not_called()
+    self.assertEqual(self._audited(plugin), ["launch_refused"])
+
+  def test_launch_is_refused_when_the_intent_cannot_be_recorded(self):
+    plugin = self._plugin()
+    with patch.object(scan_events, "_tenant_id", side_effect=RuntimeError("binding broke")):
+      result = self._launch(plugin)
+    self.assertEqual((result["error"], result["reason"]), ("attestation_not_recordable", "intent_not_recorded"))
+    plugin.r1fs.add_json.assert_not_called()
+    plugin.chainstore_hset.assert_not_called()
+    self.assertEqual(self._audited(plugin), ["launch_refused"])
+
+  def test_a_refused_job_record_write_refuses_the_launch_and_removes_its_config(self):
+    plugin = self._plugin()
+    type(plugin)._write_job_record = lambda *args, **kwargs: None  # each MagicMock has a class of its own
+    with patch.object(launch_api, "emit_lifecycle_event") as emitted, \
+         patch.object(ArtifactRepository, "delete") as deleted:
+      result = self._launch(plugin)
+    self.assertEqual((result["error"], result["reason"]), ("attestation_not_recordable", "intent_not_recorded"))
+    self.assertEqual([call.args[0] for call in deleted.call_args_list], ["QmFakeConfigCID"])
+    emitted.assert_not_called()
+    self.assertNotIn("scan_launched", self._audited(plugin))
+
+  def test_a_refused_web_application_record_write_also_removes_the_stored_credentials(self):
+    plugin = self._plugin()
+    stored = []
+    plugin.r1fs.add_json.side_effect = lambda *args, **kwargs: stored.append(f"QmCID{len(stored)}") or stored[-1]
+    type(plugin)._write_job_record = lambda *args, **kwargs: None
+    with patch.object(ArtifactRepository, "delete") as deleted:
+      result = test_api.TestPhase1ConfigCID()._launch_webapp(plugin)
+    self.assertEqual(result["reason"], "intent_not_recorded")
+    self.assertEqual(len(stored), 2)  # the credentials and the config that names them
+    self.assertEqual(sorted(call.args[0] for call in deleted.call_args_list), stored)
+
+  def _launch_on_a_store(self, emit):
+    """Launch through the real guarded record write on a store that reads back; `emit(job_specs, jobs)` stands in
+    for the SOC delivery. Answers the launch result and the stored job."""
+    plugin = self._plugin()
+    plugin_cls = test_api.TestPhase2PassFinalization()._get_plugin_class()
+    jobs = {}
+    plugin.chainstore_hset.side_effect = lambda hkey, key, value, **kw: jobs.update({key: deepcopy(value)}) or True
+    plugin.chainstore_hget.side_effect = lambda hkey, key: deepcopy(jobs.get(key))
+    type(plugin)._write_job_record = plugin_cls._write_job_record
+    with patch.object(launch_api, "emit_lifecycle_event", side_effect=lambda owner, job, **kw: emit(job, jobs)):
+      result = self._launch(plugin)
+    self.assertNotIn("error", result)
+    self.assertIn("scan_launched", self._audited(plugin))
+    return result, jobs["job-gate"]
+
+  def test_the_soc_status_of_the_launch_event_is_stored_on_the_job(self):
+    result, stored = self._launch_on_a_store(
+      lambda job, jobs: job.update(soc_event_status={"assessment_notice_status": "sent"}))
+    self.assertEqual(stored["soc_event_status"], {"assessment_notice_status": "sent"})
+    self.assertEqual([i["key"] for i in stored["anchor_intents"]], ["launched"])
+
+  def test_a_failed_launch_event_still_answers_the_stored_job(self):
+    def fail(job, jobs):
+      raise RuntimeError("adapter down")
+    result, stored = self._launch_on_a_store(fail)
+    self.assertEqual((result["job_specs"]["job_id"], stored["job_status"]), ("job-gate", "RUNNING"))
+
+  def test_a_failed_write_of_the_soc_status_still_answers_the_stored_job(self):
+    real, lost = JobStateRepository.get_job, []
+
+    def get_job(repo, job_id):
+      if lost:
+        raise RuntimeError("store down")
+      return real(repo, job_id)
+
+    def emit(job, jobs):
+      job["soc_event_status"] = {"assessment_notice_status": "sent"}
+      lost.append(True)
+    with patch.object(JobStateRepository, "get_job", get_job):
+      result, stored = self._launch_on_a_store(emit)
+    self.assertEqual((result["job_specs"]["job_id"], stored["job_status"]), ("job-gate", "RUNNING"))
+    self.assertNotIn("soc_event_status", stored)
+
+  def test_a_stop_stored_while_the_launch_event_is_sent_survives(self):
+    for status in ("STOPPED", "SCHEDULED_FOR_STOP"):
+      with self.subTest(status=status):
+        def emit(job, jobs):
+          jobs["job-gate"].update(job_status=status, stop_info={"reason": "operator"},
+                                  job_revision=jobs["job-gate"]["job_revision"] + 1)
+          job["soc_event_status"] = {"assessment_notice_status": "sent"}
+        _, stored = self._launch_on_a_store(emit)
+        self.assertEqual((stored["job_status"], stored["stop_info"]), (status, {"reason": "operator"}))
+
+  def test_a_worker_update_stored_while_the_launch_event_is_sent_survives(self):
+    def emit(job, jobs):
+      jobs["job-gate"]["workers"]["node-1"]["finished"] = True
+      jobs["job-gate"]["job_revision"] += 1
+      job["soc_event_status"] = {"assessment_notice_status": "sent"}
+    _, stored = self._launch_on_a_store(emit)
+    self.assertIs(stored["workers"]["node-1"]["finished"], True)
+    self.assertEqual(stored["soc_event_status"], {"assessment_notice_status": "sent"})
+
+  def test_the_launch_answer_names_what_is_not_anchored(self):
+    engagement_key = f"{TENANT}:{test_api._engagement()['engagement_id']}:activated:1"
+    contract_key = f"{TENANT}:c_2:activated:2"
+    service = SimpleNamespace(store=SimpleNamespace(get=lambda kind, tenant_id: {}),
+                              _engagement_contract=lambda tenant, sha256: ("c_2", None))
+    real = test_api._stub_launch_actor
+
+    def stub(plugin, *args, **kwargs):
+      real(plugin, *args, **kwargs)
+      plugin._execution_service = lambda: service
+      return plugin
+
+    def launch(rows, listed=None):
+      plugin = self._plugin()
+      plugin.chainstore_hgetall.side_effect = lambda hkey: listed if hkey.endswith(":attest:rows") else {}
+      plugin.chainstore_hget.side_effect = lambda hkey, key: rows(key.replace("\x1f", "|").split("|")[-1])
+      with patch.object(test_api, "_stub_launch_actor", stub):
+        result = self._launch(plugin)
+      self.assertNotIn("error", result)
+      return result.get("unanchored")
+
+    owed = {"pending": True}
+    self.assertEqual(launch({}.get, {}), ["engagement", "contract"])
+    self.assertEqual(launch({engagement_key: owed}.get, {}), ["contract"])
+    self.assertIsNone(launch({engagement_key: owed, contract_key: {"status": "queued"}}.get))
+
+    def unreadable(key):
+      raise RuntimeError("store down")
+    self.assertIsNone(launch(unreadable))
+    # ChainStore answers None for a getter that failed as well: the listing still names that field.
+    failed = {f"{TENANT}\x1f{engagement_key}": None}
+    self.assertIsNone(launch({}.get, failed))
+    self.assertIsNone(launch({}.get, None))  # the listing failed too
+
+  def test_a_next_pass_is_held_until_an_anchor_can_be_recorded(self):
+    harness = test_api.TestPhase2PassFinalization()
+    plugin, job_specs = harness._build_finalize_plugin(run_mode="CONTINUOUS_MONITORING")
+    job_specs.update(next_pass_at=1, execution_binding=dict(BINDING))
+    plugin.cfg_attestation = {**plugin.cfg_attestation, "REGISTRY_ADDRESS": ""}
+    harness._configure_successful_pass_finalization(plugin, job_specs)
+    plugin._emit_timeline_event = lambda job, event_type, label, **kw: job.setdefault("timeline", []).append(
+      {"type": event_type, "label": label, "meta": kw.get("meta") or {}})
+    plugin._pass_holds = {}
+    plugin_cls = harness._get_plugin_class()
+    # every other authority of the pass allows it: only the gate decides
+    for name, answer in (("_execution_denial_reason", None), ("_stop_if_stop_all", False),
+                         ("_stop_if_engagement_ended", False)):
+      patcher = patch.object(finalization, name, return_value=answer)
+      patcher.start()
+      self.addCleanup(patcher.stop)
+    for now in (1000100.0, 1000200.0):
+      plugin.time.return_value = now
+      plugin_cls._maybe_finalize_pass(plugin)
+    self.assertEqual(job_specs["job_pass"], 1)
+    self.assertEqual(job_specs["job_status"], "RUNNING")
+    self.assertEqual([e["meta"]["reason"] for e in job_specs["timeline"] if e["type"] == "execution_denied"],
+                     ["attestation_not_recordable"])
+    plugin.cfg_attestation = {**plugin.cfg_attestation, "REGISTRY_ADDRESS": REGISTRY}
+    plugin.time.return_value = 1000300.0
+    plugin_cls._maybe_finalize_pass(plugin)
+    self.assertEqual(job_specs["job_pass"], 2)
+
+  def test_stop_and_finalization_are_never_refused(self):
+    harness = test_api.TestPhase2PassFinalization()
+    plugin, job_specs = harness._build_finalize_plugin(run_mode="SINGLEPASS")
+    plugin.cfg_attestation = {**plugin.cfg_attestation, "REGISTRY_ADDRESS": ""}
+    job_specs["execution_binding"] = dict(BINDING)
+    plugin.chainstore_hget.return_value = job_specs
+    self.assertNotIn("error", control.stop_monitoring(plugin, job_specs["job_id"], stop_type="HARD",
+                                                      checked_job=job_specs))
+    plugin, job_specs = harness._build_finalize_plugin(run_mode="SINGLEPASS")
+    plugin.cfg_attestation = {**plugin.cfg_attestation, "REGISTRY_ADDRESS": ""}
+    harness._configure_successful_pass_finalization(plugin, job_specs)
+    job_specs["execution_binding"] = dict(BINDING)
+    harness._get_plugin_class()._maybe_finalize_pass(plugin)
+    self.assertEqual(job_specs["job_status"], "FINALIZED")
 
 
 class TestScanToSink(unittest.TestCase):

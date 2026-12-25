@@ -209,6 +209,19 @@ def check_registry(w3, registry_address, chain_id, attestor_address, factory_add
   return None
 
 
+def wallet_balance(cfg):
+  """`{address, balanceWei}` of the attestation wallet (RM-368 preview); `balanceWei` is a decimal string (wei does not
+  fit a JSON number), None without an RPC URL. Raises on a bad key or an RPC failure."""
+  from eth_account import Account
+  address = Account.from_key(cfg["PRIVATE_KEY"].strip()).address
+  rpc_url = cfg.get("RPC_URL") or DEFAULT_RPC_URLS.get(cfg.get("CHAIN_ID"))
+  if not rpc_url:
+    return {"address": address, "balanceWei": None}
+  from web3 import Web3
+  w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 10}))
+  return {"address": address, "balanceWei": str(w3.eth.get_balance(address))}
+
+
 def build_registry_sink(owner, cfg):
   """The deployment's `RegistrySink` from its `ATTESTATION` config, or (None, reason) when it has no registry, an
   incomplete config or one the chain does not match. Imports web3 lazily: the edge image has it, unit tests fake it."""

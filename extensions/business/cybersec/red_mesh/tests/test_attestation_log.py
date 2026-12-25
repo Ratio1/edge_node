@@ -91,6 +91,7 @@ def test_every_event_kind_is_listed_newest_first_as_a_row_the_navigator_accepts(
     } | {("signed_report", "uploaded"), ("scan", "launched"), ("scan", "stopped"), ("scan", "completed")}
     for row in data["rows"]:
       _parses(row)
+      assert not set(row) & {"storedAt", "anchoredAt", "anchoredLater"}  # written before the row held them: unmarked
     by_key = {row["eventKey"]: row for row in data["rows"]}
     stopped = by_key["scan:job-1:stopped:SOFT:1"]
     assert (stopped["jobId"], stopped["engagementId"], stopped["display"]) == ("job-1", ENGAGEMENT, {"pass": 1, "stopType": "SOFT"})
@@ -238,7 +239,7 @@ def test_an_owed_event_is_listed_pending_until_its_anchor_row_replaces_it():
     [row] = _call(fixture)["data"]["rows"]
     assert row == {"eventKey": key, "category": "agreement", "kind": "suspended", "itemType": "engagement",
                    "subjectId": ENGAGEMENT, "engagementId": ENGAGEMENT, "status": "pending",
-                   "createdAt": "2026-12-21T07:49:00Z"}
+                   "createdAt": "2026-12-21T07:49:00Z", "storedAt": "2026-12-21T07:49:00Z"}
     _seed(fixture, key, "agreement", "suspended", "engagement", ENGAGEMENT, created=1_797_839_340)
     [row] = _call(fixture)["data"]["rows"]
     _parses(row)

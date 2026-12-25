@@ -1,6 +1,7 @@
 """RM-109 phase 4: engagement drafts inside the tenant draft, through the real plugin endpoints."""
 import base64
 import copy
+from datetime import datetime, timezone
 import hashlib
 import json
 import unittest
@@ -10,6 +11,7 @@ from uuid import uuid4
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import (
   CstoreTenantAdministrationStore,
 )
+from extensions.business.cybersec.red_mesh.tenancy.administration import AdministrationDenied
 from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.tenancy.engagements import scope_of
@@ -1489,6 +1491,71 @@ class TestEngagementReplacement(_EngagementDraftCase):
       ok(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id))
     old = self.read(self.old_id)
     self.assertEqual((landed, old["active"], old["revokeReason"], old["supersededBy"]), ([True], False, "manual", new_id))
+
+  def launch_gate(self):
+    """The launch gate and its two readings of the old engagement: (binding taken now, launch, running, next pass)."""
+    self.store.grant("acme.admin", self.tenant_id)
+    # The fixture's contract starts after the engagement window; the term is test_contract_in_force.py's subject.
+    term = patch("extensions.business.cybersec.red_mesh.tenancy.tenant_contracts.term_refusal", return_value=None)
+    term.start()
+    self.addCleanup(term.stop)
+    service = self.service = self.plugin._execution_service()
+    service.clock = lambda: datetime(2026, 10, 15, tzinfo=timezone.utc)
+    admit = lambda: service.resolve_execution_admission(self.actor, self.tenant_id, self.old_id, "ea_1")
+    binding = admit().build_binding("coordinator", ["Node-A"])
+
+    def refusal(call):
+      try:
+        call()
+      except AdministrationDenied as exc:
+        return exc.status_code, exc.error, exc.details.get("replacedBy")
+      return None
+    return (lambda: refusal(admit), lambda: refusal(lambda: service.reauthorize_execution(binding)),
+            lambda: refusal(lambda: service.reauthorize_execution(binding, new_pass=True)))
+
+  def test_an_activated_replacement_refuses_new_launches_and_passes_but_not_the_running_one(self):
+    launch, running, next_pass = self.launch_gate()
+    ok(self, self.plugin.suspend_engagement(self.actor, self.tenant_id, self.old_id, "hold"))
+    engagement_draft_id = self.replacement()
+    new_id = "en_" + engagement_draft_id[4:]
+    self.assertEqual((launch()[1], next_pass()[1]), ("engagement_suspended",) * 2)  # a draft replaces nothing
+    ok(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id))
+    replaced = (409, "engagement_replaced", new_id)
+    self.assertEqual((launch(), running(), next_pass()), (replaced, None, replaced))
+    preview = self.plugin.get_engagement_launch_nodes(self.actor, self.tenant_id, self.old_id)
+    self.assertEqual((preview["status_code"], preview["error"], preview["replacedBy"]), replaced)
+    self.assertIsNone(self.service.engagement_end_reason(self.tenant_id, self.old_id))  # not an end reason
+    # A crash between the two writes, or a replacement made before RM-248: only the new row holds the link. An
+    # unrelated malformed row changes nothing.
+    old = {key: value for key, value in self.engagement(self.old_id).items() if key != "superseded_by"}
+    self.repo.put("engagement", self.tenant_id, self.old_id, record=old)
+    malformed = json.dumps(["engagement", "deployment", self.tenant_id, "en_x"], separators=(",", ":"))
+    self.store.data[(TENANCY_HKEY, malformed)] = {"tenant_id": self.tenant_id}
+    self.assertEqual((launch(), next_pass()), (replaced, replaced))
+
+  def test_an_undecodable_engagement_row_of_another_tenant_changes_no_launch_answer(self):
+    launch, _, next_pass = self.launch_gate()
+    row = lambda tenant_id: (TENANCY_HKEY, json.dumps(["engagement", "deployment", tenant_id, "en_x"], separators=(",", ":")))
+    self.store.data[row("tn_other")] = "{not json"
+    self.assertEqual((launch(), next_pass()), (None, None))
+    self.store.data[row(self.tenant_id)] = "{not json"  # the tenant's own row may be the replacement: fail closed
+    refused(self, self.plugin.get_engagement_launch_nodes(self.actor, self.tenant_id, self.old_id), 503, "unavailable")
+
+  def test_a_replacement_row_without_an_engagement_id_still_refuses_and_names_none(self):
+    launch, running, next_pass = self.launch_gate()
+    damaged = (TENANCY_HKEY, json.dumps(["engagement", "deployment", self.tenant_id, "en_x"], separators=(",", ":")))
+    self.store.data[damaged] = {"tenant_id": self.tenant_id, "supersedes": self.old_id}
+    replaced = (409, "engagement_replaced", None)
+    self.assertEqual((launch(), running(), next_pass()), (replaced, None, replaced))
+    self.assertNotIn("replacedBy", self.plugin.get_engagement_launch_nodes(self.actor, self.tenant_id, self.old_id))
+
+  def test_an_engagement_still_launches_while_its_replacement_is_a_draft_and_revoke_refuses_it_as_revoked(self):
+    launch, running, next_pass = self.launch_gate()
+    engagement_draft_id = self.replacement()
+    self.assertEqual((launch(), next_pass()), (None, None))
+    ok(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id, revoke_superseded=True))
+    self.assertEqual(launch(), (400, "engagement_revoked", None))
+    self.assertIsNone(running())
 
   def test_a_second_replacement_of_the_same_engagement_is_refused(self):
     first, second = self.replacement(), self.replacement()

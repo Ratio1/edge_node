@@ -25,7 +25,8 @@ from ..models import (
   WorkerReportMeta,
   render_legacy_llm_fields,
 )
-from ..attestation_v2.scan_events import record_completed, record_stopped
+from ..attestation_v2.scan_events import (ATTESTATION_NOT_RECORDABLE, record_completed, record_stopped,
+                                          unrecordable_reason)
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy.execution import binding_from_record
 from ..tenancy.identity import IdentityStoreError
@@ -113,11 +114,13 @@ def _execution_operation_allowed(owner, job_specs, *, operation="current", confi
 
 
 def _record_execution_denied(owner, job_specs, *, operation, reason, pass_nr):
-  """One `execution_denied` timeline entry and log line per pass and operation (launcher gates only)."""
+  """One `execution_denied` timeline entry and log line per pass and operation (launcher gates only). A held next
+  pass gets one per reason, so the timeline names what holds it now."""
   for event in job_specs.get("timeline") or []:
     meta = event.get("meta") if isinstance(event, dict) else None
     if (isinstance(meta, dict) and event.get("type") == "execution_denied"
-        and meta.get("operation") == operation and meta.get("pass_nr") == pass_nr):
+        and meta.get("operation") == operation and meta.get("pass_nr") == pass_nr
+        and (operation != "new_pass" or meta.get("reason") == reason)):
       return
   owner.P(f"[EXECUTION] {job_specs.get('job_id')} pass {pass_nr}: {operation} refused ({reason})", color='y')
   owner._emit_timeline_event(
@@ -251,18 +254,25 @@ def _stop_if_engagement_ended(owner, job_specs, *, due):
   return True
 
 
-def _stop_for_node_ip_drift(owner, job_specs, reason):
-  """RM-343 (owner, 2026-12-20): a continuous job whose node's IP left its contract finishes the current pass and is
-  hard-stopped before the next; the `stopped` event's meta carries `reason`. True when it was stopped."""
+_STOPS_BEFORE_NEXT_PASS = {
+  "ip_changed": ("continuous_stopped_node_ip_changed", "a node's IP changed"),
+  "engagement_replaced": ("continuous_stopped_engagement_replaced", "its engagement was replaced"),
+}
+
+
+def _stop_before_next_pass(owner, job_specs, reason):
+  """RM-343 (owner, 2026-12-20), RM-359: a continuous job whose node's IP left its contract, or whose engagement was
+  replaced, finishes the current pass and is hard-stopped before the next; the `stopped` event's meta carries
+  `reason`. True when it was stopped."""
   job_id = job_specs.get("job_id")
   result = stop_monitoring(owner, job_id, "HARD", checked_job=job_specs, system_meta={"reason": reason},
                            stop_info=(reason, "system"))
   if not isinstance(result, dict) or result.get("error"):
     return False
   (getattr(owner, "_pass_holds", None) or {}).pop(job_id, None)
-  owner._log_audit_event("continuous_stopped_node_ip_changed", {
-    "job_id": job_id, "reason": reason, "pass_nr": job_specs.get("job_pass", 1)})
-  owner.P(f"[CONTINUOUS] Job {job_id} stopped before its next pass: a node's IP changed", color='y')
+  event, cause = _STOPS_BEFORE_NEXT_PASS[reason]
+  owner._log_audit_event(event, {"job_id": job_id, "reason": reason, "pass_nr": job_specs.get("job_pass", 1)})
+  owner.P(f"[CONTINUOUS] Job {job_id} stopped before its next pass: {cause}", color='y')
   return True
 
 
@@ -318,6 +328,13 @@ def _stop_settled(owner, job_key, job_specs):
     return True  # an archive build that is retried does not rewrite the record every tick
   job_specs["stop_info"] = settled
   return _write_job_record(owner, job_key, job_specs, context="stop_confirmation") is not None
+
+
+def _unconfirmed_nodes(owner, job_specs):
+  """RM-362: the nodes that have not confirmed the stop of this STOPPED job. Its pass finalized, so it is archived
+  on this tick and the list is taken now, without the wait of `_stop_settled`."""
+  live_rows = _job_repo(owner).list_live_progress() or {}
+  return stop_confirmation(job_specs, live_rows, float("inf"))["stop_unconfirmed_nodes"]
 
 
 def _all_workers_finished_with_reports(workers):
@@ -694,7 +711,7 @@ def _record_engagement_ledger_after_pass(owner, job_key, job_specs, artifacts, *
 
 def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
                  pass_date_started, pass_date_completed, pass_window_egress_ips, pass_window_report_refs,
-                 stop_scheduled):
+                 stop_scheduled, report_unreadable=False):
   """The steps after a pass's FINALIZING write and its ledger hook: the run-mode end state (FINALIZED,
   STOPPED, FAILED scan_aborted, or RUNNING with the next pass due), its events and the archive. Shared by
   the uninterrupted pass and the resume of a pass whose launcher exited after that write (I-268)."""
@@ -740,6 +757,7 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     job_specs["stop_info"] = build_stop_info(owner, job_specs, halted, actor)
     job_specs["stop_info"]["progress"] = None  # the closed workers read 100%, the run was cut short
     set_job_status(job_specs, JOB_STATUS_STOPPED)
+    job_specs["stop_info"]["unconfirmed_nodes"] = _unconfirmed_nodes(owner, job_specs)
     engagement_id = (job_specs.get("execution_binding") or {}).get("engagement_id")
     if engagement_ended:
       owner._emit_timeline_event(
@@ -787,9 +805,10 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
 
   if stop_scheduled:
     job_specs["stop_info"] = build_stop_info(owner, job_specs, "soft_stop", "user", completed_pass=True)
-    if abort_state:  # an aborted pass, empty or partial, did not finish: no 100%
+    if abort_state or report_unreadable:  # an aborted pass, empty or partial, did not finish: no 100%
       job_specs["stop_info"]["progress"] = None
     set_job_status(job_specs, JOB_STATUS_STOPPED)
+    job_specs["stop_info"]["unconfirmed_nodes"] = _unconfirmed_nodes(owner, job_specs)
     owner._emit_timeline_event(job_specs, "scan_completed", f"Scan completed (pass {job_pass})", **partial_meta)
     emit_lifecycle_event(
       owner,
@@ -818,6 +837,7 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     if abort_state:  # an aborted pass, empty or partial, did not finish: no 100%
       job_specs["stop_info"]["progress"] = None
     set_job_status(job_specs, JOB_STATUS_STOPPED)
+    job_specs["stop_info"]["unconfirmed_nodes"] = _unconfirmed_nodes(owner, job_specs)
     owner._emit_timeline_event(job_specs, "scan_completed", f"Scan completed (pass {job_pass})", **partial_meta)
     emit_lifecycle_event(
       owner,
@@ -1275,18 +1295,39 @@ def maybe_finalize_pass(owner):
         continue
       denial = _execution_denial_reason(owner, job_specs, operation="new_pass", config=job_config)
       holds.pop(job_id, None)
+      if denial is None and unrecordable_reason(owner):
+        denial = ATTESTATION_NOT_RECORDABLE
       if denial is not None:
         # RM-248: a suspended engagement holds the next pass (the job is neither stopped nor failed);
         # the first held tick leaves one timeline entry, and the pass starts after the resume.
         # RM-358: a contract whose term has not started holds it the same way, until the start date.
-        if denial in ("engagement_suspended", "contract_not_yet_effective"):
+        # RM-367: so does a pass whose anchor cannot be recorded, until the registry address is set.
+        if denial in ("engagement_suspended", "contract_not_yet_effective", ATTESTATION_NOT_RECORDABLE):
+          ref = _current_pass_ref(job_specs)
+          if _stop_scheduled(job_specs, job_status) and ref is not None:
+            # A soft stop has no pass to wait for here: the stored one was the last. Its report says whether it
+            # aborted; `empty` is False because an empty abort was announced when the pass ended.
+            report = artifacts.get_pass_report(ref.get("report_cid"))
+            readable = isinstance(report, dict)
+            abort_state = {
+              "aborted": True, "empty": False, "abort_reason": report.get("abort_reason") or "",
+              "abort_phase": report.get("abort_phase") or "",
+              "abort_reason_class": report.get("abort_reason_class") or "unknown",
+            } if readable and report.get("aborted") else None
+            job_specs["next_pass_at"] = None
+            _finish_pass(
+              owner, job_key, job_specs, workers=workers, job_config=job_config, abort_state=abort_state,
+              pass_date_started=None, pass_date_completed=owner.time(), pass_window_egress_ips=[],
+              pass_window_report_refs={"pass_report_cid": ref.get("report_cid")}, stop_scheduled=True,
+              report_unreadable=not readable)
+            continue
           holds[job_id] = owner.time()
           held = len(job_specs.get("timeline") or [])
           _record_execution_denied(owner, job_specs, operation="new_pass", reason=denial, pass_nr=job_pass)
           if len(job_specs["timeline"]) > held:
             _write_job_record(owner, job_key, job_specs, context="continuous_hold")
-        elif denial == "ip_changed":
-          _stop_for_node_ip_drift(owner, job_specs, denial)  # owner Q2: the pass just ended; no further pass
+        elif denial in _STOPS_BEFORE_NEXT_PASS:
+          _stop_before_next_pass(owner, job_specs, denial)  # owner Q2: the pass just ended; no further pass
         continue
       job_specs["job_pass"] = job_pass + 1
       job_specs["next_pass_at"] = None

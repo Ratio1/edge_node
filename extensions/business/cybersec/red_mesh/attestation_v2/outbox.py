@@ -11,7 +11,7 @@ import time
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..repositories.cstore import AttestationStoreError
 from . import codes
-from .body import _utc, build_body, canonical_bytes, event_salt, hash_body
+from .body import ANCHORED_LATER, _utc, build_body, canonical_bytes, event_salt, hash_body
 from .sink import SinkDuplicate, SinkReverted, SinkUnmapped
 
 QUEUED, SENT, ANCHORED, FAILED = "queued", "sent", "anchored", "failed"
@@ -32,6 +32,8 @@ INVALID_FILE_HASH = "InvalidFileHash"  # `last_error` of a file row whose stored
 # A sent row the chain has not confirmed this long is queued again; the sink reads the chain before it resends, so a
 # send that landed late is confirmed, never sent twice. Longer than Base's `safe` lag (minutes).
 REQUEUE_SECONDS = 600
+# RM-368: an item stored longer than this before its anchor is marked `anchored_later`, whichever path anchors it.
+LATE_SECONDS = 24 * 3600
 # A failed send waits 2**attempts times this (capped) before the next: a wallet without ETH or a refused kind is not
 # retried, and its row not rewritten, on every drain.
 RETRY_BASE_SECONDS = 15
@@ -189,7 +191,7 @@ def row_file_sha256(row):
 
 
 def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_type, item_type, payload, occurred_at,
-                 account_id=None, display=None):
+                 account_id=None, display=None, stored_at=None, later=False):
   """Write the anchor of one event once; returns its row once confirmed, or None when the deployment has no
   attestation key.
 
@@ -201,6 +203,11 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
   from the event's facts alone, so every writer stores the same) is row metadata too, so a list read needs no body read.
   So is `content_sha256`, the file hash the body names (`file_sha256`, else `document_sha256`), written with the hash it
   belongs to, so a read checks its item against the anchor without the body (`attestation_dto`).
+
+  RM-368, row metadata too: `stored_at` (ISO 8601, default `occurred_at`) is when the item was stored; `anchored_later`
+  marks a row the backfill action wrote (`later`) or one written or attested over `LATE_SECONDS` after that; the
+  chain's time joins it as `anchored_at` (`_advance`). Only `later` marks the body as well, and never the body of an
+  event without a file: its hash is what goes on chain, so every writer must build the same one.
 
   A row that landed while the body was stored wins and the body this call stored is unpinned.
   simplicity: two writers that both pass that check in the same instant each pin a body (same content, its own CID)
@@ -215,12 +222,15 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
     return row
   codes_ = (codes.resolve(codes.CATEGORY, category), codes.resolve(codes.EVENT_TYPE, event_type),
             codes.resolve(codes.ITEM_TYPE, item_type))
+  content = payload.get("file_sha256") or payload.get("document_sha256")
+  if later and content:
+    payload = {**payload, ANCHORED_LATER: True}
   body = build_body(category=codes_[0], event_type=codes_[1], item_type=codes_[2], tenant_id=tenant_id,
                     subject_id=subject_id, payload=payload, occurred_at=occurred_at,
                     salt=event_salt(salt_secret(owner), tenant_id, event_key))
   body_hash = hash_body(canonical_bytes(body))  # raises on a float or a non-string key before anything is written
-  content = payload.get("file_sha256") or payload.get("document_sha256")
   hash_hex = record_hash(codes_[0], codes_[1], content or payload.get("report_sha256"), body_hash)
+  stored = int(_utc(stored_at or occurred_at).timestamp())
   artifacts = ArtifactRepository(owner)
   cid = artifacts.put_json(body)  # R1FS first: a row always has its body
   if not cid:
@@ -239,6 +249,7 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
       "tenant_id": tenant_id, "event_key": str(event_key), "subject_id": subject_id,
       "category": codes_[0], "event_type": codes_[1], "item_type": codes_[2],
       "account_id": account_id, "created_at": int(_utc(occurred_at).timestamp()),
+      "stored_at": stored, **({ANCHORED_LATER: True} if later or time.time() - stored > LATE_SECONDS else {}),
       **({"display": display} if display is not None else {}),
       **({"content_sha256": content} if content else {})})
   except Exception:
@@ -415,7 +426,8 @@ def _advance(store, sink, row, lookups=None, listed=None):
   not counted; an answer of None counts. A queued or failed row never sent that names a file takes the file hash as its
   record hash (rows written before the file-hash ruling), unless its old hash is already on chain; a file hash that is
   not 64 lowercase hex fails the row (`InvalidFileHash`). A file row whose bytes another listed row sent first
-  (`listed`) is anchored by that record: `duplicate` is set and the tx hash is that row's.
+  (`listed`) is anchored by that record: `duplicate` is set and the tx hash is that row's. `anchored_at` is the
+  chain's time of the record that holds the hash (a duplicate's may precede its item).
   """
   before = dict(row)
 
@@ -470,7 +482,10 @@ def _advance(store, sink, row, lookups=None, listed=None):
   if row["status"] == SENT:
     try:
       if sink.confirm(row["hash"]):
+        row["anchored_at"] = sink.attested_at(row["hash"]) or int(time.time())
         row["status"], row["last_error"] = ANCHORED, None
+        if "stored_at" in row and row["anchored_at"] - row["stored_at"] > LATE_SECONDS:
+          row[ANCHORED_LATER] = True
       elif time.time() - (row.get("sent_at") or 0) >= REQUEUE_SECONDS and not sink.landed(row["hash"]):
         row["status"], row["last_error"] = QUEUED, "Unconfirmed"
         row["attempts"] += 1

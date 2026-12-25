@@ -189,12 +189,22 @@
       "params": []
     },
     {
+      "code": "attestation_disabled",
+      "params": []
+    },
+    {
       "code": "attestation_failed",
       "params": []
     },
     {
       "code": "attestation_not_failed",
       "params": []
+    },
+    {
+      "code": "attestation_not_recordable",
+      "params": [
+        "reason"
+      ]
     },
     {
       "code": "audit_persist_failed",
@@ -207,6 +217,10 @@
         "ok",
         "performed_at"
       ]
+    },
+    {
+      "code": "backfill_running",
+      "params": []
     },
     {
       "code": "config_not_found",

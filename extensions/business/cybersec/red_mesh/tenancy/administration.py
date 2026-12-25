@@ -938,6 +938,7 @@ class TenantAdministrationService:
     """
     if row["active"] is not True:
       raise AdministrationDenied(400, "engagement_revoked")
+    self._refuse_replaced(row)
     # RM-248: revoked, not yet valid, expired, then suspended.
     now = self.clock()
     if now < datetime.fromisoformat(row["valid_from"]):
@@ -1000,6 +1001,24 @@ class TenantAdministrationService:
             "engagement_hash": row["engagement_hash"], "asset_target": entry["target"],
             "asset_target_digest": entry["target_digest"]}
 
+  def _refuse_replaced(self, row):
+    """RM-359 (owner, 2026-11-21): `engagement_replaced`, naming the replacement, once an activated engagement
+    replaces `row`, revoked with it or not. Either stored link counts, as in `_replaceable`: `superseded_by`, or a row
+    of the tenant whose `supersedes` names it. Never an end reason: a running pass finishes."""
+    replaced_by = row.get("superseded_by")
+    if replaced_by is None:
+      # Raw rows of this tenant only: a malformed unrelated engagement, or another tenant's undecodable row, must not
+      # refuse a launch. An undecodable row of this tenant fails closed: it may be the replacement.
+      rows = (self.store.raw_record("engagement", *ids) or {}
+              for ids in self.store.tenant_record_ids("engagement", row["tenant_id"]))
+      replacement = next((other for other in rows if other.get("supersedes") == row["engagement_id"]), None)
+      if replacement is None:
+        return
+      replaced_by = replacement.get("engagement_id")
+    # A damaged replacement row still refuses; it is named only by a valid id.
+    raise AdministrationDenied(409, "engagement_replaced",
+                               **({"replacedBy": replaced_by} if valid_engagement_id(replaced_by) else {}))
+
   def _entry_environment(self, entry):
     """RM-131: the registered asset's environment for the launch policy. The asset is locked once
     the engagement names it, so the live row is the agreed one; a missing row or an unset value is
@@ -1054,6 +1073,7 @@ class TenantAdministrationService:
     RM-343 (owner, 2026-12-20): with `new_pass`, a job node publishing another IP than its contract printed is refused
     (`ip_changed`); the launcher stops the job. A node with no fresh IP is not drift and does not refuse.
     RM-358: with `new_pass`, a contract outside its term is refused (`contract_not_yet_effective`, `contract_expired`).
+    RM-359: with `new_pass`, a replaced engagement is refused (`engagement_replaced`); the launcher stops the job.
     """
     try:
       saved = (binding if isinstance(binding, ExecutionBinding) else ExecutionBinding(binding)).to_dict()
@@ -1071,6 +1091,8 @@ class TenantAdministrationService:
     current = self._entry_facts(row, entry)
     if any(current[key] != saved[key] for key in current):
       raise AdministrationDenied(409, "invalid_execution_binding")
+    if new_pass:  # RM-359: before the suspension, which would hold a replaced engagement's job for ever
+      self._refuse_replaced(row)
     if new_pass and row.get("suspended") is True:
       raise AdministrationDenied(409, "engagement_suspended")
     # RM-249, RM-358: an archived contract, or one outside its term, authorizes no new pass; the running pass is never
