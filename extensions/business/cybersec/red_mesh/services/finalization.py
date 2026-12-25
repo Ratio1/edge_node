@@ -1,5 +1,6 @@
 import random
 import re
+import time
 from copy import deepcopy
 from datetime import datetime
 from functools import partial
@@ -18,6 +19,7 @@ from ..constants import (
   RUN_MODE_SINGLEPASS,
 )
 from ..credential_redaction import redact_credential_text
+from .secrets import job_llm_secrets
 from ..mixins.report import get_host_aggregated_report
 from ..models import (
   AggregatedScanData,
@@ -951,6 +953,26 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     owner.lst_completed_jobs.remove(job_id)
 
 
+_SECRET_READ_RETRY_SECONDS = 60
+
+
+def _pass_llm_secrets(owner, job_id, job_pass, job_specs, job_config):
+  """`job_llm_secrets`, not repeated for a short time after a scan pass's secrets could not be read: the read
+  blocks the plugin loop, and the pass can come round again at once."""
+  failed = getattr(owner, "_llm_secret_read_failures", None)
+  if not isinstance(failed, dict):
+    failed = owner._llm_secret_read_failures = {}
+  failed_at = failed.get((job_id, job_pass))
+  if failed_at is not None and time.monotonic() - failed_at < _SECRET_READ_RETRY_SECONDS:
+    return None
+  secrets = job_llm_secrets(owner, job_id, job_specs, job_config)
+  if secrets is None:
+    failed[(job_id, job_pass)] = time.monotonic()
+  else:
+    failed.pop((job_id, job_pass), None)
+  return secrets
+
+
 def maybe_finalize_pass(owner):
   """
   Launcher finalizes completed passes and orchestrates continuous monitoring.
@@ -1165,6 +1187,10 @@ def maybe_finalize_pass(owner):
           llm_report_sections = automatic_completion["sections"]
           structured_llm_failed = automatic_completion["failed"]
           llm_failure_reason = automatic_completion.get("reason") or "provider_error"
+        elif (job_secrets := _pass_llm_secrets(owner, job_id, job_pass, job_specs, job_config)) is None:
+          # Unmasked passwords must not reach the model. The scan report is stored without the analysis.
+          structured_llm_failed = True
+          llm_failure_reason = "job_secrets_unavailable"
         else:
           set_job_status(job_specs, JOB_STATUS_ANALYZING)
           job_specs = _write_job_record(owner, job_key, job_specs, context="finalize_analyzing")
@@ -1196,6 +1222,7 @@ def maybe_finalize_pass(owner):
                 if isinstance(job_config, dict) else None
               ),
               **provider_options,
+              **({"job_secrets": job_secrets} if job_secrets else {}),
             )
             owner._automatic_analysis_state = {
               "job_id": job_id,

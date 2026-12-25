@@ -3060,6 +3060,27 @@ class TestPhase2PassFinalization(unittest.TestCase):
     meta = call_kwargs.get("meta", {})
     self.assertIn("pass_nr", meta)
 
+  def test_unreadable_job_secrets_keep_the_report_and_skip_the_model(self):
+    PentesterApi01Plugin = self._get_plugin_class()
+    plugin, job_specs = self._build_finalize_plugin(llm_enabled=True)
+    plugin._collect_node_reports = MagicMock(return_value={"worker-A": self._sample_node_report(1, 512, [80])})
+    plugin._get_aggregated_report = MagicMock(return_value={"open_ports": [80], "service_info": {}})
+    plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
+    plugin._get_job_config = MagicMock(return_value={"target": "example.com", "secret_ref": "QmSecretPath"})
+    plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {}}, []))
+    plugin._get_timeline_date = MagicMock(return_value=1000000.0)
+    plugin._emit_timeline_event = MagicMock()
+    plugin._run_structured_report_sections = MagicMock()
+
+    with patch("extensions.business.cybersec.red_mesh.services.secrets.R1fsSecretStore.load_graybox_credentials",
+               return_value=None):
+      PentesterApi01Plugin._maybe_finalize_pass(plugin)
+
+    plugin._run_structured_report_sections.assert_not_called()
+    pass_report = plugin.r1fs.add_json.call_args_list[1][0][0]
+    self.assertTrue(pass_report["llm_failed"])
+    self.assertEqual(pass_report["llm_failure_reason"], "job_secrets_unavailable")
+
   def test_finalization_uses_structured_llm_only(self):
     """PTES finalization must not call legacy raw aggregate/quick-summary LLM paths."""
     PentesterApi01Plugin = self._get_plugin_class()
@@ -4362,6 +4383,22 @@ class TestPhase3Archive(unittest.TestCase):
     archive_dict = plugin.r1fs.add_json.call_args[0][0]
     self.assertNotIn("top_findings", archive_dict["ui_aggregate"])  # the only HIGH was closed
     self.assertEqual([f["finding_id"] for f in archive_dict["passes"][0]["findings"]], ["f1a", "f1b"])
+
+  def test_archive_masks_model_text_of_older_passes_and_leaves_the_stored_ones(self):
+    """A pass stored with a password in model text is not copied as is into the new archive."""
+    Plugin = self._get_plugin_class()
+    plugin, job_specs, stored_passes, _ = self._build_archive_plugin()
+    text = "The password is Walnut9833x."
+    stored_passes[0].update(quick_summary=text, llm_analysis=text,
+                            llm_report_sections={"conclusion": text, "recommendation_summary": [text]})
+    before = deepcopy(stored_passes[0])
+
+    Plugin._build_job_archive(plugin, "test-job", job_specs)
+
+    archived = plugin.r1fs.add_json.call_args[0][0]
+    self.assertNotIn("Walnut9833x", json.dumps(archived["passes"]))
+    self.assertEqual(archived["passes"][0]["findings"], before["findings"])
+    self.assertEqual(stored_passes[0], before)
 
   def test_duplicate_archive_finalization_reuses_existing_cid(self):
     """Retrying finalization after prune is harmless and writes no artifact."""

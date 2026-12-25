@@ -513,6 +513,13 @@
       "params": []
     },
     {
+      "code": "job_secrets_unavailable",
+      "params": [
+        "job_id",
+        "retryable"
+      ]
+    },
+    {
       "code": "job_status_not_found",
       "params": []
     },

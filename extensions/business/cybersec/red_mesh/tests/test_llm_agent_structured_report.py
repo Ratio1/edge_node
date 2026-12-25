@@ -152,6 +152,16 @@ class StructuredReportAdapterTests(unittest.TestCase):
       os.environ["LIVE_LLM"] = self._orig_live_llm
 
   # -----------------------------------------------------------------
+  def test_a_password_the_model_wrote_is_masked_in_the_returned_report_and_log(self):
+    reply = json.loads(_valid_llm_response_content())
+    reply["conclusion"] = "Act now. The password is Velvet99x."
+    owner = _FakeOwner(chat_response={"choices": [{"message": {"content": json.dumps(reply)}}]})
+    self._cfg_value = {**self._cfg_value, "PROVIDER": "deepseek", "MODEL": "deepseek-chat"}
+    findings = [{"severity": "HIGH", "title": "x", "cve": ["CVE-2021-41773"]}]
+    out = _run(owner, job_id="job-1", findings=findings, aggregated_report={})
+    self.assertNotIn("Velvet99x", json.dumps(out) + " ".join(owner._logs))
+    self.assertIn("***", json.dumps(out))
+
   def test_returns_none_when_llm_disabled(self):
     self._cfg_value = {"ENABLED": False}
     owner = _FakeOwner(chat_response={"choices": [{"message": {"content": "x"}}]})
@@ -297,6 +307,29 @@ class StructuredReportAdapterTests(unittest.TestCase):
     self.assertIsInstance(out, dict)
     # The skeleton has every field, just with empty values.
     self.assertIn("background_draft", out)
+
+  def test_kept_report_stores_only_the_removals_and_logs_no_removed_text(self):
+    content = json.loads(_valid_llm_response_content())
+    claim = "The host is compromised."
+    # The long headline adds a length warning, which a kept report does not store.
+    content.update(executive_headline="Exposed service. " * 20, conclusion=f"Act now.\n\n{claim}")
+    owner = _FakeOwner(chat_response={"choices": [{"message": {"content": json.dumps(content)}}]})
+    out = _run(owner, job_id="j1", findings=[{"severity": "HIGH", "title": "x", "cve": ["CVE-2021-41773"]}],
+               aggregated_report={})
+    self.assertNotIn("error", out)
+    self.assertEqual(out["conclusion"], "Act now.")
+    self.assertEqual(out["validation"], {"ok": True, "errors": [], "warnings": [
+      {"code": "unsupported_claim_removed", "field": "conclusion", "message": claim}]})
+    removal_logs = [line for line in owner._logs if "Unsupported claims removed" in line]
+    self.assertEqual(len(removal_logs), 1)
+    self.assertFalse(any("compromised" in line for line in owner._logs), owner._logs)
+
+  def test_clean_report_stores_no_validation(self):
+    owner = _FakeOwner(chat_response={"choices": [{"message": {"content": _valid_llm_response_content()}}]})
+    out = _run(owner, job_id="j1", findings=[{"severity": "HIGH", "title": "x", "cve": ["CVE-2021-41773"]}],
+               aggregated_report={})
+    self.assertNotIn("error", out)
+    self.assertNotIn("validation", out)
 
   def test_persists_fallback_when_chat_returns_error(self):
     # Chat endpoint returns an error envelope. The adapter's

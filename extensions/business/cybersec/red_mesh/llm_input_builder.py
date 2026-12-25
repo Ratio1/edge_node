@@ -43,13 +43,15 @@ module for any reference to raw scan_results outside this builder.
 from __future__ import annotations
 
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
 from .constants import GRAYBOX_ANON_CUT_PATHS_KEPT
 from .cvss_entries import cvss_entries, is_cvss_vector
-from .credential_redaction import redact_credential_text
+from .credential_redaction import BAD_CHARS, redact_credential_text
 from .cve_view import apply_triage, build_cve_view, drop_closed, effective_kev, filter_listed, summarize_view
+from .llm_secret_mask import KnownSecrets, mask_prompt_text, mask_scan_data
 from .models.finding_schema import is_coverage_result as _is_coverage_result
 
 
@@ -73,11 +75,6 @@ MAX_TAGS_PER_FINDING = 8
 # Guard patterns
 # ---------------------------------------------------------------------
 
-# Control + zero-width characters — strip outright.
-_BAD_CHARS = re.compile(
-  r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f​‌‍⁠﻿]"
-)
-
 # Prompt-injection sentinels. We escape the boundaries so the model
 # treats them as text rather than control. These patterns are case-
 # insensitive substrings, escaped with marker brackets.
@@ -95,11 +92,15 @@ _INJECTION_PATTERNS = (
 )
 
 
+# The job's secrets during one `build_llm_input` call.
+_SECRETS: ContextVar[KnownSecrets | None] = ContextVar("llm_input_secrets", default=None)
+
+
 def _sanitize(value: Any, max_chars: int = 0) -> str:
   """Apply the guard transforms to a single string.
 
   Steps:
-    1. Coerce to str.
+    1. Coerce to str, and mask the job's secrets before anything is cut.
     2. Mask credential pairs (RM-064: this builder has three callers and only
        one of them redacted the report first; the narrative the model writes
        is persisted separately, so the rule has to run here).
@@ -109,8 +110,12 @@ def _sanitize(value: Any, max_chars: int = 0) -> str:
   """
   if value is None:
     return ""
-  s = redact_credential_text(str(value))
-  s = _BAD_CHARS.sub("", s)
+  s = str(value)
+  secrets = _SECRETS.get()
+  if secrets is not None:
+    s = mask_prompt_text(s, secrets, max_chars)
+  s = redact_credential_text(s)
+  s = BAD_CHARS.sub("", s)
   for pat in _INJECTION_PATTERNS:
     # Replace the matched pattern with a textual escape so the model
     # sees it but doesn't treat it as a directive.
@@ -175,7 +180,17 @@ class LlmInput:
 # ---------------------------------------------------------------------
 
 
-def build_llm_input(
+def build_llm_input(*, secrets: KnownSecrets | None = None, **inputs) -> LlmInput:
+  """Construct the LLM context payload. With `secrets`, every string taken into it is masked before it is
+  cut. The other parameters are those of `_build`."""
+  token = _SECRETS.set(secrets)
+  try:
+    return _build(**inputs)
+  finally:
+    _SECRETS.reset(token)
+
+
+def _build(
   *,
   findings: list[dict] | None,
   aggregated_report: dict | None = None,
@@ -184,7 +199,7 @@ def build_llm_input(
   triage: dict | None = None,
   job_config: dict | None = None,
 ) -> LlmInput:
-  """Construct the LLM context payload.
+  """The payload behind `build_llm_input`.
 
   Parameters
   ----------
@@ -253,7 +268,9 @@ def build_llm_input(
     truncated_findings=len(real_findings) - len(out_findings),
   )
   if cve_view:
-    scan_summary["cve_view"] = summarize_view(cve_view)
+    view = summarize_view(cve_view)  # its strings come from finding text and pass no `_sanitize`
+    secrets = _SECRETS.get()
+    scan_summary["cve_view"] = view if secrets is None else mask_scan_data(view, secrets)
   return LlmInput(
     engagement_summary=_summarize_engagement(engagement),
     scan_summary=scan_summary,
