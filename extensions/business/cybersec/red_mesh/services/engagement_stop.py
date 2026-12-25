@@ -1,5 +1,5 @@
-"""RM-165 stop-all per engagement (contracts/roe-targeting-and-reach.md) and RM-164 Phase 2b (closes I-116 for
-`roe_strict`): what every node does with its engagement row on each `process()` tick.
+"""RM-165 stop-all per engagement (contracts/roe-targeting-and-reach.md) and RM-360 (a single-pass job stops when
+its engagement ends): what every node does with its engagement row on each `process()` tick.
 
 The marker is the engagement's `stop_all_generation`. A job carries the generation it was launched under
 (`engagement_stop_generation`, 0 when absent); a higher one on the row halts it. No clock is compared, so a job
@@ -11,7 +11,6 @@ from datetime import datetime
 
 from ..constants import JOB_STATUS_RUNNING, JOB_STATUS_SCHEDULED_FOR_STOP, RUN_MODE_CONTINUOUS_MONITORING
 from ..repositories import JobStateRepository
-from ..tenancy.engagements import ROE_STRICT
 
 STOP_ALL_REASON = "engagement_stop_all"
 STOP_ALL_READ_SECONDS = 15
@@ -72,6 +71,12 @@ def engagement_stop_state(owner, job_specs, *, fresh=False):
   return state
 
 
+# The reasons an engagement ends (`_end_reason` in tenancy/administration.py, `contract_expired` with RM-358). A node
+# report carries one back to the launcher, which accepts no other value.
+ENGAGEMENT_END_REASONS = ("engagement_not_found", "engagement_revoked", "engagement_expired", "contract_archived",
+                          "contract_expired")
+
+
 def stop_all_due(job_specs, state):
   return state is not None and state["generation"] > (job_specs.get("engagement_stop_generation") or 0)
 
@@ -80,19 +85,19 @@ def halt_reason(job_specs, state):
   """Why this node must halt its threads of the job now, or None."""
   if stop_all_due(job_specs, state):
     return STOP_ALL_REASON
-  # RM-164 (I-116): a `roe_strict` single-pass job ends with its window or a revoke; a continuous job's end is
-  # the launcher's hard stop (finalization), which every node follows through the STOPPED status.
-  if (state is not None and state["ended"] and job_specs.get("safety_profile") == ROE_STRICT
-      and job_specs.get("run_mode") != RUN_MODE_CONTINUOUS_MONITORING):
+  # RM-360: every single-pass job ends with its window, a revoke or an archived contract; a continuous job's end
+  # is the launcher's hard stop (finalization), which every node follows through the STOPPED status.
+  if state is not None and state["ended"] and job_specs.get("run_mode") != RUN_MODE_CONTINUOUS_MONITORING:
     return state["ended"]
   return None
 
 
 def halt_local_engagement_jobs(owner):
   """Every node, every tick: stop this node's own worker threads (scan and model test) of a job whose engagement
-  saw a newer stop-all, or whose `roe_strict` single-pass window ended. No launcher is waited for; each thread
-  exits at its next stop check, and the normal close marks this node's entry finished and cancelled (the
-  acknowledgement the launcher's `stop_all_overdue` reads)."""
+  saw a newer stop-all, or whose single-pass engagement ended. No launcher is waited for; each thread exits at its
+  next stop check, and the normal close marks this node's entry finished and cancelled (the acknowledgement the
+  launcher's `stop_all_overdue` reads). A thread halted for an end carries `engagement_halt` into its report, which
+  is how the launcher tells a cut-short pass from a finished one."""
   scan_jobs = getattr(owner, "scan_jobs", None) or {}
   model_jobs = getattr(owner, "model_test_jobs", None) or {}
   for job_id in list(dict.fromkeys([*scan_jobs, *model_jobs])):
@@ -120,6 +125,11 @@ def _halt_local_job(owner, job_id, scan_jobs, model_jobs):
     stop_event = getattr(worker, "stop_event", None)
     if stop_event is not None and stop_event.is_set():
       continue
+    if reason != STOP_ALL_REASON:
+      state = getattr(worker, "state", None)
+      if not isinstance(state, dict) or state.get("done"):
+        continue  # it finished before the end: its result is whole
+      state["engagement_halt"] = reason
     owner.P(f"[STOP-ALL] Halting local worker of job {job_id} ({reason})", color='y')
     worker.stop()
 

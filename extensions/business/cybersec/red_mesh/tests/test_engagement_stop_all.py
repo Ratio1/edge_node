@@ -263,27 +263,12 @@ class TestLauncherStopAll(unittest.TestCase):
     self.assertEqual(owner.job["pass_reports"], [])
 
   def test_a_pass_whose_workers_all_finished_normally_finalizes_with_its_report(self):
-    for state, profile in (({"generation": 1}, None), ({"ended": "engagement_revoked"}, "roe_strict"),
-                           ({"ended": "engagement_expired"}, "roe_strict")):
+    for state in ({"generation": 1}, {"ended": "engagement_revoked"}, {"ended": "engagement_expired"}):
       with self.subTest(state=state):
         owner = LauncherOwner(StopStateService(**state), continuous=False)
         owner.current_allowed = False  # no queued analysis: the pass is recorded on this tick
-        if profile:
-          owner.job["safety_profile"] = profile
         maybe_finalize_pass(owner)
         self.assertEqual((owner.job["job_status"], len(owner.job["pass_reports"])), ("FINALIZED", 1))
-
-  def test_a_roe_strict_single_pass_job_whose_nodes_halted_on_the_end_ends_stopped(self):
-    owner = LauncherOwner(StopStateService(ended="engagement_expired"), continuous=False, reason="engagement_expired")
-    owner.job["safety_profile"] = "roe_strict"
-    owner.job["workers"]["node-a"] = {"finished": True, "canceled": True, "report_cid": "worker-report",
-                                      "start_port": 443, "end_port": 443}
-    maybe_finalize_pass(owner)
-    self.assertEqual((owner.job["job_status"], owner.job["pass_reports"]), ("STOPPED", []))
-    lax = LauncherOwner(StopStateService(ended="engagement_expired"), continuous=False, reason="engagement_expired")
-    lax.current_allowed = False
-    maybe_finalize_pass(lax)
-    self.assertEqual(lax.job["job_status"], "FINALIZED")  # a lax single-pass job is not stopped by its end
 
   def test_an_entry_still_open_60_seconds_after_the_marker_is_named_once(self):
     owner = LauncherOwner(StopStateService(generation=1)).running_pass()
@@ -311,6 +296,7 @@ class TestLauncherStopAll(unittest.TestCase):
 class FakeWorker:
   def __init__(self):
     self.stopped = 0
+    self.state = {"done": False}
     self.stop_event = SimpleNamespace(is_set=lambda: self.stopped > 0)
     self.thread = SimpleNamespace(is_alive=lambda: True)
 
@@ -381,14 +367,24 @@ class TestNodeHalt(unittest.TestCase):
     owner.now += 20
     self.assertEqual(engagement_stop_state(owner, owner.job)["generation"], 2)
 
-  def test_a_roe_strict_single_pass_job_halts_when_its_engagement_ended(self):
-    for profile, run_mode, halted in (("roe_strict", "SINGLEPASS", 1), (None, "SINGLEPASS", 0),
-                                      ("roe_strict", "CONTINUOUS_MONITORING", 0)):
+  def test_a_single_pass_job_of_any_profile_halts_and_marks_its_threads_when_its_engagement_ended(self):
+    for profile, run_mode, halted in (("roe_strict", "SINGLEPASS", 1), (None, "SINGLEPASS", 1),
+                                      (None, "CONTINUOUS_MONITORING", 0)):
       with self.subTest(profile=profile, run_mode=run_mode):
         job = {"run_mode": run_mode, **({"safety_profile": profile} if profile else {})}
         owner = NodeOwner(StopStateService(ended="engagement_revoked"), **job)
+        model = FakeWorker()
+        owner.model_test_jobs = {"job-1": model}
         halt_local_engagement_jobs(owner)
-        self.assertEqual(owner.worker.stopped, halted)
+        self.assertEqual((owner.worker.stopped, model.stopped), (halted, halted))
+        self.assertEqual(owner.worker.state.get("engagement_halt"), "engagement_revoked" if halted else None)
+
+  def test_a_thread_that_already_finished_is_not_marked_as_cut_short(self):
+    owner = NodeOwner(StopStateService(ended="engagement_revoked"))
+    owner.worker.state["done"] = True
+    halt_local_engagement_jobs(owner)
+    self.assertEqual(owner.worker.stopped, 0)
+    self.assertNotIn("engagement_halt", owner.worker.state)
 
   def test_one_unreadable_record_does_not_end_the_tick(self):
     owner = NodeOwner(StopStateService(generation=1))
