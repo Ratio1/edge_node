@@ -1536,17 +1536,17 @@ class TestStopServedByAnotherNode(unittest.TestCase):
     a.scan_jobs["job-1"]["w"].stop.assert_not_called()
     a.model_test_jobs["job-1"].stop.assert_not_called()
 
-  def test_a_hard_stop_marks_only_the_serving_nodes_own_entry(self):
+  def test_a_hard_stop_leaves_every_scanning_nodes_entry_open_until_its_thread_exits(self):
     from extensions.business.cybersec.red_mesh.services.engagement_stop import overdue_nodes
-    for serving, finished in ((1, []), (2, [self.C])):
+    for serving in (1, 2):  # B does not scan the job, C does
       nodes = self._nodes()
       control.stop_monitoring(nodes[serving], "job-1", "HARD")
       job = JobStateRepository(nodes[0]).get_job("job-1")
       self.assertEqual((job["job_status"], set(job["workers"])), ("STOPPED", {self.A, self.C}))
-      self.assertEqual([addr for addr, entry in job["workers"].items() if entry["finished"]], finished)
+      self.assertFalse(any(entry["finished"] for entry in job["workers"].values()))
       job["execution_binding"] = {"participant_order": [self.A, self.C]}
       job["timeline"] = [{"type": "stopped", "meta": {"reason": "engagement_stop_all", "stop_all_at": "1970-01-01T00:00:00+00:00"}}]
-      self.assertEqual(overdue_nodes(nodes[0], job), [addr for addr in (self.A, self.C) if addr not in finished])
+      self.assertEqual(overdue_nodes(nodes[0], job), [self.A, self.C])
 
   def test_a_stop_the_record_did_not_take_tells_no_soc_and_answers_no_success(self):
     for action in (control.stop_monitoring, control.stop_and_delete_job):

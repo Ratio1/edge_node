@@ -1,5 +1,6 @@
 """RM-165 stop-all per engagement (contracts/roe-targeting-and-reach.md) and RM-360 (a single-pass job stops when
-its engagement ends): what every node does with its engagement row on each `process()` tick.
+its engagement ends): what every node does with its engagement row on each `process()` tick. And RM-362: whether
+every node of a stopped job has confirmed that its threads exited.
 
 The marker is the engagement's `stop_all_generation`. A job carries the generation it was launched under
 (`engagement_stop_generation`, 0 when absent); a higher one on the row halts it. No clock is compared, so a job
@@ -9,8 +10,11 @@ launched after a resume is not stopped by the earlier marker. A node reads each 
 
 from datetime import datetime
 
-from ..constants import JOB_STATUS_RUNNING, JOB_STATUS_SCHEDULED_FOR_STOP, RUN_MODE_CONTINUOUS_MONITORING
+from ..constants import (
+  JOB_STATUS_RUNNING, JOB_STATUS_SCHEDULED_FOR_STOP, JOB_STATUS_STOPPED, RUN_MODE_CONTINUOUS_MONITORING,
+)
 from ..repositories import JobStateRepository
+from .reconciliation import _matched_live_progress, _safe_int
 
 STOP_ALL_REASON = "engagement_stop_all"
 STOP_ALL_READ_SECONDS = 15
@@ -77,6 +81,82 @@ ENGAGEMENT_END_REASONS = ("engagement_not_found", "engagement_revoked", "engagem
                           "contract_expired")
 
 
+# What a thread's report may carry as `engagement_halt`: it was cut short, and it never goes to the analysis provider.
+OPERATOR_STOP_REASON = "operator"
+CUT_SHORT_REASONS = (*ENGAGEMENT_END_REASONS, STOP_ALL_REASON, OPERATOR_STOP_REASON, "worker_unreachable", "worker_error")
+
+
+def cut_short(worker, reason):
+  """Stop one worker thread; one that had not finished says in its report that it was cut short (RM-360, RM-362)."""
+  state = getattr(worker, "state", None)
+  if isinstance(state, dict) and not state.get("done"):
+    state.setdefault("engagement_halt", reason if reason in CUT_SHORT_REASONS else OPERATOR_STOP_REASON)
+  worker.stop()
+
+
+def _confirmed(job_specs, node, live_rows):
+  """The node's threads of the job exited: its worker entry says so, or its own `:live` row of this pass does."""
+  entry = (job_specs.get("workers") or {}).get(node) or {}
+  # A node on the code before RM-362 marked its own entry when it served the stop, before its threads exited:
+  # finished and canceled with no report is that mark, not a confirmation.
+  stop_time_mark = (entry.get("canceled") and not entry.get("report_cid") and not entry.get("terminal_reason")
+                    and "model_test_worker_status" not in entry)
+  if entry.get("finished") and not stop_time_mark:
+    return True
+  live, _ = _matched_live_progress(job_specs.get("job_id"), node, _safe_int(job_specs.get("job_pass", 1), 1),
+                                   _safe_int(entry.get("assignment_revision", 1), 1), live_rows)
+  return bool(live is not None and live.finished)
+
+
+def confirm_idle_node(owner, job_specs):
+  """RM-362: this node runs no thread of a STOPPED job but never closed it (it restarted, or never started one), so
+  it publishes its finished row here. Call it only when `scan_jobs` does not hold the job.
+
+  An entry already marked finished is left alone: it is a confirmation, or the stop-time mark of older code.
+  """
+  repo = _job_repo(owner)
+  job_id, node = job_specs.get("job_id"), owner.ee_addr
+  entry = job_specs["workers"][node]
+  if job_specs.get("job_status") != JOB_STATUS_STOPPED or entry.get("finished"):
+    return
+  key = f"{job_id}:{node}"
+  row = repo.get_live_progress(key)
+  if _confirmed(job_specs, node, {key: row}):
+    return
+  if row is None and key in (repo.list_live_progress() or {}):
+    return  # listed but unreadable: it may name a report, so it is not overwritten
+  if (repo.get_job(job_id) or {}).get("job_status") != JOB_STATUS_STOPPED:
+    return  # purged meanwhile: a row now would outlive the job
+  pass_nr, now = _safe_int(job_specs.get("job_pass", 1), 1), owner.time()
+  kept = row if isinstance(row, dict) and row.get("pass_nr") == pass_nr else {"phase": "done"}
+  repo.put_live_progress_model({
+    **kept, "job_id": job_id, "worker_addr": node, "pass_nr": pass_nr,
+    "assignment_revision_seen": _safe_int(entry.get("assignment_revision", 1), 1),
+    "finished": True, "canceled": True, "updated_at": now, "last_seen_at": now})
+  owner.P(f"Confirmed the stop of job {job_id}: this node runs no thread of it")
+
+
+def stop_confirmation(job_specs, live_rows, now):
+  """RM-362: the answer fields of a STOPPED job; {} for any other job, and for an archive stored without them.
+
+  `stop_confirmed` is true once every assigned node confirmed. `stop_unconfirmed_nodes` names the others
+  `STOP_ALL_OVERDUE_SECONDS` after the stop (at once when the record holds no stop time). An archive stub keeps
+  the list it was archived with.
+  """
+  if job_specs.get("job_status") != JOB_STATUS_STOPPED:
+    return {}
+  stop_info = job_specs.get("stop_info") or {}
+  if job_specs.get("job_cid"):
+    nodes = stop_info.get("unconfirmed_nodes")
+    return {} if nodes is None else {"stop_confirmed": not nodes, "stop_unconfirmed_nodes": nodes}
+  waiting = [node for node in job_specs.get("workers") or {} if not _confirmed(job_specs, node, live_rows)]
+  try:
+    overdue = now - datetime.fromisoformat(stop_info["at"]).timestamp() >= STOP_ALL_OVERDUE_SECONDS
+  except (KeyError, TypeError, ValueError):
+    overdue = True
+  return {"stop_confirmed": not waiting, "stop_unconfirmed_nodes": waiting if overdue else []}
+
+
 def stop_all_due(job_specs, state):
   return state is not None and state["generation"] > (job_specs.get("engagement_stop_generation") or 0)
 
@@ -129,9 +209,8 @@ def _halt_local_job(owner, job_id, scan_jobs, model_jobs):
       state = getattr(worker, "state", None)
       if not isinstance(state, dict) or state.get("done"):
         continue  # it finished before the end: its result is whole
-      state["engagement_halt"] = reason
     owner.P(f"[STOP-ALL] Halting local worker of job {job_id} ({reason})", color='y')
-    worker.stop()
+    cut_short(worker, reason)
 
 
 def engagement_jobs(owner, tenant_id, engagement_id):
@@ -171,7 +250,7 @@ def serve_stop_all(owner, data):
 
 
 def overdue_nodes(owner, job_specs):
-  """The participants still open `STOP_ALL_OVERDUE_SECONDS` after the stop-all that stopped this job, once."""
+  """The participants not confirmed `STOP_ALL_OVERDUE_SECONDS` after the stop-all that stopped this job, once."""
   timeline = job_specs.get("timeline") or []
   stopped = next((event for event in timeline if event.get("type") == "stopped"
                   and (event.get("meta") or {}).get("reason") == STOP_ALL_REASON), None)
@@ -184,7 +263,6 @@ def overdue_nodes(owner, job_specs):
   if owner.time() - at < STOP_ALL_OVERDUE_SECONDS:
     return []
   binding = job_specs.get("execution_binding") or {}
-  workers = job_specs.get("workers") or {}
-  return [node for node in binding.get("participant_order") or []
-          if not (workers.get(node) or {}).get("finished")]
+  live_rows = _job_repo(owner).list_live_progress() or {}
+  return [node for node in binding.get("participant_order") or [] if not _confirmed(job_specs, node, live_rows)]
 

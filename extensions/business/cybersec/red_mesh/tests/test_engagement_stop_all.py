@@ -221,7 +221,7 @@ class TestLauncherStopAll(unittest.TestCase):
     stopped = owner.events("stopped")
     self.assertEqual(len(stopped), 1)
     self.assertEqual(stopped[0]["meta"], {"reason": "engagement_stop_all", "stop_all_at": STOP_AT})
-    self.assertTrue(owner.job["workers"]["node-a"]["canceled"])
+    self.assertTrue(owner.job["workers"]["node-a"]["finished"])
     self.assertIn("job_stopped_engagement_stop_all", [event for event, _ in owner.audit])
 
   def test_a_job_launched_after_the_resume_is_not_stopped_by_the_earlier_marker(self):
