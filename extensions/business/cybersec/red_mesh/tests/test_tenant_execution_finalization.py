@@ -372,6 +372,9 @@ class TestMissingWorkerReport(unittest.TestCase):
     self.assertEqual(event["meta"]["missing_workers"], missing)
     for entry in owner.job["workers"].values():
       self.assertTrue(entry["report_cid"])  # the record keeps every CID
+    # A monitor's archive prunes `workers`; the event, kept in the archive timeline, still names every report.
+    self.assertEqual((event["meta"]["pass_nr"], event["meta"]["worker_reports"]),
+                     (1, {addr: {"report_cid": entry["report_cid"]} for addr, entry in owner.job["workers"].items()}))
 
   def test_one_unreadable_report_fails_the_job_instead_of_a_partial_pass(self):
     owner = _two_worker_owner({"report-node-b": 99})

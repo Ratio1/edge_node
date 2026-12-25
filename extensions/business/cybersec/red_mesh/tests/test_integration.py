@@ -1717,6 +1717,28 @@ class TestPhase14Purge(unittest.TestCase):
     }
     self.assertEqual(triage_audit_deletes, {("test-instance:triage:audit", "job-1:f-1")})
 
+  def test_purge_deletes_the_reports_of_a_failed_pass_named_only_in_the_archive_timeline(self):
+    plugin = self._make_plugin()
+    job_specs = {"job_id": "job-1", "job_status": "FAILED", "job_cid": "cid-archive"}
+    plugin.chainstore_hget.return_value = job_specs
+    archive = {"passes": [], "timeline": [
+      {"type": "created", "meta": {}},
+      {"type": "worker_report_missing", "meta": {"pass_nr": 2, "worker_reports": {
+        "worker-A": {"report_cid": "cid-wr-A"}, "worker-B": {"report_cid": "cid-wr-B"}}}},
+    ]}
+    finding = {"evidence_artifacts": [{"raw_evidence_cid": "cid-evidence"}]}
+    report = {"graybox_results": {"443": {"probe": {"findings": [finding]}}}}
+    plugin.r1fs.get_json.side_effect = lambda cid, *args, **kwargs: archive if cid == "cid-archive" else report
+    plugin.r1fs.delete_file.return_value = True
+    plugin.chainstore_hgetall.side_effect = lambda *, hkey: {}
+    plugin._normalize_job_record = MagicMock(return_value=("job-1", job_specs))
+
+    result = _purge_job_service(plugin, "job-1")
+
+    self.assertEqual(result["status"], "success")
+    self.assertEqual({c.args[0] for c in plugin.r1fs.delete_file.call_args_list},
+                     {"cid-archive", "cid-wr-A", "cid-wr-B", "cid-evidence"})
+
   def test_purge_finalized_no_pass_report_cids(self):
     """Finalized purge does NOT try to delete individual pass report CIDs (they are inside archive)."""
     Plugin = self._get_plugin_class()

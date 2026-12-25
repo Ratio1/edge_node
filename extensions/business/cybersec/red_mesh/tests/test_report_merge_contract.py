@@ -17,6 +17,7 @@ from extensions.business.cybersec.red_mesh.graybox.worker import (
   GrayboxLocalWorker, _concatenate, _sum_per_key,
 )
 from extensions.business.cybersec.red_mesh.worker import PentestLocalWorker
+from extensions.business.cybersec.red_mesh.worker.transport_guard import TransportPolicy
 
 from .test_finalization_aggregation import _Host
 
@@ -194,6 +195,7 @@ class TestThreadMerge(unittest.TestCase):
 
 def _graybox_status(idx):
   return {
+    "transport_rate_cap": {"per_target": 10, "node_share": (10, 4, 5)[idx]},  # the strictest share applied
     "graybox_results": {f"/p{idx}": {"_graybox_t": {"findings": [_finding(f"gb-{idx}")]}}},
     "service_info": {f"80{idx}": {"_svc": {"findings": [_finding(f"gsvc-{idx}")]}}},
     "web_tests_info": {f"80{idx}": {"_web": {"findings": [_finding(f"gweb-{idx}")]}}},
@@ -236,6 +238,7 @@ def _network_status(idx):
   s["canceled"] = idx == 2
   s["done"] = idx != 1
   s["resume_events"] = [{"resumed_at": 1.5 + idx}]
+  s["transport_rate_cap"] = {"per_target": 10, "node_share": (10, 4, 5)[idx]}
   return s
 
 
@@ -268,6 +271,8 @@ class TestFieldMapContract(unittest.TestCase):
     elif func is _sum_per_key:
       for key in {k for v in values for k in v}:
         self.assertEqual(out[key], sum(v.get(key, 0) for v in values), f"{name}.{key}")
+    elif name == "transport_rate_cap":
+      self.assertEqual(out, {"per_target": 10, "node_share": 4})
     elif func is _concatenate:
       self.assertEqual(len(out), sum(len(v) for v in values), f"{name}: entries were dropped")
       for value in values:
@@ -326,6 +331,7 @@ class TestEveryStatusKeyHasARule(unittest.TestCase):
       cves_not_applicable={"x": 1}, resume_events=[{"resumed_at": 1.0}],
     )
     for cls, worker in ((PentestLocalWorker, pentest), (GrayboxLocalWorker, _make_worker())):
+      worker.transport_policy = TransportPolicy("127.0.0.1", rate={"per_target": 10, "node_share": 5})
       registry = set(cls.get_worker_specific_result_fields())
       first_wins = set(cls.FIRST_WINS_RESULT_FIELDS)
       self.assertFalse(registry & first_wins, f"{cls.__name__}: field in both sets")

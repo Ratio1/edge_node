@@ -359,7 +359,9 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
       archive = artifacts.get_json(job_cid)
       if isinstance(archive, dict):
         owner.P(f"[PURGE] Archive fetched OK, {len(archive.get('passes', []))} passes")
-        for pi, pass_data in enumerate(archive.get("passes", [])):
+        # A pass that failed on a missing report has no pass entry: its timeline event names the worker reports.
+        failed_passes = [event.get("meta") or {} for event in archive.get("timeline") or [] if isinstance(event, dict)]
+        for pi, pass_data in enumerate([*archive.get("passes", []), *failed_passes]):
           _track(pass_data.get("aggregated_report_cid"), f"archive.passes[{pi}].aggregated_report_cid")
           for addr, wr in (pass_data.get("worker_reports") or {}).items():
             if isinstance(wr, dict):

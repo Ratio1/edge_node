@@ -1,6 +1,7 @@
 import time as _time
 from datetime import datetime, timezone
 
+from ..attestation_v2.scan_events import record_stopped
 from ..constants import JOB_STATUS_FAILED
 from ..models import WorkerProgress
 from .config import resolve_config_block
@@ -264,8 +265,7 @@ def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, 
       worker_entry["result"] = None
       if _fail_job_on_worker_error(owner, job_specs, worker_addr, live.error_class, pass_nr):
         failed = True
-        if "stop_info" not in job_specs:
-          job_specs["stop_info"] = build_stop_info(owner, job_specs, "worker_error", "system", live_payloads=live_payloads)
+        record_stopped(owner, job_specs, stop_type="HARD", pass_nr=pass_nr)  # "Scan stopped" lists worker error
       changed_workers.append(worker_addr)
       continue
 
@@ -301,11 +301,19 @@ def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, 
   else:
     repo.put_job(normalized_key, job_specs)
     written = job_specs
-  if announce and written is not None:
+  # A terminal record stored meanwhile (a hard stop) is answered instead of this failure: announce nothing.
+  if (announce and isinstance(written, dict) and written.get("job_status") == JOB_STATUS_FAILED
+      and written.get("failure_message") == job_specs.get("failure_message")):
+    soc_status = job_specs.get("soc_event_status")
     emit_lifecycle_event(
       owner, job_specs, event_type="redmesh.job.failed", event_action="failed",
       event_outcome="failure", pass_nr=pass_nr,
     )
+    if job_specs.get("soc_event_status") != soc_status:
+      if callable(writer):  # the delivery result; a record written since is kept
+        writer(normalized_key, job_specs, context="reconcile_from_live", reject_stale=True)
+      else:
+        repo.put_job(normalized_key, job_specs)
   _stats_inc(stats, "changed_workers", len(changed_workers))
   return True
 

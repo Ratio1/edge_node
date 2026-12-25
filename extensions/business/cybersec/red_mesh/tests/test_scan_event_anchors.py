@@ -1301,15 +1301,14 @@ class TestEveryStopIsRecorded(unittest.TestCase):
         ("soft", lambda: self._monitor_stop("SOFT"), "SCHEDULED_FOR_STOP", "stopped:SOFT:1"),
         ("other caller text", lambda: self._monitor_stop("later"), "SCHEDULED_FOR_STOP", "stopped:UNKNOWN:1"),
         ("hard", lambda: self._monitor_stop("HARD"), "STOPPED", "stopped:HARD:1"),
-        ("worker unreachable", self._unreachable_stop, "STOPPED", "stopped:HARD:2")):
+        ("worker unreachable", self._unreachable_stop, "STOPPED", "stopped:HARD:2"),
+        ("live worker_error", self._worker_error_stop, "FAILED", "stopped:HARD:2")):
       with self.subTest(label):
         persisted = stop()
         self.assertEqual((persisted["job_status"], [i["key"] for i in persisted.get("anchor_intents") or []]), (status, [key]))
 
-  def test_a_worker_error_fails_the_job_and_records_no_stop_intent(self):
-    """FAILED is not a stop: like the other FAILED paths it owes no `stopped` anchor."""
-    persisted = self._worker_error_stop(runs=2)
-    self.assertEqual((persisted["job_status"], persisted.get("anchor_intents")), ("FAILED", None))
+  def test_reconciling_a_worker_error_job_twice_records_one_stop_intent(self):
+    self.assertEqual([i["key"] for i in self._worker_error_stop(runs=2)["anchor_intents"]], ["stopped:HARD:2"])
 
   def test_a_stop_is_recorded_beside_a_first_intent_that_is_not_a_dict(self):
     job = _job(anchor_intents=["garbage"])

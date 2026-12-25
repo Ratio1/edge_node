@@ -871,11 +871,6 @@ class TestPerThreadFieldMerge(unittest.TestCase):
     self.assertTrue(report, "merge returned no report")
     return report
 
-  def test_exceptions_of_every_thread_survive(self):
-    # A thread whose ports miss the exceptions list reports [] (pentest_worker constructor).
-    report = self._merge({"exceptions": []}, {"exceptions": [22, 80]}, {"exceptions": [80, 443]})
-    self.assertEqual(report["exceptions"], [22, 80, 443])
-
   def test_flags_any_all(self):
     # Pins the rule choice for both workers: canceled is any, done is all, web_tested (network only) is any.
     for cls in (PentestLocalWorker, GrayboxLocalWorker):

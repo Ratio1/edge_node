@@ -1,3 +1,4 @@
+from copy import deepcopy
 import pickle
 import shutil
 import sys
@@ -41,7 +42,7 @@ class TestWorkerReconciliation(unittest.TestCase):
     owner._get_job_state_repository.return_value = repo
     owner._normalize_job_record.return_value = (job_specs.get("job_id", "job-1"), job_specs)
     owner._emit_timeline_event = MagicMock()
-    owner._write_job_record = MagicMock()
+    owner._write_job_record = MagicMock(side_effect=lambda key, specs, **kwargs: specs)  # stored as sent
     return owner, repo
 
   def _terminal_live_payload(self, job_id="job-1", worker_addr="worker-A", pass_nr=2, revision=3, cid="QmAAA"):
@@ -594,13 +595,46 @@ class TestWorkerReconciliation(unittest.TestCase):
     self.assertEqual(owner._write_job_record.call_count, 1)
 
   def test_failed_lifecycle_event_needs_execution_and_a_stored_record(self):
-    for allowed, written in ((False, {}), (True, None)):
+    stopped = {"job_status": "STOPPED"}  # a hard stop stored meanwhile wins the write
+    for allowed, written in ((False, {}), (True, None), (True, stopped)):
       job_specs, owner = self._two_errored_workers()
+      owner._write_job_record.side_effect = None
       owner._write_job_record.return_value = written
       with patch("extensions.business.cybersec.red_mesh.services.reconciliation.emit_lifecycle_event") as lifecycle, \
            patch("extensions.business.cybersec.red_mesh.services.finalization._execution_operation_allowed", return_value=allowed):
         reconcile_workers_from_live(owner, "job-1")
       lifecycle.assert_not_called()
+
+  def test_the_delivery_result_of_the_failed_event_is_stored_unless_the_record_moved_on(self):
+    from .test_api import TestPhase2PassFinalization
+    Plugin = TestPhase2PassFinalization()._get_plugin_class()
+    for moved_on in (False, True):
+      with self.subTest(moved_on=moved_on):
+        job_specs, owner = self._two_errored_workers()
+        repo = owner._get_job_state_repository()
+        stored = {"job": deepcopy(job_specs)}
+        repo.get_job.side_effect = lambda job_id: deepcopy(stored["job"])
+
+        def put_job(job_id, record):
+          stored["job"] = deepcopy(record)
+          return record
+        repo.put_job.side_effect = put_job
+        owner._write_job_record = lambda key, specs, **kwargs: Plugin._write_job_record(owner, key, specs, **kwargs)
+
+        def emit(_owner, specs, **kwargs):
+          specs["soc_event_status"] = {"last_status": "sent"}
+          if moved_on:
+            stored["job"].update(job_revision=stored["job"]["job_revision"] + 1, newer=True)
+
+        with patch.object(Plugin, "_get_job_state_repository", return_value=repo), \
+             patch("extensions.business.cybersec.red_mesh.services.reconciliation.emit_lifecycle_event", side_effect=emit), \
+             patch("extensions.business.cybersec.red_mesh.services.finalization._execution_operation_allowed",
+                   return_value=True):
+          reconcile_workers_from_live(owner, "job-1")
+
+        self.assertEqual(stored["job"]["job_status"], "FAILED")
+        self.assertEqual(stored["job"].get("soc_event_status"), None if moved_on else {"last_status": "sent"})
+        self.assertEqual(stored["job"].get("newer"), True if moved_on else None)
 
   def test_terminal_error_keeps_a_job_the_user_already_stopped(self):
     job_specs = {

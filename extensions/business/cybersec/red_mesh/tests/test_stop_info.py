@@ -104,7 +104,8 @@ class TestStopInfoAtEachStopSite(unittest.TestCase):
     owner._normalize_job_record.side_effect = lambda key, raw: (key, raw)
     owner.time.return_value = 100.0
     self.assertTrue(reconcile_workers_from_live(owner, "job-1", live_payloads=payloads))
-    self.assert_info(job_specs, "worker_error", "system", 30.0, status="FAILED")
+    self.assertEqual(job_specs["job_status"], "FAILED")
+    self.assertNotIn("stop_info", job_specs)  # STOPPED-only: a FAILED job was not "stopped early"
 
   def test_a_finalized_job_has_no_stop_info(self):
     owner = EngagementOwner(continuous=False)

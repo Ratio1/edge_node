@@ -935,7 +935,9 @@ def maybe_finalize_pass(owner):
           owner, job_key, job_specs, job_id=job_id, pass_nr=job_pass,
           failure_class="worker_report_missing",
           message=f"{len(missing_workers)} finished worker report(s) could not be loaded",
-          meta={"missing_workers": missing_workers},
+          # A monitor's archive prunes `workers`: the timeline keeps this pass's report CIDs, and purge reads them.
+          meta={"missing_workers": missing_workers, "worker_reports": {
+            addr: {"report_cid": entry["report_cid"]} for addr, entry in workers.items() if entry.get("report_cid")}},
         )
         continue
       aggregated = (
