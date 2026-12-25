@@ -198,8 +198,13 @@ def test_a_file_row_anchored_by_its_body_hash_before_the_ruling_shows_no_file_sh
     _bind_job(fixture, ENGAGEMENT)
     _seed(fixture, "scan:job-1:completed:1", "scan", "completed", "greybox", "job-1",
           display={"pass": 1, "reportSha256": "ab" * 32})  # its hash is the body hash
-    [row] = _call(fixture)["data"]["rows"]
-    assert "fileSha256" not in row and "fileAlreadyAttested" not in row
+    store = JobStateRepository(fixture.owner)
+    contract = _seed(fixture, f"{fixture.tenant_id}:c_9:activated:1", "agreement", "activated", "contract", "c_9")
+    store.put_attest(fixture.tenant_id, contract,
+                     {**store.get_attest(fixture.tenant_id, contract), "content_sha256": "cd" * 32})
+    rows = _call(fixture)["data"]["rows"]
+    assert [row["status"] for row in rows] == ["anchored", "anchored"]
+    assert not any("fileSha256" in row or "fileAlreadyAttested" in row for row in rows)
 
 
 def test_a_stored_display_outside_the_known_keys_and_values_is_left_out():
