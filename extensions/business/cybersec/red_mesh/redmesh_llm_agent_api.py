@@ -522,9 +522,11 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       card_model = str(self.cfg_remote_llm_model or "").strip()
       api_key = self._remote_api_key()
       # The model name is shown, logged and sent. No word of a model name starts with `sk-`, as a key does, and a
-      # key of the third-party API is also known by its form where it was pasted onto a name.
-      if re.search(r"(?<![A-Za-z0-9])sk-|sk-[0-9a-f]{32}", card_model) or api_key and api_key in card_model:
-        self._warn_once("REMOTE_LLM_MODEL holds an API key. Using the default model.")
+      # key of the third-party API is also known by its form where it was pasted onto a name. An invisible character
+      # would hide a key from these forms, so only printable ASCII passes.
+      if re.search(r"(?<![A-Za-z0-9])sk-|sk-[0-9a-f]{32}", card_model) or api_key and api_key in card_model \
+          or not (card_model.isascii() and card_model.isprintable()):
+        self._warn_once("REMOTE_LLM_MODEL holds an API key or a character that is not printable ASCII. Using the default model.")
         card_model = ""
       model = card_model or DEFAULT_REMOTE_MODEL
       model_source = self._source("REMOTE_LLM_MODEL") if card_model else "default"

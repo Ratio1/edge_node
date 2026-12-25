@@ -514,7 +514,8 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
 
   def test_a_key_pasted_only_as_the_model_name_is_neither_shown_nor_sent(self):
     appended = agent_api.DEFAULT_REMOTE_MODEL + "sk-" + "0123456789abcdef" * 2
-    for pasted in ("sk-invented0123456789", "Bearer sk-invented0123456789", appended):
+    hidden = agent_api.DEFAULT_REMOTE_MODEL + "sk-\u200b" + "0123456789abcdef" * 2
+    for pasted in ("sk-invented0123456789", "Bearer sk-invented0123456789", appended, hidden):
       with self.subTest(pasted=pasted):
         plugin = _make_plugin(card={"LLM_PROVIDER": "remote", "REMOTE_LLM_MODEL": pasted})
         self.assertEqual(plugin._llm_settings()["model"], agent_api.DEFAULT_REMOTE_MODEL)
