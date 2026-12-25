@@ -49,6 +49,9 @@ class MemoryArtifacts:
     return cid
 
 
+AGENT_STATUS = {"status": "ok", "config": {"provider": "remote", "model": "remote-model", "model_n_ctx": None}}
+
+
 class QueuedExecutor:
   def __init__(self):
     self.submissions = []
@@ -74,7 +77,7 @@ class FinalizationOwner(_RedMeshLlmAgentMixin, _ReportMixin, _RiskScoringMixin):
     self.ee_addr = "node-a"
     self.ee_id = "node-a"
     self.cfg_instance_id = "deployment"
-    self.cfg_llm_agent = {"ENABLED": True, "PROVIDER": "remote", "MODEL": "deepseek-chat"}
+    self.cfg_llm_agent = {"ENABLED": True}
     self.cfg_monitor_interval = 60
     self.cfg_monitor_jitter = 0
     self.cfg_event_export = {"ENABLED": False}
@@ -161,8 +164,22 @@ class FinalizationOwner(_RedMeshLlmAgentMixin, _ReportMixin, _RiskScoringMixin):
   def _get_manual_analysis_executor(self):
     return self.executor
 
+  def semaphore_get_env(self):
+    return {"API_IP": "provider.example", "API_PORT": "8080"}
+
+  def _semaphore_get_keys(self):
+    return ["llm_agent"]
+
+  def get_upstream_config(self):
+    return {"LLM_AGENT": self.cfg_llm_agent}
+
+  def _materialize_per_node_config(self, config):
+    return config
+
   def _call_llm_agent_api(self, **kwargs):
     self.provider_calls.append(kwargs)
+    if kwargs["endpoint"] == "/status":
+      return deepcopy(AGENT_STATUS)
     return {"choices": [{"message": {"content": json.dumps({
       "executive_headline": "Verified exposure needs remediation.",
       "background_draft": "Authorized external assessment.",
@@ -228,7 +245,7 @@ class TestTenantExecutionFinalization(unittest.TestCase):
     owner = FinalizationOwner()
     maybe_finalize_pass(owner)
     owner.executor.run()
-    self.assertTrue(owner.provider_calls)
+    self.assertIn("/chat", [call["endpoint"] for call in owner.provider_calls])
     owner.job["job_revision"] += 1
 
     maybe_finalize_pass(owner)
@@ -264,21 +281,23 @@ class TestTenantExecutionFinalization(unittest.TestCase):
     class ProviderTransportOwner(FinalizationOwner):
       _call_llm_agent_api = _RedMeshLlmAgentMixin._call_llm_agent_api
     owner = ProviderTransportOwner()
-    owner.cfg_llm_agent_api_host = "provider.example"
-    owner.cfg_llm_agent_api_port = 8080
-    owner.cfg_llm_api_retries = 2
     maybe_finalize_pass(owner)
 
-    def revoke_after_response(*args, **kwargs):
+    def revoke_after_response(method, url, **kwargs):
+      if url.endswith("/status"):
+        return status
       owner.current_allowed = False
       response = requests.Response()
       response.status_code = 503
       response._content = b'{"error":"unavailable"}'
       return response
 
-    with patch("requests.post", side_effect=revoke_after_response) as post:
+    status = requests.Response()
+    status.status_code = 200
+    status._content = json.dumps(AGENT_STATUS).encode()
+    with patch("requests.Session.request", side_effect=revoke_after_response) as request:
       owner.executor.run()
-      self.assertEqual(post.call_count, 1)
+      self.assertEqual([call.args[0] for call in request.call_args_list], ["GET", "POST"])
 
   def test_completed_analysis_is_rechecked_immediately_before_pass_publication(self):
     owner = FinalizationOwner()
