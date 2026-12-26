@@ -27,15 +27,19 @@ def plugin_class():
 
 class Store:
   """The file store of every node; `down` fails each call, `hold` keeps an upload of the first job running until it is
-  set."""
+  set, `during` runs once in the middle of an upload."""
 
   def __init__(self, values):
     self.values, self.down, self.hold, self.uploads, self.deleted = values, False, None, 0, []
+    self.during = None
 
   def add_json(self, value, **kwargs):
     self.uploads += 1
     if self.hold is not None and value.get("start_port") == 444:
       self.hold.wait(10)
+    if self.during:
+      during, self.during = self.during, None
+      during()
     if self.down:
       raise OSError("store down")
     cid = f"artifact-{self.uploads}"
@@ -69,10 +73,10 @@ class Mesh:
       owner.chainstore_hkeys = lambda hkey, **kwargs: list(self._hash(hkey))
       owner.chainstore_hset = self._hset
     launcher._get_job_state_repository = lambda: JobStateRepository(launcher)
-    self.node = node
+    self.node, self.node_clock_ahead = node, 0
     self.plugin = plugin_class()
     node.ee_addr = node.ee_id = ME
-    node.cfg_instance_id, node.r1fs, node.time = "deployment", self.store, lambda: launcher.now
+    node.cfg_instance_id, node.r1fs, node.time = "deployment", self.store, lambda: launcher.now + self.node_clock_ahead
     node.P, node._log_audit_event, node._forget_execution_identity = MagicMock(), MagicMock(), MagicMock()
     node._count_all_findings, node.log = MagicMock(return_value=0), MagicMock()
     node.global_shmem = {"location_data": {"ip": "192.0.2.1"}}
@@ -217,8 +221,7 @@ class TestAFailedReportUploadIsTriedAgain(unittest.TestCase):
         mesh.run(100, 100)
         mesh.live[f"job-1:{ME}"]["upload_pending_since"] = since
         mesh.launcher_tick(519)
-        if since == 100:
-          self.assertEqual(mesh.job["job_status"], "RUNNING")
+        self.assertEqual(mesh.job["job_status"], "RUNNING")
         mesh.launcher_tick(520)
         if since == "bad":  # not a pending upload: ignored, as a finished row of an older node is
           self.assertEqual(mesh.job["job_status"], "RUNNING")
@@ -313,6 +316,35 @@ class TestAFailedReportUploadIsTriedAgain(unittest.TestCase):
       now = max(now, mesh.launcher.now) + 5
     self.assertEqual(tries, Counter({port: 3 for port in ports}))
     self.assertEqual({row.get("report_cid") for row in mesh.live.values()}, {f"report-{port}" for port in ports})
+
+  def test_a_node_whose_clock_is_off_is_waited_for_on_the_clock_of_the_launcher(self):
+    for ahead in (-430, 430):
+      with self.subTest("a healthy upload", ahead=ahead):
+        mesh = Mesh()
+        mesh.node_clock_ahead = ahead
+        mesh.store.during = lambda: mesh.launcher_tick(100)
+        mesh.run(100, 105)
+        self.assertEqual((mesh.job["job_status"], mesh.pass_nodes()), ("FINALIZED", {"node-a", ME}))
+      with self.subTest("another node failed", ahead=ahead):
+        mesh = Mesh()
+        mesh.node_clock_ahead = ahead
+        mesh.job["workers"]["node-c"] = {"start_port": 445, "end_port": 445, "finished": False}
+        mesh.live["job-1:node-c"] = {"job_id": "job-1", "worker_addr": "node-c", "pass_nr": 1, "finished": True,
+                                     "error_class": "launch_failed"}
+        mesh.store.down = True
+        mesh.run(100, 130)
+        self.assertEqual(mesh.job["job_status"], "RUNNING")
+        mesh.run(135, 150, store_back_at=140)
+        self.assertIsNotNone(mesh.job["workers"][ME]["report_cid"])
+      with self.subTest("the node is gone", ahead=ahead):
+        mesh = Mesh()
+        mesh.node_clock_ahead = ahead
+        mesh.store.down = True
+        mesh.run(100, 100)
+        mesh.launcher_tick(519)
+        self.assertEqual(mesh.job["job_status"], "RUNNING")
+        mesh.launcher_tick(520)
+        self.assert_missing(mesh, "worker_error", reports=0)
 
   def test_an_upload_that_hangs_past_the_bound_is_given_up_and_published_if_it_ends_after_all(self):
     mesh = Mesh()
