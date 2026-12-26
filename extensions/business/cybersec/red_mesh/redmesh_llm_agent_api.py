@@ -94,6 +94,9 @@ CONNECT_TIMEOUT_SECONDS = 10
 # A completion is a few hundred kB at most.
 MAX_REPLY_BYTES = 16 * 1024 * 1024
 HEALTH_TIMEOUT_SECONDS = 5
+# A shorter credential is not hidden in replies: it can be a common word or a field name (`content`), and hiding it
+# would damage normal text. Issued keys are far longer.
+MIN_MASKED_CREDENTIAL_LENGTH = 8
 
 LOCAL_COMPLETION_PATH = "/create_chat_completion"
 LOCAL_API_TOKEN_ENV = "LLM_API_TOKEN"
@@ -361,12 +364,45 @@ def _hide_key_like_models(reply: Dict) -> None:
         node[key] = _shown_model(value)
 
 
-def _without_key_like_model(text: str, model: str) -> str:
-  """`text` of a provider without the key-like parts of the model id that was sent to it."""
-  if _KEY_LIKE_RE.search(model):
-    for part in (model, *_KEY_LIKE_RE.findall(model)):
-      text = text.replace(part, _HIDDEN_MODEL)
-  return text
+def _sent_credential(headers: Dict[str, str]) -> str:
+  return headers.get("Authorization", "").removeprefix("Bearer ")
+
+
+def _secret_pattern(secret: str) -> str:
+  """Match `secret` as it is, or with JSON escapes: text of a reply can itself be JSON that is decoded later."""
+  return "".join(
+    (r"(?:\\?" if c in '/"\\' else "(?:") + re.escape(c) + rf"|\\u(?i:{ord(c):04x}))" for c in secret)
+
+
+def _without_sent_secrets(reply: Any, model: str, credential: str) -> Any:
+  """
+  A decoded `reply` of a provider without the credential and the key-like parts of the model id that were sent to it.
+
+  Only text and dict keys change, never a number or the structure.
+  """
+  secrets = {credential} if len(credential) >= MIN_MASKED_CREDENTIAL_LENGTH else set()
+  # A router can drop the vendor prefix, and a key can hold a `/`: each segment, and all that follows each `/`.
+  for part in (model, *model.split("/"), *(model[slash.end():] for slash in re.finditer("/", model))):
+    if _KEY_LIKE_RE.search(part):
+      secrets.update((part, *_KEY_LIKE_RE.findall(part)))
+  if not secrets:
+    return reply
+  # The longest first: one can be a part of another.
+  pattern = re.compile("|".join(map(_secret_pattern, sorted(secrets, key=len, reverse=True))))
+  root = [reply]
+  pending = [root]
+  while pending:
+    node = pending.pop()
+    if isinstance(node, dict):
+      entries = [(pattern.sub(_HIDDEN_MODEL, key), value) for key, value in node.items()]
+      node.clear()
+    else:
+      entries = list(enumerate(node))
+    for key, value in entries:
+      if isinstance(value, (dict, list)):
+        pending.append(value)
+      node[key] = pattern.sub(_HIDDEN_MODEL, value) if isinstance(value, str) else value
+  return root[0]
 
 
 class _ReplyTooLargeError(requests.exceptions.RequestException):
@@ -1131,11 +1167,14 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         return None, None, {"error": "llm_request_failed", **failure, **source}
       return None, None, {"error": "unexpected_error", **failure, **source}
 
-    body = _without_key_like_model(content.decode("utf-8", errors="replace"), str(payload.get("model") or ""))
+    body = content.decode("utf-8", errors="replace")
     try:
       body = json.loads(body)
     except (ValueError, RecursionError):
       pass
+    # A local request names the model in its metadata.
+    model = payload.get("model") or payload.get("metadata", {}).get("requested_model")
+    body = _without_sent_secrets(body, str(model or ""), _sent_credential(headers))
 
     timed_out, upstream_limit = self._find_upstream_timeout(status_code, body)
     if timed_out:
@@ -1363,21 +1402,24 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         "error": "local_llm_endpoint_missing", "detail": NO_INFERENCE_ADDRESS,
       }
 
+    headers = self._local_headers()
+    token = _sent_credential(headers)
     try:
       status_code, content = _reply_within(
-        "local", local_base_url + "/health", self._local_headers(), None, HEALTH_TIMEOUT_SECONDS,
+        "local", local_base_url + "/health", headers, None, HEALTH_TIMEOUT_SECONDS,
         monotonic() + HEALTH_TIMEOUT_SECONDS)
     except (requests.exceptions.RequestException, HTTPError, FutureTimeoutError) as exc:
       return {
         **local_status,
         "status": LLM_API_STATUS_ERROR,
-        "error": "llm_request_failed", "detail": str(exc) or type(exc).__name__,
+        "error": "llm_request_failed", "detail": _without_sent_secrets(str(exc) or type(exc).__name__, "", token),
       }
     local_status["provider_status"] = status_code
     local_status["available"] = status_code == 200
     if status_code == 200:
       try:
-        local_status["local_llm_health"] = self._sanitize_local_health(json.loads(content))
+        local_status["local_llm_health"] = self._sanitize_local_health(
+          _without_sent_secrets(json.loads(content), "", token))
       except Exception:
         local_status["local_llm_health"] = {"status": "non_json_health"}
     else:
