@@ -107,7 +107,8 @@ ANCHORED_LATER = "anchored_later"
 
 
 def is_v2(stamp):
-  """False for a row stamped before the cutoff (or unreadable): such an item has no anchor and never gets one."""
+  """False for a row stamped before the cutoff (or unreadable): such an item has no automatic anchor;
+  only the backfill action anchors it."""
   try:
     return _utc(stamp) >= ATTEST_V2_CUTOFF
   except (AttributeError, ValueError):
