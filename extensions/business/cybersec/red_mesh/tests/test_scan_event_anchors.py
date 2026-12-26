@@ -879,6 +879,21 @@ class TestLaunchProofGate(unittest.TestCase):
     self.assertEqual(len(stored), 2)  # the credentials and the config that names them
     self.assertEqual(sorted(call.args[0] for call in deleted.call_args_list), stored)
 
+  def test_a_raising_record_write_removes_the_config_and_credentials_only_when_no_record_landed(self):
+    plugin_cls = test_api.TestPhase2PassFinalization()._get_plugin_class()
+    for keys, removed in (([], True), (["job-gate"], False), (RuntimeError("store down"), False)):
+      with self.subTest(keys=keys):
+        plugin, stored = self._plugin(), []
+        plugin.r1fs.add_json.side_effect = lambda *args, **kwargs: stored.append(f"QmCID{len(stored)}") or stored[-1]
+        plugin.chainstore_hget.return_value = None  # also the answer of a failed read: it proves nothing
+        plugin.chainstore_hkeys.side_effect = [keys]
+        plugin._job_record_deleted = lambda job_id: plugin_cls._job_record_deleted(plugin, job_id)
+        type(plugin)._write_job_record = MagicMock(side_effect=OSError("write failed"))
+        with patch.object(ArtifactRepository, "delete") as deleted, self.assertRaisesRegex(OSError, "write failed"):
+          test_api.TestPhase1ConfigCID()._launch_webapp(plugin)
+        self.assertEqual(len(stored), 2)  # the credentials and the config that names them
+        self.assertEqual(sorted(call.args[0] for call in deleted.call_args_list), stored if removed else [])
+
   def _launch_on_a_store(self, emit):
     """Launch through the real guarded record write on a store that reads back; `emit(job_specs, jobs)` stands in
     for the SOC delivery. Answers the launch result and the stored job."""
