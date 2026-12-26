@@ -57,7 +57,10 @@ def _store_stop(owner, job_id, job_specs, context, *, announce):
   if not isinstance(written, dict) or written.get("job_status") != job_specs["job_status"]:
     return False
   stored = _job_repo(owner).get_job(job_id)  # the writer answers its own payload also when the store took nothing
-  if not isinstance(stored, dict) or any(stored.get(key) != written.get(key) for key in ("job_status", "job_revision")):
+  if not isinstance(stored, dict) or stored.get("job_status") != written.get("job_status"):
+    return False
+  # Another node may have gone on from the stored stop: a later revision, or the archive stub, which has none.
+  if not stored.get("job_cid") and (stored.get("job_revision") or 0) < (written.get("job_revision") or 0):
     return False
   if announce:
     soc_status = job_specs.get("soc_event_status")

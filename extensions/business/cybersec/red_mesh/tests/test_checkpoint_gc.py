@@ -872,6 +872,23 @@ class TestStoredReportOfAJobStoppedDuringARestart(_Fixture):
     self.assertEqual(self.store["test-instance"]["job1"]["workers"][ME]["report_cid"], "QmStored")
     self.assertEqual(self.files("job1"), [])
 
+  def test_a_hard_stop_that_another_node_completes_before_it_is_read_back_is_stored(self):
+    for change, accepted in ((lambda job: {**job, "job_revision": job["job_revision"] + 1}, True),
+                             (lambda job: {"job_id": "job1", "job_status": "STOPPED", "job_cid": "QmArchive"}, True),
+                             (lambda job: {**job, "job_status": "RUNNING", "job_revision": job["job_revision"] + 1}, False)):
+      with self.subTest(accepted=accepted):
+        ckpt.save_final_marker(self.owner, "job1", 1, _live_row(cid="QmStored", revision=1))
+        self.store_refuses_jobs("RUNNING")
+
+        def write(hkey, key, value, **kw):  # the launcher sees the stored stop and writes its own update at once
+          self.store.setdefault(hkey, {})[key] = change(deepcopy(value)) if hkey == "test-instance" else value
+          return True
+        self.plugin.chainstore_hset.side_effect = write
+        with patch.object(control, "emit_lifecycle_event") as emit:
+          result = control.stop_monitoring(self.plugin, "job1", "HARD")
+        self.assertEqual((result.get("job_status"), emit.call_count, self.files("job1")),
+                         ("STOPPED", 1, []) if accepted else (None, 0, ["final_1.pkl"]), result)
+
   def test_a_stop_and_delete_refused_by_the_store_keeps_the_marker_and_a_repeat_succeeds(self):
     for status in ("RUNNING", "STOPPED"):  # STOPPED: the status alone does not show that the write was refused
       with self.subTest(status=status):
