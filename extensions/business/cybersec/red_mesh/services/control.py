@@ -245,6 +245,8 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
   _delete_checkpoints(owner, job_id)
 
   if isinstance(job_specs, dict):
+    if job_specs.get("job_status") == JOB_STATUS_FINALIZED:  # nothing to stop, and FINALIZED takes no other status
+      return purge_job(owner, job_id, ledger=ledger)
     # Contract 4 before the first irreversible act. Everything below -- worker cancellation, the
     # SOC lifecycle event, the record write -- is unrecoverable by the caller.
     if ledger is not None:
@@ -267,7 +269,7 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
     for key in _REPORT_LISTS:  # a second stop keeps them: the purge below may find those CIDs nowhere else
       if kept := _report_entries(previous, key):
         job_specs["stop_info"][key] = kept + [e for e in _report_entries(job_specs["stop_info"], key) if e not in kept]
-    stopping = job_specs.get("job_status") not in (JOB_STATUS_STOPPED, JOB_STATUS_FINALIZED)
+    stopping = job_specs.get("job_status") != JOB_STATUS_STOPPED
     set_job_status(job_specs, JOB_STATUS_STOPPED)
     if stopping:  # PURGE-1: a transition to STOPPED is owed a HARD anchor; the purge below writes it before deleting the job
       record_stopped(owner, job_specs, stop_type="HARD", pass_nr=job_specs.get("job_pass", 1))
@@ -618,7 +620,11 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
     if rows_state == "unobservable":
       partial["tombstone_peer_unconfirmed"] = True
     return partial
-  if _delete_job_record(owner, job_id) is not True:
+  # A record written since it was read (the launcher's archive) can name files this purge never saw: keep it.
+  current = _job_repo(owner).get_job(job_id)
+  changed = isinstance(current, dict) and any(
+    (current.get(key) or 0) != (raw.get(key) or 0) for key in ("job_revision", "job_cid"))
+  if changed or _delete_job_record(owner, job_id) is not True:
     # The job survives its tombstoned signed rows: `erased` stays, so the retry counts them released.
     owner.P(f"Purge incomplete: job record of {job_id} not confirmed deleted. Progress kept.", color='r')
     return {

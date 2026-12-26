@@ -119,3 +119,28 @@ class TestPurgeDeletesReportsNamedOnce(unittest.TestCase):
       result = control.purge_job(self.owner, "job-1")
     self.assertEqual((result["status"], result["cids_failed"]), ("partial", 1), result)
     self.assertIn("job-1", self.owner.hashes["inst"])
+
+  def test_a_purge_overlapped_by_the_archive_write_is_partial_and_the_retry_deletes_the_archive(self):
+    del self.record["job_cid"]  # stopped, not archived yet
+
+    def delete(repo, cid, **kwargs):
+      repo.owner.deleted.append(cid)
+      if "late-archive" not in repo.owner.archives:  # the launcher commits its archive while the purge deletes
+        repo.owner.archives["late-archive"] = {"passes": [{"aggregated_report_cid": "late-aggregate"}]}
+        repo.owner.hashes["inst"]["job-1"] = {**self.record, "job_cid": "late-archive", "job_revision": 1}
+      return True
+
+    self.record["stop_info"] = {"partial_reports": [{"report_cid": "partial"}]}
+    self.owner.archives["partial"] = _worker_report()
+    with patch.object(_Repo, "delete", delete):
+      result = control.purge_job(self.owner, "job-1")
+      self.assertEqual((result["status"], result["error_code"]), ("partial", "purge_artifact_delete_failed"), result)
+      self.assertIn("job-1", self.owner.hashes["inst"])
+      self.assert_deleted(control.purge_job(self.owner, "job-1"), "late-archive", "late-aggregate")
+    self.assertNotIn("job-1", self.owner.hashes["inst"])
+
+  def test_stop_and_delete_of_a_finalized_job_without_an_archive_deletes_it(self):
+    self.record["job_status"] = "FINALIZED"
+    del self.record["job_cid"]
+    self.assert_deleted(control.stop_and_delete_job(self.owner, "job-1"))
+    self.assertNotIn("job-1", self.owner.hashes["inst"])
