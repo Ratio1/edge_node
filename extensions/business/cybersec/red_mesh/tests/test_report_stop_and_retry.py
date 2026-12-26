@@ -63,7 +63,7 @@ def new_node(name, shared=None, *, continuous=False):
   node.report = node.r1fs.values[f"report-{name}"]
   node.report.pop("engagement_halt", None)
   node.r1fs = NodeStore(node.r1fs)
-  node.scan_jobs, node.model_test_jobs, node._report_uploads = {}, {}, {}
+  node.scan_jobs, node.model_test_jobs, node._report_uploads, node._stored_report_cids = {}, {}, {}, {}
   node._execution_live_meta, node._active_execution_identities = {}, {}
   node.global_shmem = {"location_data": {"ip": "192.0.2.1"}}
   node.current_allowed = True
