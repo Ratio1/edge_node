@@ -267,6 +267,49 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
     self.assertNotIn("job_cid", owner.job)
     self.assertTrue(owner.confirmation())
 
+  def test_a_report_saved_straight_to_the_record_is_not_named_as_missing(self):
+    owner = StoppedOwner()
+    owner.stop()
+    owner.job["workers"]["node-a"].update(finished=True, canceled=True, report_cid="report-node-a")
+    owner.tick(1005)
+    self.assertEqual(owner.job["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": None}])
+    revision = owner.job["job_revision"]
+    owner.tick(1006)
+    self.assertEqual(owner.job["job_revision"], revision)
+    owner.save("node-b")
+    owner.tick(1010)
+    self.assert_one_cut_short_pass(owner, ["node-a", "node-b"])
+    self.assertNotIn("missing_reports", owner.archive["stop_info"])
+
+  def stored_without_an_archive(self):
+    """The pass is stored without the report of node-b; the archive could not be built yet."""
+    owner = StoppedOwner()
+    owner.stop()
+    owner.save("node-a")
+    with patch.object(owner, "_build_job_archive", return_value=None):
+      owner.tick(1300)
+    self.assertEqual((len(owner.job["pass_reports"]), owner.job.get("job_cid")), (1, None))
+    return owner
+
+  def test_a_report_that_arrives_after_the_pass_is_stored_stays_named(self):
+    owner = self.stored_without_an_archive()
+    owner.save("node-b")
+    owner.tick(1310)
+    self.assert_one_cut_short_pass(owner, ["node-a"])
+    self.assertEqual(owner.archive["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": "report-node-b"}])
+
+  def test_a_node_whose_report_is_in_the_stored_pass_is_not_named(self):
+    owner = self.stored_without_an_archive()
+    owner.job["stop_info"]["missing_reports"].append({"node": "node-a", "report_cid": "report-node-a"})
+    owner.tick(1310)
+    self.assertEqual(owner.archive["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": None}])
+
+  def test_a_stored_pass_that_cannot_be_read_keeps_the_named_nodes(self):
+    owner = self.stored_without_an_archive()
+    owner.reads_fail = {owner.job["pass_reports"][0]["report_cid"]}
+    owner.tick(1310)
+    self.assertEqual(owner.job["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": None}])
+
   def test_a_job_stopped_long_ago_is_left_as_it_is(self):
     owner = StoppedOwner()
     owner.stop()
@@ -501,6 +544,16 @@ class TestAContinuousPassThatLacksAReport(unittest.TestCase):
       owner.save(node)
     owner.tick(1010)
     self.assertEqual(len(owner.archive["passes"]), 2)
+    self.assertEqual(owner.archive["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": "report-node-b"}])
+
+  def test_a_late_report_of_a_pass_that_ended_without_it_is_named_once(self):
+    owner = self.monitor(unreadable=())
+    owner.job["workers"]["node-b"] = {"finished": True}
+    owner.tick(100)
+    owner.save("node-b")
+    owner.now = 110
+    control.stop_monitoring(owner, "job-1", "SOFT")
+    owner.tick(111)
     self.assertEqual(owner.archive["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": "report-node-b"}])
 
   def test_a_launcher_that_exits_after_the_pass_is_stored_still_goes_on(self):

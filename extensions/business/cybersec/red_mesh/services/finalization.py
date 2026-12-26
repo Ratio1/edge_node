@@ -297,7 +297,8 @@ def _drop_collecting(job_specs):
 
 
 def _name_missing_reports(job_specs):
-  """`stop_info` names the nodes whose report the job ends without, as they are now."""
+  """`stop_info` names the nodes whose report the job ends without, as they are now. Once the pass is stored,
+  `_stop_settled` reads them from it."""
   job_specs["stop_info"].pop("missing_reports", None)
   if missing := missing_reports(job_specs):
     job_specs["stop_info"]["missing_reports"] = missing
@@ -319,15 +320,27 @@ def _pass_gaps(job_specs):
           if event.get("type") == "pass_aborted" and (event.get("meta") or {}).get("missing_reports")]
 
 
-def _name_pass_gaps(job_specs):
-  """`stop_info` also names the reports its earlier passes lack; True when that added one."""
-  named = list((job_specs.get("stop_info") or {}).get("missing_reports") or [])
-  before = len(named)
-  for event in _pass_gaps(job_specs):
+def _name_pass_gaps(job_specs, last_pass=None):
+  """`stop_info` names the reports the stored passes lack; True when that changed it. For the last pass they are read
+  from `last_pass`, its stored report: a late report changes the worker entry, not the pass. Without a readable one the
+  nodes already named stay."""
+  stop_info, gaps = job_specs.get("stop_info") or {}, _pass_gaps(job_specs)
+  before = stop_info.get("missing_reports") or []
+  named = list(before)
+  in_pass = last_pass.get("worker_reports") if isinstance(last_pass, dict) else None
+  if isinstance(in_pass, dict):
+    named = [{"node": node, "report_cid": worker.get("report_cid")}
+             for node, worker in (job_specs.get("workers") or {}).items()
+             if isinstance(worker, dict) and node not in in_pass]
+    gaps = [event for event in gaps if event["meta"].get("pass_nr") != job_specs.get("job_pass", 1)]
+  for event in gaps:
     named += [entry for entry in event["meta"]["missing_reports"] if entry not in named]
-  if len(named) > before:
-    job_specs["stop_info"] = {**(job_specs.get("stop_info") or {}), "missing_reports": named}
-  return len(named) > before
+  if named == before:
+    return False
+  job_specs["stop_info"] = {key: value for key, value in stop_info.items() if key != "missing_reports"}
+  if named:
+    job_specs["stop_info"]["missing_reports"] = named
+  return True
 
 
 def _name_unavailable_pass(job_specs, workers):
@@ -517,12 +530,13 @@ def _stop_settled(owner, job_key, job_specs):
   state = stop_confirmation(job_specs, live_rows, owner.time())
   if not state["stop_confirmed"] and not state["stop_unconfirmed_nodes"]:
     return False
-  gaps = _name_pass_gaps(job_specs)
+  ref = _current_pass_ref(job_specs)
+  renamed = _name_pass_gaps(job_specs, _artifact_repo(owner).get_pass_report(ref.get("report_cid")) if ref else None)
   stored = job_specs.get("stop_info") or {}
   partial = [{"report_cid": row["report_cid"]} for key, row in sorted(live_rows.items())
              if str(key).startswith(f"{job_specs.get('job_id')}:") and isinstance(row, dict) and row.get("report_cid")]
   settled = {**stored, "unconfirmed_nodes": state["stop_unconfirmed_nodes"], **({"partial_reports": partial} if partial else {})}
-  if settled == stored and not gaps:
+  if settled == stored and not renamed:
     return True  # an archive build that is retried does not rewrite the record every tick
   job_specs["stop_info"] = settled
   return _write_job_record(owner, job_key, job_specs, context="stop_confirmation") is not None
@@ -1202,6 +1216,10 @@ def maybe_finalize_pass(owner):
     if is_terminal_job_status(job_status):  # first: neither the wait for the reports nor the pass delays it
       _record_stop_all_overdue(owner, job_key, job_specs)
     if stopped_pass == "wait":
+      named = job_specs["stop_info"].get("missing_reports")
+      _name_missing_reports(job_specs)  # a report saved straight to the record since the stop
+      if job_specs["stop_info"].get("missing_reports") != named:
+        _write_job_record(owner, job_key, job_specs, context="stopped_pass_wait")
       continue
     if stopped_pass:
       if not (job_specs.get("collecting") or {}).get("stopped"):  # the tries before the stop do not count
