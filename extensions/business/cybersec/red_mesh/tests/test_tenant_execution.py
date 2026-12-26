@@ -11,6 +11,7 @@ from extensions.business.cybersec.red_mesh.tenancy.identity import AccountView
 
 from . import test_tenant_engagements as fixtures
 from .contract_fixture import contract_terms
+from .engagement_fixture import legacy_engagement
 
 INSIDE = datetime(2026, 10, 15, tzinfo=timezone.utc)
 
@@ -33,7 +34,7 @@ class TestTenantExecution(unittest.TestCase):
     self.target = fixtures.NETWORK
 
   def create(self, **changes):
-    result = self.service.create_engagement(**self.fields(**changes))
+    result = legacy_engagement(self.service, **self.fields(**changes))
     self.assertTrue(result["success"], result)
     return result["data"]
 

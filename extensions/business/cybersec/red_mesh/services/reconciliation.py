@@ -2,7 +2,7 @@ import time as _time
 from datetime import datetime, timezone
 
 from ..attestation_v2.scan_events import record_stopped
-from ..constants import JOB_STATUS_STOPPED
+from ..constants import JOB_STATUS_STOPPED, RUN_MODE_CONTINUOUS_MONITORING
 from ..models import WorkerProgress
 from .config import resolve_config_block
 
@@ -19,6 +19,14 @@ DEFAULT_DISTRIBUTED_JOB_RECONCILIATION_CONFIG = {
   "LIVE_HSYNC_MAX_PEERS_PER_TICK": 6,
   "LIVE_HSYNC_FALLBACK_DEFAULT_PEERS": True,
 }
+
+# When a node tries again to store a report, in seconds after its first try began; a try that takes longer delays the
+# next one. The last try comes after the launcher's wait for an unreadable report (`REPORT_READ_RETRY_SECONDS`), so an
+# outage that one survives does not lose the upload.
+REPORT_UPLOAD_RETRY_AT = (15, 45, 105, 195, 300)
+# How long both sides wait for such a report at most, each on its own clock: the last try plus the time it may take.
+# Then it is a failed upload.
+REPORT_UPLOAD_WAIT_SECONDS = 420
 
 
 def _safe_int(value, default):
@@ -146,6 +154,22 @@ def _matched_live_progress(job_id, worker_addr, pass_nr, assignment_revision, li
   return live, None
 
 
+def finished_row(job_specs, node, payload):
+  """The live row `payload` of this node when it says that the node finished this pass at this assignment revision, else
+  None. The row of a scan that names no report, no error and no upload in retry (an older node's) does not say how it
+  ended, and the launcher does not use it."""
+  job_id = job_specs.get("job_id")
+  entry = (job_specs.get("workers") or {}).get(node) or {}
+  row, _ = _matched_live_progress(
+    job_id, node, _safe_int(job_specs.get("job_pass", 1), 1), _safe_int(entry.get("assignment_revision", 1), 1),
+    {f"{job_id}:{node}": payload})
+  if row is None or not row.finished:
+    return None
+  told = (job_specs.get("job_type") == "model_test" or row.report_cid or row.error_class
+          or _safe_float(row.upload_pending_since) is not None)
+  return row if told else None
+
+
 def _job_repo(owner):
   getter = getattr(owner, "_get_job_state_repository", None)
   if callable(getter):
@@ -167,6 +191,95 @@ def _stats_inc_once(stats, key, identity):
     return
   seen.add(identity)
   _stats_inc(stats, key)
+
+
+def _upload_wait(owner, node, live, now):
+  """`(waited, silent)` for a node that finished and still tries to store its report: the seconds since this launcher
+  first saw that, and since the row last changed. None when it tries none. Both are on this launcher's clock, as the
+  clock of the node can be minutes off.
+
+  simplicity: in memory only, so a launcher that restarts begins both again; a node that lives gives up by itself.
+  Revisit when launchers restart so often that a job of a dead node does not end."""
+  seen = vars(owner).setdefault("_upload_waits", {})
+  key = (live.job_id, node, live.pass_nr, live.assignment_revision_seen)
+  if (now is None or not live.finished or live.report_cid or live.error_class
+      or _safe_float(live.upload_pending_since) is None):
+    seen.pop(key, None)
+    return None
+  if seen and key not in seen:  # drop those of deleted jobs: neither listed nor readable, in a listing that has this job
+    listed = owner.chainstore_hkeys(hkey=owner.cfg_instance_id) or []
+    for gone in [old for old in seen if live.job_id in listed and old[0] not in listed
+                 and _job_repo(owner).get_job(old[0]) is None]:
+      del seen[gone]
+  first, sign, changed = seen.get(key, (now, None, now))
+  if live.last_seen_at != sign:
+    changed = now
+  seen[key] = (first, live.last_seen_at, changed)
+  return now - first, now - changed
+
+
+def pending_uploads(owner, job_specs, live_payloads, now=None):
+  """The nodes of this pass that still retry their upload. The job takes no final state before they succeed or give
+  up. A node that went silent is not waited for here: the bound for a node that is gone applies."""
+  now = owner.time() if now is None else now
+  silent_after = get_distributed_job_reconciliation_config(owner)["STALE_TIMEOUT"]
+  nodes = []
+  for node, entry in (job_specs.get("workers") or {}).items():
+    live, _ = _matched_live_progress(
+      job_specs.get("job_id"), node, _safe_int(job_specs.get("job_pass", 1), 1),
+      _safe_int((entry or {}).get("assignment_revision", 1), 1), live_payloads)
+    wait = _upload_wait(owner, node, live, now) if live is not None else None
+    if wait and wait[0] < REPORT_UPLOAD_WAIT_SECONDS and wait[1] <= silent_after:
+      nodes.append(node)
+  return nodes
+
+
+def missing_reports(job_specs):
+  """`[{node, report_cid}]` of the nodes whose report the job ends without: those that saved none (`report_cid` None),
+  and those the pass report was built without (`collecting.left_out`)."""
+  if job_specs.get("job_type") == "model_test":
+    return []
+  left_out = (job_specs.get("collecting") or {}).get("left_out") or []
+  return [{"node": node, "report_cid": worker.get("report_cid")}
+          for node, worker in (job_specs.get("workers") or {}).items() if isinstance(worker, dict)
+          and (node in left_out or not (worker.get("report_cid") or worker.get("result")))]
+
+
+def excused_end(job_specs):
+  """The engagement end for which a worker without a stored report was excused, or None. It is on that worker's entry,
+  so it outlives a record rewritten by a node that does not know `engagement_end`, and an engagement that reads as in
+  force again: the pass still lacks that report."""
+  return next((worker["engagement_end"] for worker in (job_specs.get("workers") or {}).values()
+               if isinstance(worker, dict) and worker.get("engagement_end")), None)
+
+
+# A node that ran its part and has no stored report (`_close_job`); any other error class is a failed launch.
+_REPORT_NOT_STORED = ("report_storage_failed", "report_unavailable")
+
+
+def _upload_failure_end(owner, job_specs, live, error_class):
+  """What to store on the entry of a node whose upload failed on a single-pass scan whose engagement ended: the end
+  this launcher knows, or the one only the node saw. None for any other job or error, for a job that already records
+  why it stopped, and when no end is known."""
+  if (error_class not in _REPORT_NOT_STORED or "stop_info" in job_specs or job_specs.get("job_type") == "model_test"
+      or job_specs.get("run_mode") == RUN_MODE_CONTINUOUS_MONITORING):
+    return None
+  from .engagement_stop import ENGAGEMENT_END_REASONS, known_end  # it imports this module
+  ended = known_end(owner, job_specs)
+  if ended:
+    return {"engagement_end": ended}
+  return {"claimed_end": live.engagement_halt} if live.engagement_halt in ENGAGEMENT_END_REASONS else None
+
+
+def claimed_end(owner, job_specs):
+  """The engagement end that only a node without a stored report saw, or None. It decides nothing before the pass is
+  finished, and not even then while this launcher reads the engagement as in force."""
+  claim = next((worker["claimed_end"] for worker in (job_specs.get("workers") or {}).values()
+                if isinstance(worker, dict) and worker.get("claimed_end")), None)
+  if claim is None:
+    return None
+  from .engagement_stop import engagement_in_force  # it imports this module
+  return None if engagement_in_force(owner, job_specs) else claim
 
 
 def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, stats=None):
@@ -205,6 +318,9 @@ def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, 
 
   pass_nr = _safe_int(job_specs.get("job_pass", 1), 1)
   changed_workers = []
+  if now is None:
+    now = _safe_float(owner.time(), None) if callable(getattr(owner, "time", None)) else None
+  uploading = pending_uploads(owner, job_specs, live_payloads, now) if now is not None else []
 
   for worker_addr, worker_entry in workers.items():
     if not isinstance(worker_entry, dict):
@@ -233,14 +349,24 @@ def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, 
     if not live.finished:
       continue
     if not live.report_cid:
-      if not live.error_class:
+      overdue = (_upload_wait(owner, worker_addr, live, now) or (0,))[0] >= REPORT_UPLOAD_WAIT_SECONDS
+      error_class = live.error_class or ("report_storage_failed" if overdue else None)
+      if not error_class or uploading:  # an error ends the job: not before the other uploads are settled
         _stats_inc_once(stats, "ignored_no_report_cid", (job_id, worker_addr))
         continue
       worker_entry["finished"] = True
-      worker_entry["terminal_reason"] = live.error_class
-      worker_entry["error_class"] = live.error_class
+      worker_entry["terminal_reason"] = error_class
+      worker_entry["error_class"] = error_class
       worker_entry["result"] = None
+      ended = _upload_failure_end(owner, job_specs, live, error_class)
+      if ended:
+        # not a worker error: the pass keeps what the other nodes saved
+        worker_entry.update(canceled=True, **ended)
+        changed_workers.append(worker_addr)
+        continue
       job_specs["job_status"] = JOB_STATUS_STOPPED
+      if live.canceled:
+        worker_entry["canceled"] = True
       record_stopped(owner, job_specs, stop_type="HARD", pass_nr=pass_nr)  # rides in the write below
       if "stop_info" not in job_specs:
         job_specs["stop_info"] = build_stop_info(owner, job_specs, "worker_error", "system", live_payloads=live_payloads)
@@ -251,10 +377,19 @@ def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, 
       worker_entry["report_cid"] = live.report_cid
     worker_entry["finished"] = True
     worker_entry["result"] = None
+    if live.canceled:  # RM-362: a halted pass must not read as one that finished clean
+      worker_entry["canceled"] = True
     changed_workers.append(worker_addr)
 
   if not changed_workers:
     return False
+
+  # A report that arrives after the stop is no longer missing.
+  stop_info = job_specs.get("stop_info")
+  if isinstance(stop_info, dict) and stop_info.get("missing_reports"):
+    stop_info["missing_reports"] = [
+      entry for entry in stop_info["missing_reports"]
+      if entry["node"] not in changed_workers or not workers[entry["node"]].get("report_cid")]
 
   emit = getattr(owner, "_emit_timeline_event", None)
   if callable(emit):
@@ -354,7 +489,7 @@ def build_stop_info(owner, job_specs, reason, actor, *, completed_pass=False, li
   """RM-269 K: `{reason, actor, at, progress}` for a job stopped now; the caller stores it on the job record.
 
   `progress` is the mean of the per-worker progress `get_job_progress` serves (live samples only), taken at
-  stop time; null when no worker has a sample. A stop after a completed pass (`soft_stop`, `max_passes`) is 100.
+  stop time; null when no worker has a sample. `missing_reports` is there when a node's report is missing. A stop after a completed pass (`soft_stop`, `max_passes`) is 100.
   """
   progress = 100.0 if completed_pass else None
   if not completed_pass:
@@ -370,9 +505,11 @@ def build_stop_info(owner, job_specs, reason, actor, *, completed_pass=False, li
       progress = None  # the stop is recorded without a percentage rather than failing the stop
   time_fn = getattr(owner, "time", None)
   now = _safe_float(time_fn(), None) if callable(time_fn) else None
+  missing = missing_reports(job_specs)
   return {
     "reason": reason,
     "actor": actor,
     "at": datetime.fromtimestamp(_time.time() if now is None else now, tz=timezone.utc).isoformat(),
     "progress": progress,
+    **({"missing_reports": missing} if missing else {}),
   }

@@ -13,6 +13,8 @@ from extensions.business.cybersec.red_mesh.attestation_v2.body import (
 from extensions.business.cybersec.red_mesh.attestation_v2.outbox import attestation_dto, erase_person, known_anchor
 from extensions.business.cybersec.red_mesh.attestation_v2 import outbox
 from extensions.business.cybersec.red_mesh.attestation_v2.sink import FakeAnchorSink, SinkTransientError, SinkUnmapped
+from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
+from extensions.business.cybersec.red_mesh.services.data_maintenance import erasable
 
 ROWS = "jobs:attest:rows"
 KEY = "0x" + "11" * 32  # the deployment attestation key, the same on every node
@@ -305,6 +307,41 @@ class TestOutbox(unittest.TestCase):
     drain(self.owner, sink)
     self.assertEqual(self.rows()["t1\x1fk"]["status"], "sent")
 
+  def test_a_confirmed_row_whose_chain_time_is_unread_waits_for_it_and_is_never_queued_again(self):
+    class OutOfStep(FakeAnchorSink):
+      """`confirm` reads a server that holds the record; the time is then asked of one that does not have it yet."""
+      time_read = staticmethod(lambda: 0)
+
+      def attested_at(self, hash_hex, registry=None):
+        return self.time_read()
+
+    def refused():
+      raise SinkTransientError("HTTPError")
+
+    attested = int(time.time()) - 90 * 24 * 3600  # an earlier record of the same hash: far from this node's clock
+    for index, unread in enumerate((lambda: 0, refused)):
+      with self.subTest(index=index):
+        key, sink = f"k{index}", OutOfStep()
+        event(self.owner, event_key=key)
+        drain(self.owner, sink)
+        sink.mine()
+        sink.time_read = unread
+        drain(self.owner, sink)
+        row = self.rows()[f"t1\x1f{key}"]
+        self.assertEqual((row["status"], row.get("anchored_at")), ("sent", None))
+
+        # past the requeue wait every read is answered by the server that is behind
+        self.rows()[f"t1\x1f{key}"] = {**row, "sent_at": row["sent_at"] - outbox.REQUEUE_SECONDS}
+        sink.confirm = sink.landed = lambda hash_hex: False
+        drain(self.owner, sink)
+        self.assertEqual((self.rows()[f"t1\x1f{key}"]["status"], len(sink.sends)), ("sent", 1))
+
+        del sink.confirm, sink.landed
+        sink.time_read = lambda: attested
+        drain(self.owner, sink)
+        row = self.rows()[f"t1\x1f{key}"]
+        self.assertEqual((row["status"], row["anchored_at"], row["last_error"]), ("anchored", attested, None))
+
   def test_a_drain_stops_at_the_row_where_keep_going_turns_false(self):
     event(self.owner, tenant_id="t1")
     event(self.owner, tenant_id="t2")
@@ -322,6 +359,53 @@ class TestOutbox(unittest.TestCase):
     self.assertIsNone(self.rows()["t1\x1fk"])
     self.assertNotIn(sent["cid"], self.owner.store["r1fs"])
     self.assertEqual(self.rows()["t1\x1fk2"]["status"], "anchored")
+
+  def test_erasure_keeps_a_sent_row_the_chain_confirmed_while_its_time_is_unread(self):
+    kept = event(self.owner, account_id="acc")
+    self.sink.attested_at = lambda hash_hex, registry=None: 0
+    drain(self.owner, self.sink)
+    self.sink.mine()
+    drain(self.owner, self.sink)
+    self.assertFalse(erasable(self.rows()["t1\x1fk"]))
+    self.assertEqual(erase_person(self.owner, "t1", "acc"), 0)
+    self.assertEqual(self.rows()["t1\x1fk"]["status"], "sent")
+    self.assertIn(kept["cid"], self.owner.store["r1fs"])
+
+  def test_a_confirmed_row_is_anchored_from_the_registry_that_holds_it_after_a_registry_change(self):
+    self.sink.attested_at = lambda hash_hex, registry=None: 0
+    event(self.owner)
+    drain(self.owner, self.sink)
+    self.sink.mine()
+    drain(self.owner, self.sink)
+    old, attested = self.sink.registry_address, int(time.time())
+    moved = FakeAnchorSink()  # the new registry does not hold the record
+    moved.registry_address = "another"
+    moved.attested_at = lambda hash_hex, registry=None: attested if registry == old else 0
+    self.rows()["t1\x1fk"]["sent_at"] -= outbox.REQUEUE_SECONDS
+    drain(self.owner, moved)
+    row = self.rows()["t1\x1fk"]
+    self.assertEqual((row["status"], row.get("anchored_at"), moved.sends), ("anchored", attested, []))
+
+  def test_the_tx_hash_comes_from_the_registry_the_date_came_from_after_a_registry_change(self):
+    from unittest.mock import patch
+    for old_tx in ("0x" + "0a" * 32, None):
+      self.setUp()
+      event(self.owner)
+      drain(self.owner, self.sink)
+      self.sink.mine()
+      self.rows()["t1\x1fk"]["tx_hash"] = None  # the answer of the send was lost
+      old = self.sink.registry_address
+      moved = FakeAnchorSink()  # the new registry holds the same hash, sent by another transaction
+      moved.registry_address = "another"
+      txs = {old: old_tx, "another": "0x" + "0b" * 32}
+      moved.find_tx = lambda hash_hex, registry=None: txs[registry or moved.registry_address]
+      self.sink.find_tx = moved.find_tx
+      self.sink.attested_at = lambda hash_hex, registry=None: 1
+      with patch.object(outbox, "TX_LOOKUPS_PER_DRAIN", 0):
+        drain(self.owner, self.sink)  # confirmed and dated by the old registry, tx hash not looked up yet
+      drain(self.owner, moved)
+      row = self.rows()["t1\x1fk"]
+      self.assertEqual((row["status"], row["tx_hash"], moved.sends), ("anchored", old_tx, []))
 
   def test_a_deployment_without_an_attestation_key_writes_nothing(self):
     owner = FakeOwner(key="  ")
@@ -448,7 +532,7 @@ class TestOutbox(unittest.TestCase):
           raise SinkTransientError("HTTPError")
         return tx_hash
 
-      def find_tx(self, hash_hex):
+      def find_tx(self, hash_hex, registry=None):
         self.lookups.append(hash_hex)
         if len(self.lookups) == 1:
           raise SinkTransientError("HTTPError")
@@ -480,7 +564,7 @@ class TestOutbox(unittest.TestCase):
     class RateLimited(FakeAnchorSink):
       calls = 0
 
-      def find_tx(self, hash_hex):
+      def find_tx(self, hash_hex, registry=None):
         self.calls += 1
         raise SinkTransientError("HTTPError")
 
@@ -503,12 +587,16 @@ class TestOutbox(unittest.TestCase):
                                       payload={"job_id": "job-1", "pass_nr": 1, "file_sha256": "a3" * 32}),
       "qualification_uploaded": event(self.owner, event_key="q", category="qualification", event_type="uploaded",
                                       item_type="qualification_certificate", payload={"person_id": "p", "file_sha256": "a4" * 32}),
+      "contract_activated": event(self.owner, event_key="ca", category="agreement", event_type="activated",
+                                  item_type="contract", payload={"version": 1, "nodes": [], "document_sha256": "a6" * 32}),
+      "engagement_activated": event(self.owner, event_key="ea", category="agreement", event_type="activated",
+                                    item_type="engagement", payload={"version": 1, "nodes": [], "document_sha256": "a7" * 32}),
       "scan_completed": event(self.owner, event_key="c", event_type="completed",
                               payload={"pass": 1, "report_cid": "QmR", "report_sha256": "a5" * 32}),
     }
     bodies = {
-      "contract_activated": event(self.owner, event_key="ca", category="agreement", event_type="activated",
-                                  item_type="contract", payload={"version": 1, "nodes": [], "document_sha256": "a2" * 32}),
+      "engagement_without_pack": event(self.owner, event_key="np", category="agreement", event_type="activated",
+                                       item_type="engagement", payload={"version": 1, "nodes": [], "signer": []}),
       "scan_launched": event(self.owner),
       "scan_stopped": event(self.owner, event_key="st", event_type="stopped", payload={"stop_type": "SOFT", "pass": 1}),
     }
@@ -517,21 +605,60 @@ class TestOutbox(unittest.TestCase):
   def test_each_file_event_kind_is_attested_by_its_file_sha256_and_keeps_its_body_hash_for_the_body(self):
     files, _ = self.file_events()
     expected = {"agreement_uploaded": "a1", "agreement_activated": "a2", "signed_report_uploaded": "a3",
-                "qualification_uploaded": "a4", "scan_completed": "a5"}
+                "qualification_uploaded": "a4", "contract_activated": "a6", "engagement_activated": "a7",
+                "scan_completed": "a5"}
     for kind, row in files.items():
       self.assertEqual(row["hash"], expected[kind] * 32, kind)
       self.assertEqual(hash_body(read_body(self.owner, "t1", row["event_key"])), row["body_hash"], kind)
 
-  def test_a_parent_activation_launched_and_stopped_keep_the_body_hash(self):
-    files, bodies = self.file_events()
+  def test_an_activation_without_a_signed_file_launched_and_stopped_keep_the_body_hash(self):
+    _, bodies = self.file_events()
     for kind, row in bodies.items():
       self.assertNotIn("body_hash", row, kind)
       self.assertEqual(hash_body(read_body(self.owner, "t1", row["event_key"])), row["hash"], kind)
-    # the contract's PDF names the same file as its per-file row: two records, neither a duplicate
-    self.assertNotEqual(bodies["contract_activated"]["hash"], files["agreement_activated"]["hash"])
     drain(self.owner, self.sink)
-    self.assertEqual(len(self.sink.sends), 8)
+    self.assertEqual(len(self.sink.sends), 10)
     self.assertFalse(any(row.get("duplicate") for row in self.rows().values()))
+
+  def test_an_activation_whose_file_bytes_another_row_attested_is_anchored_as_a_duplicate(self):
+    event(self.owner, event_key="fw", category="agreement", event_type="activated", item_type="framework_agreement",
+          payload={"parent_id": "c_1", "file_sha256": "ab" * 32})
+    drain(self.owner, self.sink)
+    self.sink.mine()
+    drain(self.owner, self.sink)
+    first = self.rows()["t1\x1ffw"]
+    event(self.owner, category="agreement", event_type="activated", item_type="contract",
+          payload={"version": 1, "nodes": [], "document_sha256": "ab" * 32})
+    drain(self.owner, self.sink)
+    row = self.rows()["t1\x1fk"]
+    self.assertEqual((row["status"], row["hash"], row["tx_hash"], row.get("duplicate"), len(self.sink.sends)),
+                     ("anchored", "ab" * 32, first["tx_hash"], True, 1))
+    self.assertNotIn("duplicate", first)
+
+  def legacy_activation(self, key, **fields):
+    """A contract activation as written when it was attested by its body hash."""
+    row = event(self.owner, event_key=key, category="agreement", event_type="activated", item_type="contract",
+                payload={"version": 1, "nodes": [], "document_sha256": "ab" * 32})
+    old = {**row, "hash": row["body_hash"], **fields}
+    old.pop("body_hash")
+    self.rows()["t1\x1f" + key] = old
+    return old
+
+  def test_an_activation_anchored_by_its_body_hash_keeps_its_row_and_reads_as_anchored(self):
+    old = self.legacy_activation("old", status="anchored", tx_hash="0x" + "cd" * 32)
+    drain(self.owner, self.sink)
+    again = event(self.owner, event_key="old", category="agreement", event_type="activated", item_type="contract",
+                  payload={"version": 1, "nodes": [], "document_sha256": "ab" * 32})
+    self.assertEqual((self.rows()["t1\x1fold"], again, self.sink.sends), (old, old, []))
+    self.assertEqual(attestation_dto(JobStateRepository(self.owner).list_attest("t1"), "old", "ab" * 32),
+                     {"status": "anchored", "hash": old["hash"], "txHash": old["tx_hash"]})
+    self.assertEqual(hash_body(read_body(self.owner, "t1", "old")), old["hash"])
+
+  def test_a_queued_activation_that_was_never_sent_takes_the_file_hash(self):
+    old = self.legacy_activation("old")
+    drain(self.owner, self.sink)
+    row = self.rows()["t1\x1fold"]
+    self.assertEqual((row["hash"], row["body_hash"], self.sink.sends), ("ab" * 32, old["hash"], ["ab" * 32]))
 
   def test_a_second_file_with_bytes_another_row_attested_is_anchored_as_a_duplicate_with_the_first_tx(self):
     payload = {"pass": 1, "report_cid": "QmR", "report_sha256": "ab" * 32}
@@ -557,7 +684,7 @@ class TestOutbox(unittest.TestCase):
       drain(self.owner, self.sink)
       if not first_tx_known:
         self.rows()["t1\x1fc1"]["tx_hash"] = None
-      self.sink.find_tx = lambda hash_hex: "0x" + "ee" * 32
+      self.sink.find_tx = lambda hash_hex, registry=None: "0x" + "ee" * 32
       event(self.owner, event_key="c2", event_type="completed", payload={**payload, "pass": 2})
       self.rows()["t1\x1fc2"]["tx_hash"] = "0x" + "dd" * 32  # its own send, dropped and requeued
       first = dict(self.rows()["t1\x1fc1"])

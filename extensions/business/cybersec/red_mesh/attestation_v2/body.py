@@ -102,10 +102,13 @@ ATTEST_V2_CUTOFF = datetime(2026, 12, 19, tzinfo=timezone.utc)
 _DOCUMENT_ITEMS = {"framework_agreement": "framework_agreement", "data_handling": "data_handling_schedule",
                    "third_party_consent": "third_party_consent", "other": "other", "agreement": "other"}
 _ENGAGEMENT_VERSION = 1
+# RM-368: the payload key of an event the backfill action anchored after the fact (`occurred_at` stays the event's own)
+ANCHORED_LATER = "anchored_later"
 
 
 def is_v2(stamp):
-  """False for a row stamped before the cutoff (or unreadable): such an item has no anchor and never gets one."""
+  """False for a row stamped before the cutoff (or unreadable): such an item has no automatic anchor;
+  only the backfill action anchors it."""
   try:
     return _utc(stamp) >= ATTEST_V2_CUTOFF
   except (AttributeError, ValueError):
@@ -167,49 +170,59 @@ def file_sha256(spec):
   return ref["sha256"] if isinstance(ref, dict) else None
 
 
-def agreement_events(facts):
+def agreement_events(facts, backfill=False):
   """The events the rows call for, predecessors first. Each is `{key, scope, subject_id, event_type,
-  item_type, depends, at, spec}`, plain data (`build_payload(spec, depends_hash, signer_of)` makes the payload).
+  item_type, depends, at, stored_at, spec}`, plain data (`build_payload(spec, depends_hash, signer_of)` makes the payload).
   `scope` is the contract or engagement the event belongs to; `depends` the key it follows; `at` the time the
-  event happened, read from the rows, so every node builds the same body."""
+  event happened, read from the rows, so every node builds the same body; `stored_at` the time its row was committed
+  (later than `at` for an activation dated by its draft's save), never in the body.
+  `backfill` (RM-368): as if no item were older than `ATTEST_V2_CUTOFF`."""
   tenant_id, events = facts["tenantId"], []
+  applies = (lambda entry: True) if backfill else owed
 
-  def add(key, scope, subject_id, event_type, item_type, spec, at, depends=None):
+  def stored(entry):
+    return entry.get("committed_at") or entry["at"]
+
+  def add(key, scope, subject_id, event_type, item_type, spec, at, depends=None, stored_at=None):
     events.append({"key": key, "scope": scope, "subject_id": subject_id, "event_type": event_type,
-                   "item_type": item_type, "depends": depends, "spec": spec, "at": at})
+                   "item_type": item_type, "depends": depends, "spec": spec, "at": at,
+                   "stored_at": stored_at or at})
 
-  def file_event(owner_id, document_id, ref, event, kind, at):
+  def file_event(owner_id, document_id, ref, event, kind, at, stored_at=None):
     add(document_key(owner_id, document_id, event), owner_id, document_id, event, _DOCUMENT_ITEMS[kind],
-        {"kind": "file", "parent_id": owner_id, "ref": ref}, at)
+        {"kind": "file", "parent_id": owner_id, "ref": ref}, at, stored_at=stored_at)
 
   def main_event(subject_id, item_type, entry, ref):
     add(activation_key(tenant_id, subject_id, entry["version"]), subject_id, subject_id, "activated", item_type,
-        {"kind": "main", "version": entry["version"], "nodes": _nodes(entry), "ref": ref}, entry["at"])
+        {"kind": "main", "version": entry["version"], "nodes": _nodes(entry), "ref": ref}, entry["at"],
+        stored_at=stored(entry))
 
   times = {}
   for contract in facts["contracts"]:
-    times[contract["id"]] = contract["at"], owed(contract)
-    if not owed(contract):
+    times[contract["id"]] = contract["at"], applies(contract), stored(contract)
+    if not applies(contract):
       continue
     main_event(contract["id"], "contract", contract, contract["contract"])
     for slot, ref in contract["slots"].items():
       if ref is not None:
-        file_event(contract["id"], slot_document_id(contract["id"], slot), ref, "activated", slot, contract["at"])
+        file_event(contract["id"], slot_document_id(contract["id"], slot), ref, "activated", slot, contract["at"],
+                   stored(contract))
   for engagement in facts["engagements"]:
-    times[engagement["id"]] = engagement["at"], owed(engagement)
-    if not owed(engagement):
+    times[engagement["id"]] = engagement["at"], applies(engagement), stored(engagement)
+    if not applies(engagement):
       continue
     entry = {**engagement, "version": _ENGAGEMENT_VERSION}
     main_event(engagement["id"], "engagement", entry, engagement["pack"])
     for document in engagement["documents"]:
-      file_event(engagement["id"], document["document_id"], document, "activated", document["kind"], engagement["at"])
+      file_event(engagement["id"], document["document_id"], document, "activated", document["kind"], engagement["at"],
+                 stored(engagement))
   for row in facts["supporting"]:
-    event = upload_event(row, times)
+    event = upload_event(row, times, backfill)
     if event is not None:  # a file bound to a draft is activated with its parent, at the parent's time
       file_event(row["owner_id"], row["document_id"], row["ref"], event, row["kind"],
-                 times[row["owner_id"]][0] if event == "activated" else row["uploaded_at"])
+                 *(times[row["owner_id"]][::2] if event == "activated" else (row["uploaded_at"],)))
   for engagement in facts["engagements"]:
-    if not owed(engagement):
+    if not applies(engagement):
       continue
     scope, activated = engagement["id"], activation_key(tenant_id, engagement["id"], _ENGAGEMENT_VERSION)
     for step in engagement["suspension_log"]:  # every transition, anchored with the time it happened (owner Q8)
@@ -219,7 +232,7 @@ def agreement_events(facts):
       add(f"{tenant_id}:{scope}:revoked:1", scope, scope, "revoked", "engagement", {"kind": "follow"},
           engagement["revoked_at"], activated)
   for row in facts["supporting"]:
-    event = upload_event(row, times)
+    event = upload_event(row, times, backfill)
     if row["withdrawn"] is None or event is None:
       continue
     upload = document_key(row["owner_id"], row["document_id"], event)
@@ -235,13 +248,13 @@ def _utc(stamp):
   return moment.replace(tzinfo=moment.tzinfo or timezone.utc)
 
 
-def upload_event(row, times):
+def upload_event(row, times, backfill=False):
   """`activated` for a supporting file added while its parent was a draft (`on_draft`, written when the row is bound),
   anchored when its parent is; `uploaded` for one added to a live parent; None for a pre-v2 file or parent, or a parent
-  not yet active (a draft: the file is anchored at its activation). `times` maps a parent to `(at, owed)`."""
+  not yet active (a draft: the file is anchored at its activation). `times` maps a parent to `(at, owed, stored_at)`."""
   parent = times.get(row["owner_id"])
   if parent is None:
     return None
   if row["on_draft"]:
     return "activated" if parent[1] else None
-  return "uploaded" if is_v2(row["uploaded_at"]) else None
+  return "uploaded" if backfill or is_v2(row["uploaded_at"]) else None

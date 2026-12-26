@@ -155,7 +155,8 @@ class FinalizationOwner(_RedMeshLlmAgentMixin, _ReportMixin, _RiskScoringMixin):
     return 1
 
   def _emit_timeline_event(self, job_specs, event, label, **kwargs):
-    job_specs["timeline"].append({"type": event, "label": label, "meta": kwargs.get("meta") or {}})
+    job_specs["timeline"].append({"type": event, "label": label, "meta": kwargs.get("meta") or {},
+                                  "actor_type": kwargs.get("actor_type")})
 
   def _build_job_archive(self, key, job_specs):
     self.archives.append(deepcopy(job_specs))
@@ -206,6 +207,25 @@ class TestTenantExecutionFinalization(unittest.TestCase):
     self.assertEqual(len(owner.job["pass_reports"]), 1)
     self.assertIn("worker-report", owner.r1fs.reads)
     self.assertEqual(owner.archives[0]["execution_binding"], execution_binding())
+
+  def test_the_analysis_step_changes_no_worker_count_or_signature(self):
+    def worker_reports(analysis):
+      owner = FinalizationOwner()
+      owner.cfg_llm_agent = {"ENABLED": analysis}
+      finding = {"title": "Exposed service", "severity": "HIGH", "confidence": "certain"}
+      owner.r1fs.values["worker-report"].update(
+        # two threads of the node report one finding; the aggregate keeps one
+        service_info={"443": {"_probe": {"findings": [dict(finding, _source_worker_id=w) for w in ("w1", "w2")]}}})
+      maybe_finalize_pass(owner)
+      if analysis:
+        owner.executor.run()
+        maybe_finalize_pass(owner)
+      self.assertEqual(owner.job["job_status"], "FINALIZED")
+      return owner.r1fs.values[owner.job["pass_reports"][0]["report_cid"]]["worker_reports"]
+
+    without = worker_reports(False)
+    self.assertEqual(without["node-a"]["nr_findings"], 2)
+    self.assertEqual(worker_reports(True), without)
 
   def test_new_pass_denial_preserves_finished_assignments_and_reports(self):
     owner = FinalizationOwner(continuous=True)

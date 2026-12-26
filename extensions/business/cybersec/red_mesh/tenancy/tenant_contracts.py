@@ -8,10 +8,11 @@ formats, the stored-record validators, the completeness rule and the DTOs; no st
 (contract: `onboarding-drafts.md` §Several contracts per tenant). The two lineage keys
 (`supersedes`, `superseded_by`) are defined here and written `null` until step 3.
 """
+from datetime import date, timezone
 import re
 
 from .drafts import (DOC_REF_KEYS, ITEM_STATES, _UUID, _effective_date, _nonempty_text, _same, normalize_nodes,
-                     normalize_note, valid_generated)
+                     normalize_note, term_stale, valid_generated)
 from .engagements import valid_doc_ref
 
 FIRST_CONTRACT_ID = "c_1"
@@ -92,11 +93,12 @@ def document_refs(row):
 
 
 def contract_stale(row):
-  """As `drafts.contract_stale`: the generated pack printed other nodes or another note (RM-249), or a
+  """As `drafts.contract_stale`: the generated pack printed other nodes, another note (RM-249) or other dates, or a
   signed copy has no generated pack behind it. A row or pack without `note` has none."""
   if row["generated"] is None:
     return row["state"] == "signed"
-  return row["generated"].get("nodes") != row["nodes"] or row["generated"].get("note") != row.get("note")
+  return (row["generated"].get("nodes") != row["nodes"] or row["generated"].get("note") != row.get("note")
+          or term_stale(row))
 
 
 def completeness(row):
@@ -174,6 +176,18 @@ def in_force(blocks):
   `c_1` when there is none. Every other contract is archived and authorizes nothing."""
   open_ids = [contract_id for contract_id in sorted_ids(blocks) if blocks[contract_id]["superseded_by"] is None]
   return open_ids[-1] if open_ids else FIRST_CONTRACT_ID
+
+
+def term_refusal(term, now):
+  """RM-358: why `now` is outside a contract's term, or None inside it. The dates are UTC calendar days and
+  `effective_until` is included; a missing date refuses nothing on its side."""
+  today = now.astimezone(timezone.utc).date()
+  start, end = term.get("effective_from"), term.get("effective_until")
+  if start and today < date.fromisoformat(start):
+    return "contract_not_yet_effective"
+  if end and today > date.fromisoformat(end):
+    return "contract_expired"
+  return None
 
 
 def contract_entry(contract_id, contract, generated, effective, nodes, supersedes, superseded_by, archived=False):

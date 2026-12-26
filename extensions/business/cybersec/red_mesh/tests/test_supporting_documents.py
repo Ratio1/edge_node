@@ -15,6 +15,7 @@ from extensions.business.cybersec.red_mesh.tenancy.engagements import engagement
 from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
 
 from .asset_fixture import pick
+from .engagement_fixture import legacy_document, legacy_plugin_engagement
 from .test_amendment_activation import _AmendmentCase
 from .test_engagement_drafts import COMPLETE, NOTES_PDF, PACK_PDF, SCHEDULE_PDF
 from .test_tenant_contracts import SHARED_C
@@ -112,6 +113,14 @@ class TestDraftAdditions(_SupportingCase):
     self.documents.envelopes[ref]["uploaded_by"] = "pentester"
     refused(self, self.plugin.activate_engagement_draft(self.actor, draft_id), 400, "document_invalid")
 
+  def test_a_file_added_twice_under_one_kind_is_refused_at_activation_and_writes_nothing(self):
+    tenant_id, _ = self.scenario()
+    draft_id = self.signed_draft(tenant_id, [PNG_A, PNG_A])
+    writes = len(self.store.writes)
+    refused(self, self.plugin.activate_engagement_draft(self.actor, draft_id), 400, "document_invalid")
+    self.assertEqual(len(self.store.writes), writes)
+    self.assertIsNone(self.repo.get("engagement", tenant_id, "en_" + draft_id[4:]))
+
   def test_the_limit_counts_the_packs_the_carried_and_the_added_documents(self):
     tenant_id, old_id = self.old_engagement_tenant()
     draft_id = self.plugin.create_engagement_draft(self.actor, tenant_id, str(uuid4()), "R", supersedes=old_id)
@@ -138,12 +147,11 @@ class TestDraftAdditions(_SupportingCase):
   def old_engagement_tenant(self):
     """A tenant with one engagement holding a signed agreement, a consent and an other document."""
     tenant_id, _ = self.scenario()
-    refs = [ok(self, self.plugin.upload_engagement_document(
-              self.actor, tenant_id, "doc.pdf", b64(raw), kind, title, ""))["ref"]
+    refs = [legacy_document(self.plugin, self.actor, tenant_id, "doc.pdf", b64(raw), kind, title)
             for raw, kind, title in ((PACK_PDF, "agreement", "Signed"), (SCHEDULE_PDF, "third_party_consent", "Consent"),
                                      (NOTES_PDF, "other", "Notes"))]
-    old_id = ok(self, self.plugin.create_engagement(
-      self.actor, tenant_id, str(uuid4()), "Old", COMPLETE["valid_from"], COMPLETE["valid_until"],
+    old_id = ok(self, legacy_plugin_engagement(
+      self.plugin, self.actor, tenant_id, str(uuid4()), "Old", COMPLETE["valid_from"], COMPLETE["valid_until"],
       COMPLETE["context"], [pick(self.asset_in(tenant_id))], refs))["engagementId"]
     return tenant_id, old_id
 

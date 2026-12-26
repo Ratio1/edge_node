@@ -360,7 +360,7 @@ class _LiveProgressMixin:
     now = self.time()
     ee_addr = self.ee_addr
     raw_job_specs = self.chainstore_hget(hkey=self.cfg_instance_id, key=job_id)
-    pass_nr = 1
+    pass_nr = (live_meta or {}).get("pass_nr", 1)  # for a read that failed
     worker_entry = {}
     if isinstance(raw_job_specs, dict):
       pass_nr = raw_job_specs.get("job_pass", 1)
@@ -439,6 +439,8 @@ class _LiveProgressMixin:
       first_seen_live_at=first_seen_live_at,
       last_seen_at=now,
       finished=True,
+      canceled=any(bool(state.get("canceled")) for state in (
+        getattr(worker, "state", None) for worker in (local_workers or {}).values()) if isinstance(state, dict)),
       report_cid=report_cid,
       live_metrics=live_metrics,
       threads=thread_entries if len(thread_entries) > 1 else None,

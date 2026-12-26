@@ -234,6 +234,12 @@ class TestBaseLocalWorkerContract(unittest.TestCase):
     status = worker.get_status()
     self.assertIsInstance(status["scan_metrics"], dict)
 
+  def test_get_status_carries_the_engagement_halt_of_a_cut_short_worker(self):
+    worker = _make_pentest_worker()
+    self.assertNotIn("engagement_halt", worker.get_status())
+    worker.state["engagement_halt"] = "engagement_revoked"
+    self.assertEqual(worker.get_status()["engagement_halt"], "engagement_revoked")
+
   # ── get_worker_specific_result_fields contract ──
 
   def test_result_fields_is_static(self):

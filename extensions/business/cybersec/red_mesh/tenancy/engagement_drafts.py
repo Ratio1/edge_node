@@ -19,7 +19,7 @@ from .engagements import (EngagementInvalid, asset_scope, MAX_ENGAGEMENT_ASSETS,
                           roe_of, scope_of, valid_doc_ref, valid_engagement_id, with_scope)
 from .tenant_contracts import FIRST_CONTRACT_ID, valid_contract_id
 
-# The `create_engagement` argument set, in the order `missing[]` reports them.
+# The engagement's creation fields, in the order `missing[]` reports them.
 # RM-277: the scope lives on each asset entry (`"all"` by default; an entry without it reads as `"all"`).
 FIELDS = ("display_name", "valid_from", "valid_until", "context", "assets")
 # The pack slot's `document_kind` in the upload envelope; the engagement pack is one PDF.
@@ -143,7 +143,7 @@ def roe(row):
 
 
 def _check_window(row):
-  """Both instants set: the window must be ordered, as `create_engagement` requires."""
+  """Both instants set: the window must be ordered, as the activation requires."""
   if row["valid_from"] and row["valid_until"]:
     _refused(lambda _: normalize_window(row["valid_from"], row["valid_until"]), None, "window_invalid")
 
@@ -280,14 +280,14 @@ def document_refs(row):
 
 
 def asset_requests(assets):
-  """The stored entries as the public `create_engagement` request form (RM-125 phase 2b); RM-277: with
+  """The stored entries in the request form `{asset_id}` (RM-125 phase 2b); RM-277: with
   each restricted scope key and RM-281 each non-default rules-of-engagement key."""
   return [{"asset_id": entry["asset_id"], **{key: value for key, value in zip(
     ("authorized_ports", "authorized_tests"), scope_of(entry)) if value != "all"}, **roe_of(entry)} for entry in assets]
 
 
 def completeness(row):
-  """The activation rule: every creation field passes the full `create_engagement` validation (the
+  """The activation rule: every creation field passes the full engagement validation (the
   normalizer's code as the reason), and the pack is signed. One `missing` entry per gap."""
   missing, reasons = [], {}
 

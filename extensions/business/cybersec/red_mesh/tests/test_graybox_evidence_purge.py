@@ -1,6 +1,9 @@
 """RM-060 Phase F: a job purge deletes the graybox evidence blobs its worker reports point at."""
+import threading
 import unittest
 from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from extensions.business.cybersec.red_mesh.services import control
 from .test_triage_purge import _PurgeOwner, _PurgeRepo
@@ -66,3 +69,104 @@ class TestPurgeDeletesEvidence(unittest.TestCase):
     record = self.owner.add_graybox_job("job-1", TENANT_A, "rep-1", _worker_report("ev-1"))
     control._force_purge_job(self.owner, "job-1", record, [])
     self.assertIn("ev-1", self.owner.deleted)
+
+
+def _gap(*report_cids):
+  """A `pass_aborted` event of a pass that lacks reports, as `_record_pass_gap` writes it."""
+  missing = [{"node": f"node-{cid}", "report_cid": cid} for cid in report_cids]
+  return {"type": "pass_aborted", "meta": {"pass_nr": 1, "abort_reason_class": "report_missing", "missing_reports": missing}}
+
+
+class TestPurgeDeletesReportsNamedOnce(unittest.TestCase):
+  """Report files that no worker entry, live row or pass report names any more."""
+
+  def setUp(self):
+    self.owner = _Owner()
+    self.owner.scan_jobs = {}
+    self.owner._emit_timeline_event = lambda job, kind, label, **kwargs: job.setdefault("timeline", []).append(
+      {"type": kind, "label": label})
+    self.record = self.owner.add_job("job-1", tenant=TENANT_A)
+    self.record["job_status"] = "STOPPED"
+
+  def assert_deleted(self, result, *cids):
+    self.assertEqual(result["status"], "success", result)
+    self.assertLessEqual(set(cids), set(self.owner.deleted))
+
+  def test_stop_and_delete_of_a_stopped_job_keeps_the_report_lists_of_the_first_stop(self):
+    self.owner.archives["partial"] = _worker_report("ev-1")
+    self.owner.archives["missing"] = _worker_report()
+    self.record["stop_info"] = {"reason": "operator", "partial_reports": [{"report_cid": "partial"}],
+                                "missing_reports": [{"node": "node-b", "report_cid": "missing"},
+                                                    {"node": "node-c", "report_cid": None}]}
+    self.assert_deleted(control.stop_and_delete_job(self.owner, "job-1"), "partial", "ev-1", "missing")
+
+  def test_a_pass_gap_of_the_record_or_the_archive_is_deleted(self):
+    for cid in ("record-gap", "archive-gap"):
+      self.owner.archives[cid] = _worker_report(f"ev-{cid}")
+    self.record["timeline"] = [_gap("record-gap")]
+    self.owner.archives["arch-job-1"]["timeline"] = [_gap("archive-gap", None)]
+    self.assert_deleted(control.purge_job(self.owner, "job-1"),
+                        "record-gap", "ev-record-gap", "archive-gap", "ev-archive-gap")
+
+  def test_malformed_report_names_do_not_break_the_purge(self):
+    self.record["stop_info"] = {"partial_reports": "x", "missing_reports": [None, "x", {"report_cid": 7}]}
+    self.record["timeline"] = [None, {"type": "pass_aborted"}, {"type": "pass_aborted", "meta": "x"},
+                               {"type": "pass_aborted", "meta": {"missing_reports": {"report_cid": "x"}}}]
+    self.assert_deleted(control.purge_job(self.owner, "job-1"), "arch-job-1")
+
+  def test_a_failed_delete_of_a_pass_gap_report_leaves_the_purge_partial(self):
+    self.owner.archives["gap"] = _worker_report()
+    self.record["timeline"] = [_gap("gap")]
+    with patch.object(_Repo, "delete", lambda repo, cid, **kwargs: cid != "gap"):
+      result = control.purge_job(self.owner, "job-1")
+    self.assertEqual((result["status"], result["cids_failed"]), ("partial", 1), result)
+    self.assertIn("job-1", self.owner.hashes["inst"])
+
+  def test_a_purge_overlapped_by_the_archive_write_is_partial_and_the_retry_deletes_the_archive(self):
+    del self.record["job_cid"]  # stopped, not archived yet
+
+    def delete(repo, cid, **kwargs):
+      repo.owner.deleted.append(cid)
+      if "late-archive" not in repo.owner.archives:  # the launcher commits its archive while the purge deletes
+        repo.owner.archives["late-archive"] = {"passes": [{"aggregated_report_cid": "late-aggregate"}]}
+        repo.owner.hashes["inst"]["job-1"] = {**self.record, "job_cid": "late-archive", "job_revision": 1}
+      return True
+
+    self.record["stop_info"] = {"partial_reports": [{"report_cid": "partial"}]}
+    self.owner.archives["partial"] = _worker_report()
+    with patch.object(_Repo, "delete", delete):
+      result = control.purge_job(self.owner, "job-1")
+      self.assertEqual((result["status"], result["error_code"]), ("partial", "purge_artifact_delete_failed"), result)
+      self.assertIn("job-1", self.owner.hashes["inst"])
+      self.assert_deleted(control.purge_job(self.owner, "job-1"), "late-archive", "late-aggregate")
+    self.assertNotIn("job-1", self.owner.hashes["inst"])
+
+  def test_stop_and_delete_of_a_finalized_job_without_an_archive_deletes_it(self):
+    self.record["job_status"] = "FINALIZED"
+    del self.record["job_cid"]
+    self.assert_deleted(control.stop_and_delete_job(self.owner, "job-1"))
+    self.assertNotIn("job-1", self.owner.hashes["inst"])
+
+  def test_stop_and_delete_of_a_failed_job_deletes_it(self):
+    self.record["job_status"] = "FAILED"
+    self.assert_deleted(control.stop_and_delete_job(self.owner, "job-1"), "arch-job-1")
+    self.assertNotIn("job-1", self.owner.hashes["inst"])
+
+  def test_stop_and_delete_of_a_failed_model_test_stops_its_live_thread_even_when_the_purge_is_partial(self):
+    self.record.update(job_status="FAILED", job_type="model_test")
+    stopped = threading.Event()
+    self.owner.model_test_jobs = {"job-1": SimpleNamespace(stop=stopped.set)}
+    with patch.object(_Repo, "delete", lambda repo, cid, **kwargs: False):
+      result = control.stop_and_delete_job(self.owner, "job-1")
+    self.assertEqual(result["status"], "partial", result)
+    self.assertTrue(stopped.is_set())
+
+  def test_stop_and_delete_of_an_archived_finalized_job_deletes_its_files_and_no_others(self):
+    record = self.owner.add_graybox_job("job-2", TENANT_A, "report", _worker_report("evidence"))
+    self.owner.archives["arch-job-2"]["passes"][0]["aggregated_report_cid"] = "aggregate"
+    other = self.owner.add_graybox_job("job-3", TENANT_A, "other-report", _worker_report("other-evidence"))
+    self.assertEqual(record["job_status"], "FINALIZED")
+    self.assert_deleted(control.stop_and_delete_job(self.owner, "job-2"))
+    self.assertEqual(sorted(self.owner.deleted), ["aggregate", "arch-job-2", "evidence", "report"])
+    self.assertNotIn("job-2", self.owner.hashes["inst"])
+    self.assertEqual(self.owner.hashes["inst"]["job-3"], other)
