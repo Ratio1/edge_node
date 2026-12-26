@@ -232,9 +232,10 @@ def _start_collecting(owner, job_specs, *, restart=False):
 
 def _collecting_is_over(owner, job_specs):
   """The bound passed and the engagement has ended. While it is in force a store outage is waited out: its end always
-  comes, so the job ends too."""
+  comes, so the job ends too. A stored end can be out of date: the engagement was extended after it."""
   return ((job_specs.get("collecting") or {}).get("tries", 0) >= ENGAGEMENT_END_FINAL_TRIES
-          and known_end(owner, job_specs) is not None)
+          and known_end(owner, job_specs) is not None
+          and (excused_end(job_specs) is not None or not engagement_in_force(owner, job_specs)))
 
 
 def _read_reports(owner, job_id, workers):

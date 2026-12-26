@@ -879,6 +879,23 @@ class TestAnEndSeenOnceIsKeptOnTheJobRecord(unittest.TestCase):
                      ("FAILED", "report_aggregation_failed", [{"node": "node-b", "report_cid": "report-b"}]))
     self.assertNotIn("engagement_end", owner.job)
 
+  def test_an_end_that_was_lifted_does_not_stop_the_job_in_a_store_outage(self):
+    owner = self.two_nodes("engagement_expired", finished=False)
+    self.tick(owner, 100)
+    self.assertEqual(owner.job["engagement_end"]["reason"], "engagement_expired")
+    owner.ended = owner.reason = None  # extended, and node-b finishes before the next check
+    saved = {**owner.r1fs.values["worker-report"], "start_port": 444, "end_port": 444, "open_ports": [444]}
+    owner.r1fs.values["report-b"] = saved
+    owner.job["workers"]["node-b"].update(finished=True, report_cid="report-b")
+    store, owner.r1fs.add_json = owner.r1fs.add_json, lambda *args, **kwargs: None
+    for now in (120, 420, 430, 440, 450):
+      self.tick(owner, now)
+      self.assertEqual(owner.job["job_status"], "COLLECTING")
+    owner.r1fs.add_json = store
+    self.tick(owner, 460)
+    self.assertEqual((owner.job["job_status"], len(owner.job["pass_reports"])), ("FINALIZED", 1))
+    self.assertNotIn("engagement_end", owner.job)
+
   def slow_store(self):
     """Three saved reports whose reads take 90 s and fail until `owner.up`; node-d never reports."""
     owner = self.two_nodes("engagement_revoked", finished=True, report_cid="report-b")
