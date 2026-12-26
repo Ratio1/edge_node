@@ -249,7 +249,9 @@ class TestStopConfirmation(unittest.TestCase):
 
     def archive(key, job):  # as `_build_job_archive`: the stub drops the workers, then the rows are cleared
       cid = self.a.add_json({"job_id": "job-1", "passes": []})
-      anchors._store_job(self.a, anchors._job(job_status="STOPPED", job_cid=cid, stop_info=job["stop_info"]))
+      reports.append(self.a.add_json({"unread": True}))  # a saved report the pass was built without
+      anchors._store_job(self.a, anchors._job(job_status="STOPPED", job_cid=cid, stop_info={
+        **job["stop_info"], "missing_reports": [{"node": self.C, "report_cid": reports[-1]}]}))
       for node in (self.A, self.C):
         JobStateRepository(self.a).delete_live_progress(f"job-1:{node}")
 
@@ -288,7 +290,7 @@ class TestStopConfirmation(unittest.TestCase):
 
 
 class TestStopArchivedWithItsPass(unittest.TestCase):
-  """A job that ends STOPPED when its pass finalizes is archived on that tick, with its stop confirmation."""
+  """A job that ends STOPPED when its pass finalizes is archived once its nodes confirmed, or after the limit."""
 
   def _archived(self, reason, **node_b):
     """(stop reason, stop_confirmed, stop_unconfirmed_nodes) the archive stub of the stopped job answers."""
@@ -302,6 +304,10 @@ class TestStopArchivedWithItsPass(unittest.TestCase):
       owner.r1fs.values["worker-report"].update(engagement_halt=reason)
     owner.job["workers"]["node-b"] = {"finished": True, "report_cid": "worker-report", **node_b}
     finalization.maybe_finalize_pass(owner)
+    if node_b:
+      self.assertEqual(owner.archives, [])
+      owner.now += 60
+      finalization.maybe_finalize_pass(owner)
     self.assertEqual(len(owner.archives), 1)
     stub = {**owner.archives[0], "job_cid": "QmArchive"}
     answer = stop_confirmation(stub, {}, owner.time())

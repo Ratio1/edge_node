@@ -25,7 +25,7 @@ from .secrets import collect_secret_refs_from_job_config
 from .reconciliation import build_stop_info
 from .report_upload import (_anchor_row, delete_job_signed_reports, forget_confirmed_hashes, report_rows_readable,
                             signed_report_cids, unlisted_signed_rows, unreleased_none_rows)
-from .state_machine import JOB_STATUS_TRANSITIONS, can_transition_job_status, is_terminal_job_status, set_job_status
+from .state_machine import JOB_STATUS_TRANSITIONS, STOP_AND_DELETE_LABEL, can_transition_job_status, is_terminal_job_status, set_job_status
 
 
 def _job_repo(owner):
@@ -273,7 +273,7 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
     set_job_status(job_specs, JOB_STATUS_STOPPED)
     if stopping:  # PURGE-1: a transition to STOPPED is owed a HARD anchor; the purge below writes it before deleting the job
       record_stopped(owner, job_specs, stop_type="HARD", pass_nr=job_specs.get("job_pass", 1))
-    owner._emit_timeline_event(job_specs, "stopped", "Stop and delete requested", actor_type="user")
+    owner._emit_timeline_event(job_specs, "stopped", STOP_AND_DELETE_LABEL, actor_type="user")
     if not _store_stop(owner, job_id, job_specs, "stop_and_delete", announce=True):
       return _stop_not_stored()
     # The stop is stored (other nodes' workers follow on their next poll) and the SOC has been told.

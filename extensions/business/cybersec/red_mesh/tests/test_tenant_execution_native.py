@@ -5,6 +5,7 @@ import asyncio
 import inspect
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -195,6 +196,7 @@ def _render_native(default_route=None):
     method.__endpoint__ = True
     method.__http_method__ = endpoint_options[name]["method"]
     method.__require_token__ = endpoint_options[name].get("require_token", False)
+    method.__forward_accepted_status__ = endpoint_options[name].get("forward_accepted_status", False)
   instance._init_endpoints()
   template_dir = FRAMEWORK_ROOT / "business/base/uvicorn_templates"
   instance.render_args = dict(
@@ -513,6 +515,9 @@ def test_import_rejection_precedes_uvicorn_load_with_lifespan_disabled(tmp_path,
 
 def _assembly_harness(tmp_path):
   """Run actual native asset/loop methods, replacing only external runtime hooks."""
+  # The names the framework module imports for its asset initializer; the real functions, not stubs. Read by path: the
+  # test process can hold a stub of the `naeural_core` package.
+  credentials = runpy.run_path(str(FRAMEWORK_ROOT / "utils/process_credentials.py"))
   base_path = FRAMEWORK_ROOT / "business/base/web_app/base_web_app_plugin.py"
   fastapi_path = FRAMEWORK_ROOT / "business/default/web_app/fast_api_web_app.py"
   base_methods = {
@@ -528,6 +533,9 @@ def _assembly_harness(tmp_path):
   namespace = {
     "Lifecycle": Lifecycle, "os": os, "shutil": shutil, "Path": Path,
     "Environment": Environment, "FileSystemLoader": FileSystemLoader,
+    "configured_credential_env_names": credentials["configured_credential_env_names"],
+    "configured_credential_values": credentials["configured_credential_values"],
+    "redact_environment_value": credentials["redact_environment_value"],
   }
   classes = []
   for path, name, parent, names in (
@@ -546,6 +554,10 @@ def _assembly_harness(tmp_path):
     ))
   exec(compile(ast.fix_missing_locations(ast.Module(body=classes, type_ignores=[])),
                "<actual-native-asset-lifecycle>", "exec"), namespace)
+  # Core 7.7.374 and newer also redacts dAuth values here; older cores have no such module.
+  dauth = FRAMEWORK_ROOT / "config/runtime_dauth_credentials.py"
+  if dauth.exists():
+    namespace["dauth_redaction_values"] = runpy.run_path(str(dauth))["dauth_redaction_values"]
 
   class Harness(namespace["PentesterApi01Plugin"]):
     @property
