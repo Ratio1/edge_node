@@ -53,8 +53,10 @@ import re
 import requests
 
 from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from functools import wraps
-from threading import Thread
+from socket import SHUT_RDWR
+from threading import Lock, Thread
 from time import monotonic
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
@@ -91,6 +93,7 @@ FRONT_REQUEST_TIMEOUT_SECONDS = 960
 CONNECT_TIMEOUT_SECONDS = 10
 # A completion is a few hundred kB at most.
 MAX_REPLY_BYTES = 16 * 1024 * 1024
+HEALTH_TIMEOUT_SECONDS = 5
 
 LOCAL_COMPLETION_PATH = "/create_chat_completion"
 LOCAL_API_TOKEN_ENV = "LLM_API_TOKEN"
@@ -318,13 +321,73 @@ def _get_analysis_prompts(scan_type: str) -> dict:
 ANALYSIS_PROMPTS = _NETWORK_PROMPTS
 
 
+# API keys are long unbroken runs of letters and digits. So are some model names (a version hash), so such a value
+# of the model setting is still sent to the provider and only hidden in status, health and failure replies.
+_UNBROKEN_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(?=[A-Za-z]*[0-9])(?=[0-9]*[A-Za-z])[A-Za-z0-9]{20,}")
+
+
+def _shown_model(model: Optional[str]) -> Optional[str]:
+  """The remote model id as it may be shown: a value that can be a pasted key is not."""
+  return "(hidden)" if model and _UNBROKEN_TOKEN_RE.search(model) else model
+
+
 class _ReplyTooLargeError(requests.exceptions.RequestException):
   """A model API sent more than MAX_REPLY_BYTES."""
 
 
-def _http_session(provider: str) -> requests.Session:
+class _CallConnections:
+  """The connections of one model call. `end` closes them from outside, wherever the reader stands: in the TLS
+  handshake, the headers, the body or its trailers."""
+
+  def __init__(self):
+    self._lock = Lock()
+    self._held = []
+    self._ended = False
+
+  def hold(self, sock):
+    # A duplicate stays valid whoever closes the original, and shutting it down ends the connection of both.
+    with self._lock:
+      self._held.append(sock.dup())
+    if self._ended:
+      self.end()
+    return sock
+
+  def end(self):
+    with self._lock:
+      self._ended = True
+      held, self._held = self._held, []
+    for sock in held:
+      try:
+        sock.shutdown(SHUT_RDWR)
+      except OSError:
+        pass  # already closed by the other side
+      sock.close()
+
+
+class _HeldAdapter(requests.adapters.HTTPAdapter):
+  """Register each connection it opens, direct or through a proxy, in `connections`."""
+
+  def __init__(self, connections: _CallConnections):
+    super().__init__()
+    self._connections = connections
+
+  def get_connection_with_tls_context(self, *args, **kwargs):
+    pool = super().get_connection_with_tls_context(*args, **kwargs)
+    connections = self._connections
+
+    class HeldConnection(pool.ConnectionCls):
+      def _new_conn(self):
+        return connections.hold(super()._new_conn())
+
+    pool.ConnectionCls = HeldConnection
+    return pool
+
+
+def _http_session(provider: str, connections: _CallConnections) -> requests.Session:
   """Return a session that sends scan data and credentials to the configured address only."""
   session = requests.Session()
+  for scheme in ("http://", "https://"):
+    session.mount(scheme, _HeldAdapter(connections))
   # The local address is the LAN address of this node, which NO_PROXY rarely lists.
   session.trust_env = provider == "remote"
   # No request follows a redirect. With `allow_redirects=False`, `requests` would still read
@@ -337,29 +400,57 @@ def _send_model_request(
     provider: str,
     url: str,
     headers: Dict[str, str],
-    payload: Dict,
+    payload: Optional[Dict],
     limit_seconds: int,
-    deadline: float,
+    connections: _CallConnections,
 ) -> Tuple[int, bytes]:
-  """Send one model request and return the HTTP status and the body."""
+  """Send one request to a model API, a GET when `payload` is None, and return the HTTP status and the body."""
   timeout = (min(CONNECT_TIMEOUT_SECONDS, limit_seconds), limit_seconds)
-  with _http_session(provider) as session, \
-       session.post(url, headers=headers, json=payload, timeout=timeout, stream=True) as response:
+  options = {"headers": headers, "timeout": timeout, "stream": True}
+  with _http_session(provider, connections) as session, \
+       (session.get(url, **options) if payload is None else session.post(url, json=payload, **options)) as response:
     body = bytearray()
-    # `read1` returns what has arrived, so a slow body cannot hide the deadline.
     try:
+      # `urllib3` from 2.6 decodes no more than the asked size in one read, so the cap holds for any encoding.
       while chunk := response.raw.read1(65536, decode_content=True):
         body += chunk
         if len(body) > MAX_REPLY_BYTES:
           raise _ReplyTooLargeError()
-        if monotonic() >= deadline:
-          raise requests.exceptions.Timeout()
     except (requests.exceptions.RequestException, HTTPError):
       # A 504 is a timeout whatever its body holds. A cut body can end inside a number.
       if response.status_code != 504:
         raise
       body.clear()
     return response.status_code, bytes(body)
+
+
+def _reply_within(
+    provider: str,
+    url: str,
+    headers: Dict[str, str],
+    payload: Optional[Dict],
+    limit_seconds: int,
+    deadline: float,
+) -> Tuple[int, bytes]:
+  """`_send_model_request`, ended at `deadline` whatever the server sends."""
+  reply = Future()
+  connections = _CallConnections()
+
+  def send():
+    try:
+      reply.set_result(_send_model_request(provider, url, headers, payload, limit_seconds, connections))
+    except Exception as exc:
+      reply.set_exception(exc)
+
+  # The timeout of `requests` restarts with each received byte, so the call runs in a thread
+  # and this one waits for it until the deadline, then closes its connections.
+  # simplicity: a thread that is still looking up the name or connecting then ends with that step,
+  # after `CONNECT_TIMEOUT_SECONDS` per address. Revisit when a provider name resolves slowly.
+  Thread(target=send, name="redmesh-llm-call", daemon=True).start()
+  try:
+    return reply.result(timeout=max(0, deadline - monotonic()))
+  finally:
+    connections.end()
 
 
 def _checks_provider_in_extras(endpoint):
@@ -412,8 +503,6 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     self._last_request_time = None
 
     settings = self._llm_settings()
-    if settings["provider"] == "remote" and not self._remote_api_key():
-      self.P("WARNING: Remote LLM API key not configured! Set REMOTE_LLM_API_KEY.", color='r')
     for name in settings.get("missing_settings", []):
       self.P(f"WARNING: {name} is not set. Remote analysis fails until it is set on the agent card.", color='r')
     if settings["provider"] == "local" and not self.cfg_semaphored_keys:
@@ -523,7 +612,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     provider, provider_source = self._provider_setting()
     requested, effective, timeout_source = self._timeout_setting()
     if provider == "remote":
-      card_model = str(self.cfg_remote_llm_model or "").strip()
+      card_model = self._card_text("REMOTE_LLM_MODEL", self.cfg_remote_llm_model)
       api_key = self._remote_api_key()
       # The model name is shown, logged and sent. No word of a model name starts with `sk-`, as a key does, and a
       # key of the third-party API is also known by its form where it was pasted onto a name. An invisible character
@@ -552,11 +641,22 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         "model_n_ctx": window_source,
       },
       "missing_settings": [] if provider != "remote" else [
-        name for name, value in (("REMOTE_LLM_API_URL", self._remote_api_url()), ("REMOTE_LLM_MODEL", model))
+        name for name, value in (
+          ("REMOTE_LLM_API_URL", self._remote_api_url()), ("REMOTE_LLM_MODEL", model), ("REMOTE_LLM_API_KEY", api_key))
         if not value
       ],
       "ignored_keys": self._ignored_keys(),
     }
+
+  def _card_text(self, name: str, value: Any) -> str:
+    """Return a stripped text setting. A value of another type counts as unset: its text form is not what was meant."""
+    if value is None:
+      return ""
+    if not isinstance(value, str):
+      # The name only: the value can be a credential.
+      self._warn_once(f"{name} is not a string. It is not used.")
+      return ""
+    return value.strip()
 
   def _usable_credential(self, name: str, value: Any) -> Optional[str]:
     """
@@ -565,7 +665,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     `requests` quotes a header it rejects in its error text, so an unusable value must
     not reach it.
     """
-    credential = str(value or "").strip()
+    credential = self._card_text(name, value)
     if not credential:
       return None
     if not (credential.isascii() and credential.isprintable()):
@@ -578,15 +678,16 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     Return the remote API address from the card, or None when it is empty or unsafe.
 
     The address is shown, logged and receives the API key, so it must be a plain http or
-    https address: no user, password, query or fragment, where a secret can sit.
+    https address: no user, password, query or fragment, where a secret can sit. No `@` at all, since a `/` in a
+    password moves it into the path.
     """
-    url = str(self.cfg_remote_llm_api_url or "").strip()
+    url = self._card_text("REMOTE_LLM_API_URL", self.cfg_remote_llm_api_url)
     if not url:
       return None
     try:
       parts = urlsplit(url)
       plain = parts.scheme in ("http", "https") and parts.hostname and not (
-        "@" in parts.netloc or parts.query or parts.fragment)
+        "@" in url or parts.query or parts.fragment)
     except ValueError:
       plain = False
     if not (plain and url.isascii() and url.isprintable()):
@@ -972,22 +1073,8 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     if provider == "remote":
       source["remote_provider"] = REMOTE_PROVIDER
     deadline = monotonic() + limit_seconds
-    reply = Future()
-
-    def send():
-      try:
-        reply.set_result(_send_model_request(provider, url, headers, payload, limit_seconds, deadline))
-      except Exception as exc:
-        reply.set_exception(exc)
-
-    # The timeout of `requests` restarts with each received byte, so the call runs in a thread
-    # and this one waits for it until the deadline.
-    # simplicity: a thread left behind ends with the next byte of the body, or after one more
-    # limit without any; response headers sent byte by byte can hold it longer. Revisit when a
-    # provider does that.
-    Thread(target=send, name="redmesh-llm-call", daemon=True).start()
     try:
-      status_code, content = reply.result(timeout=max(0, deadline - monotonic()))
+      status_code, content = _reply_within(provider, url, headers, payload, limit_seconds, deadline)
     except Exception as e:
       if monotonic() >= deadline:
         return None, None, self._timeout_error(
@@ -1132,7 +1219,10 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       return {**reply, "timeout_seconds": used["timeout_seconds"]}
     # The configuration can change before the caller reads it, so a failure names what this call used.
     if payload.get("model"):
-      used["requested_model"] = payload["model"]
+      remote = settings["provider"] == "remote"
+      used["requested_model"] = _shown_model(payload["model"]) if remote else payload["model"]
+    if "upstream_status" in reply:
+      used["upstream_status"] = reply["upstream_status"]
     if isinstance(reply["error"], dict):
       return {**reply, "error": {**reply["error"], **used}}
     return self._name_the_call(reply, used)
@@ -1213,7 +1303,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         **base,
         "remote_provider": REMOTE_PROVIDER,
         "api_key_configured": self._remote_api_key() is not None,
-        "model": settings["model"],
+        "model": _shown_model(settings["model"]),
         "api_url": self._remote_api_url(),
         "missing_settings": settings["missing_settings"],
       }
@@ -1234,27 +1324,28 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       }
 
     try:
-      with _http_session("local") as session:
-        response = session.get(local_base_url + "/health", headers=self._local_headers(), timeout=5)
-      local_status["provider_status"] = response.status_code
-      local_status["available"] = response.status_code == 200
-      if response.status_code == 200:
-        try:
-          local_status["local_llm_health"] = self._sanitize_local_health(response.json())
-        except Exception:
-          local_status["local_llm_health"] = {"status": "non_json_health"}
-      else:
-        local_status["status"] = LLM_API_STATUS_ERROR
-        local_status["error"] = "local_llm_api_returned_status"
-        local_status["upstream_status"] = response.status_code
-        local_status["detail"] = f"Local LLM API returned status {response.status_code}"
-      return local_status
-    except requests.exceptions.RequestException as exc:
+      status_code, content = _reply_within(
+        "local", local_base_url + "/health", self._local_headers(), None, HEALTH_TIMEOUT_SECONDS,
+        monotonic() + HEALTH_TIMEOUT_SECONDS)
+    except (requests.exceptions.RequestException, HTTPError, FutureTimeoutError) as exc:
       return {
         **local_status,
         "status": LLM_API_STATUS_ERROR,
-        "error": "llm_request_failed", "detail": str(exc),
+        "error": "llm_request_failed", "detail": str(exc) or type(exc).__name__,
       }
+    local_status["provider_status"] = status_code
+    local_status["available"] = status_code == 200
+    if status_code == 200:
+      try:
+        local_status["local_llm_health"] = self._sanitize_local_health(json.loads(content))
+      except Exception:
+        local_status["local_llm_health"] = {"status": "non_json_health"}
+    else:
+      local_status["status"] = LLM_API_STATUS_ERROR
+      local_status["error"] = "local_llm_api_returned_status"
+      local_status["upstream_status"] = status_code
+      local_status["detail"] = f"Local LLM API returned status {status_code}"
+    return local_status
 
   @BasePlugin.endpoint(method="GET")
   def status(self) -> Dict:
@@ -1281,6 +1372,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       },
       "config": {
         **settings,
+        "model": _shown_model(settings["model"]) if is_remote else settings["model"],
         "remote_provider": REMOTE_PROVIDER if is_remote else None,
         "api_url": self._remote_api_url() if is_remote else self._local_llm_base_url(),
         "default_temperature": DEFAULT_TEMPERATURE,

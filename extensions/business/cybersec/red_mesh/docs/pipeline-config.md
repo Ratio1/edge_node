@@ -14,7 +14,7 @@ key has a working default.
 | `LLM_AGENT.ENABLED` | `PENTESTER_API_01` | `false` | `true`, `false` |
 | `LLM_PROVIDER` | `REDMESH_LLM_AGENT_API` | `local` | `local`, `remote` (third-party API) |
 | `LLM_TIMEOUT_SECONDS` | `REDMESH_LLM_AGENT_API` | `540` | Limit of one model call, 60 to 900 seconds. Outside the range the nearest limit applies, with a warning |
-| `REMOTE_LLM_API_URL` | `REDMESH_LLM_AGENT_API` | none | Remote only, required: the chat completions address, http or https, without user, password, query or fragment |
+| `REMOTE_LLM_API_URL` | `REDMESH_LLM_AGENT_API` | none | Remote only, required: the chat completions address, http or https, without user, password, `@`, query or fragment |
 | `REMOTE_LLM_MODEL` | `REDMESH_LLM_AGENT_API` | none | Remote only, required: the model id |
 | `REMOTE_LLM_API_KEY` | `REDMESH_LLM_AGENT_API` | none | Remote only. Secret, set on the card |
 | `MODEL_N_CTX`, in `STARTUP_AI_ENGINE_PARAMS` | `LLM_INFERENCE_API` | `4096` | Context window of the local model, in tokens |
@@ -141,7 +141,7 @@ print it whole.
 - `PENTESTER_API_01` is the RedMesh API: scans, jobs, tenancy, reports, integrations, attestation.
   Exactly one instance per node.
 - `REDMESH_LLM_AGENT_API` and `LLM_INFERENCE_API` serve the AI analysis; they are needed only when
-  `LLM_AGENT.ENABLED` is true. Their keys and wiring are in "AI analysis: the six keys" above.
+  `LLM_AGENT.ENABLED` is true. Their keys and wiring are in "AI analysis: the seven keys" above.
 - The `INITIATOR_*`, `MODIFIED_*`, `SESSION_ID` and `LAST_UPDATE_TIME` fields are written by the node;
   copy them from an existing pipeline rather than inventing them.
 

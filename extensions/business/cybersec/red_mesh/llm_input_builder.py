@@ -131,8 +131,16 @@ def _mask_known(text: str, secrets: KnownSecrets, max_chars: int) -> str:
   """`mask_prompt_text` on the text as it will be sent. A hidden character can split a secret, and a separator
   one is then read as a space, as nothing and as itself (a password can hold one). Of the readings that hide
   all that the plain one hides, the one with the most masks wins."""
-  spaced = mask_prompt_text(text, secrets, max_chars, _space_and_strip_hidden)
-  if not _BAD_CHARS.search(text):
+  hidden = False
+
+  def spaced_clean(piece):
+    # only the pieces that are read are searched: the whole text can be far longer than the field
+    nonlocal hidden
+    hidden = hidden or bool(_BAD_CHARS.search(piece))
+    return _space_and_strip_hidden(piece)
+
+  spaced = mask_prompt_text(text, secrets, max_chars, spaced_clean)
+  if not hidden:  # nothing hidden in what was read, so the other readings are the same
     return spaced
   joined = mask_prompt_text(text, secrets, max_chars, _strip_hidden)
   plain = mask_prompt_text(text, secrets, max_chars)

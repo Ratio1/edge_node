@@ -26,6 +26,9 @@ websocket-client>=1.8,<2
 # This has been moved to device.py additional_packages list for better compatibility with different devices.
 # llama-cpp-python>=0.2.82
 
+# 2.32.2 names the adapter hook that ends a model reply at its deadline; on an older version the read runs on.
+requests>=2.32.2
+
 # Floor 2.6.0 (RM-273 3c): from 2.0 a streamed read(amt) caps decoded output at the requested size, but only 2.6.0
 # stops a read(amt) from decompressing a whole chunk. The graybox capped read and the response-fingerprint path
 # need it; 1.x has no such buffer, so a downgrade would silently reopen decompression amplification (RM-065).
