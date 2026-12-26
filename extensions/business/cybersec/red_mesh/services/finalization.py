@@ -71,6 +71,11 @@ def _artifact_repo(owner):
 
 
 def _write_job_record(owner, job_key, job_specs, context):
+  """The stored record, or None when nothing was written: the job was deleted since `job_specs` was read.
+  simplicity: two store writes, no lock: a deletion that lands between this read and the write is still overwritten;
+  revisit when the store can compare and swap."""
+  if is_stopped_and_deleted(_job_repo(owner).get_job(job_key)) and not is_stopped_and_deleted(job_specs):
+    return None
   write_job_record = getattr(type(owner), "_write_job_record", None)
   if callable(write_job_record):
     return write_job_record(owner, job_key, job_specs, context=context)
@@ -537,10 +542,11 @@ def _stop_settled(owner, job_key, job_specs):
   partial = [{"report_cid": row["report_cid"]} for key, row in sorted(live_rows.items())
              if str(key).startswith(f"{job_specs.get('job_id')}:") and isinstance(row, dict) and row.get("report_cid")]
   settled = {**stored, "unconfirmed_nodes": state["stop_unconfirmed_nodes"], **({"partial_reports": partial} if partial else {})}
-  if settled == stored and not renamed:
-    return True  # an archive build that is retried does not rewrite the record every tick
-  job_specs["stop_info"] = settled
-  return _write_job_record(owner, job_key, job_specs, context="stop_confirmation") is not None
+  if settled != stored or renamed:  # an archive build that is retried does not rewrite the record every tick
+    job_specs["stop_info"] = settled
+    if _write_job_record(owner, job_key, job_specs, context="stop_confirmation") is None:
+      return False
+  return not is_stopped_and_deleted(_job_repo(owner).get_job(job_key))
 
 
 def _archive_stopped(owner, job_key, job_specs):
@@ -555,6 +561,23 @@ def _overtaken(job_specs, stopped_pass):
   """The answer of a write that a purge (None) or a stop stored meanwhile (the stopped record) refused. The next tick
   builds the pass of the stopped job."""
   return job_specs is None or (not stopped_pass and job_specs.get("job_status") == JOB_STATUS_STOPPED)
+
+
+def _deleted_meanwhile(owner, job_key, pass_ref, aggregated_report_cid):
+  """True when the job was deleted while its pass was built. The files of the pass are removed, unless the record that
+  waits for another purge names them; when the removal fails, it does from now on."""
+  stored, row_gone = _job_repo(owner).get_job(job_key), _owner_method(owner, "_job_record_deleted")
+  if not is_stopped_and_deleted(stored) and not (stored is None and row_gone and row_gone(job_key)):
+    return False
+  if stored is None or _current_pass_ref(stored) is None:
+    # The pass report last, and only after the other one while a record is left: a purge reads the other CID from it.
+    artifacts = _artifact_repo(owner)
+    removed = all(artifacts.delete(cid, purge=True) or stored is None
+                  for cid in (aggregated_report_cid, pass_ref["report_cid"]) if cid)
+    if stored is not None and not removed:
+      stored.setdefault("pass_reports", []).append(pass_ref)
+      _write_job_record(owner, job_key, stored, context="deleted_pass")
+  return True
 
 
 def stopped_pass_waits(owner, job_specs):
@@ -1647,12 +1670,13 @@ def maybe_finalize_pass(owner):
         set_job_status(job_specs, JOB_STATUS_FINALIZING)
       pass_ref = job_specs["pass_reports"][-1]
       job_specs = _write_job_record(owner, job_key, job_specs, context="finalize_finalizing")
-      if job_specs is not None and not job_specs.get("job_cid") and _current_pass_ref(job_specs) is None:
-        # A stop stored meanwhile is final and came back instead: the finished pass goes on that record. A deleted job
-        # gets it too, for its next purge, and nothing else.
+      if (job_specs is not None and not job_specs.get("job_cid") and not is_stopped_and_deleted(job_specs)
+          and _current_pass_ref(job_specs) is None):
+        # A stop stored meanwhile is final and came back instead: the finished pass goes on that record.
         job_specs.setdefault("pass_reports", []).append(pass_ref)
         job_specs = _write_job_record(owner, job_key, job_specs, context="finalize_finalizing")
-      if job_specs is None or job_specs.get("job_cid") or is_stopped_and_deleted(job_specs):  # None: purged meanwhile
+      if (_deleted_meanwhile(owner, job_key, pass_ref, aggregated_report_cid)
+          or job_specs is None or job_specs.get("job_cid")):
         continue
       job_specs = _ensure_rulebook_assessment_after_pass(owner, job_specs, job_id=job_id, pass_nr=job_pass)
       job_specs = _record_engagement_ledger_after_pass(
