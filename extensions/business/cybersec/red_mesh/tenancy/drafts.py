@@ -215,6 +215,21 @@ def _effective_date(value):
   return value
 
 
+def term_of(item):
+  """The contract dates of a tenant draft's `contract` item or of a contract draft row."""
+  return {key: item[key] for key in ("effective_from", "effective_until")}
+
+
+def _valid_term(value):
+  return (isinstance(value, dict) and set(value) == {"effective_from", "effective_until"}
+          and all(_same(_effective_date, date) for date in value.values()))
+
+
+def term_stale(item):
+  """The generated pack was made for other contract dates. A pack stored before its `term` was recorded is not stale."""
+  return "term" in item["generated"] and item["generated"]["term"] != term_of(item)
+
+
 def normalize_covers(kind, value):
   if (not isinstance(value, list) or any(not isinstance(item, str) or item not in _COVERABLE[kind] for item in value)
       or len(set(value)) != len(value)
@@ -249,16 +264,19 @@ def valid_generated(value, with_nodes=False):
   printed, in the `normalize_nodes` shape; a block written before RM-127 has none. RM-249: and the
   amendment `note` it printed (absent when none). RM-343: and `node_ips`, the IP the pack printed per node
   (absent on a pack from before RM-343 and when no node's IP was known; `normalize_nodes` is untouched, the plan
-  is not the IP)."""
+  is not the IP). And `term`, the contract dates it was made for (absent on an older pack)."""
   nodes = isinstance(value, dict) and with_nodes and "nodes" in value
   note = nodes and "note" in value
   node_ips = nodes and "node_ips" in value
+  term = isinstance(value, dict) and with_nodes and "term" in value
   return (value is None
           or (isinstance(value, dict) and set(value) == {*DOC_REF_KEYS, *_GENERATED_FIELDS, *(("nodes",) if nodes else ()),
-                                                          *(("note",) if note else ()), *(("node_ips",) if node_ips else ())}
+                                                          *(("note",) if note else ()), *(("node_ips",) if node_ips else ()),
+                                                          *(("term",) if term else ())}
               and (not nodes or (bool(value["nodes"]) and _same(normalize_nodes, value["nodes"])))
               and (not note or (value["note"] is not None and _same(normalize_note, value["note"])))
               and (not node_ips or valid_node_ips(value["node_ips"], value["nodes"]))
+              and (not term or _valid_term(value["term"]))
               and valid_doc_ref({key: value[key] for key in DOC_REF_KEYS})
               and value["mime"] == "application/pdf" and valid_digest(value["snapshot_sha256"])
               and all(_nonempty_text(value[key]) for key in ("generated_at", "generated_by"))))
@@ -380,12 +398,12 @@ def completeness(row):
 
 
 def contract_stale(row):
-  """RM-127: the contract no longer matches the node plan: its generated pack printed other nodes (or
-  none, before RM-127), or a signed copy was uploaded with no generated pack behind it."""
+  """RM-127: the contract no longer matches the draft: its generated pack printed other nodes (or
+  none, before RM-127) or other dates, or a signed copy was uploaded with no generated pack behind it."""
   contract = row["items"]["contract"]
   if contract["generated"] is None:
     return contract["state"] == "signed"
-  return contract["generated"].get("nodes") != row["nodes"]
+  return contract["generated"].get("nodes") != row["nodes"] or term_stale(contract)
 
 
 def governance(row):
