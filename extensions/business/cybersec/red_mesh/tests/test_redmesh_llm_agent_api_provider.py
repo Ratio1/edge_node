@@ -1003,6 +1003,28 @@ class RemoteTargetSettingsTests(unittest.TestCase):
     self.assertEqual(result["choices"], [{"index": 0, "message": {"content": "(hidden) and (hidden)"}}])
     self.assertEqual(result["usage"], {"total_tokens": 12345678, "cost": 10.0, "details": [[12345678, True, None]]})
 
+  def test_a_bare_number_in_a_json_report_is_kept_and_quoted_or_plain_text_is_masked(self):
+    model, credential = "1e0000000000000000001", "12345678"
+    report = f'{{"total": {credential}, "costs": [{model}, 9{credential}.5], "note": "\\"{credential}\\" {model}"}}'
+    content = f"For {credential}: ```json\n{report}\n``` and {model}"
+    with _stub_llm(payload={"choices": [{"message": {"content": content}}]}) as server:
+      result = _make_plugin({
+        **REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_API_KEY": credential, "REMOTE_LLM_MODEL": model,
+      }).chat(messages=MESSAGES)
+
+    before, returned, after = result["choices"][0]["message"]["content"].split("```")
+    self.assertEqual((before, after), ("For (hidden): ", " and (hidden)"))
+    self.assertEqual(json.loads(returned.removeprefix("json")), {
+      "total": 12345678, "costs": [10.0, 912345678.5], "note": '"(hidden)" (hidden)'})
+
+  def test_a_model_name_with_hundreds_of_segments_builds_a_small_mask(self):
+    model = "a/" * 600 + "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
+    with _stub_llm() as server, patch.object(agent_api, "_secret_pattern", wraps=agent_api._secret_pattern) as built:
+      result = _make_plugin(inference_env=server.env).chat(messages=MESSAGES, model=model)
+
+    self.assertEqual(result["choices"][0]["message"]["content"], "ok")
+    self.assertLess(sum(len(call.args[0]) for call in built.call_args_list), 20_000)
+
   def test_a_short_or_ordinary_model_name_changes_no_reply(self):
     reply = {"choices": [{"message": {"content": "analysis 1 of the content"}}], "usage": {"total_tokens": 1}}
     for model in ("1", "a", "analysis", "content"):

@@ -378,30 +378,51 @@ def _without_sent_secrets(reply: Any, model: str, credential: str) -> Any:
   """
   A decoded `reply` of a provider without the credential and the key-like parts of the model id that were sent to it.
 
-  Only text and dict keys change, never a number or the structure.
+  Only text and dict keys change, never a number or the structure, also where the text holds a JSON object.
   """
   secrets = {credential} if len(credential) >= MIN_MASKED_CREDENTIAL_LENGTH else set()
   # A router can drop the vendor prefix, and a key can hold a `/`: each segment, and all that follows each `/`.
-  for part in (model, *model.split("/"), *(model[slash.end():] for slash in re.finditer("/", model))):
+  # simplicity: only 512 characters and 8 slashes are looked at, as the name comes from the caller; revisit when a
+  # provider has longer names.
+  segments = model[:512].split("/", 8)
+  for part in (*segments, *("/".join(segments[index:]) for index in range(len(segments)))):
     if _KEY_LIKE_RE.search(part):
       secrets.update((part, *_KEY_LIKE_RE.findall(part)))
   if not secrets:
     return reply
   # The longest first: one can be a part of another.
-  pattern = re.compile("|".join(map(_secret_pattern, sorted(secrets, key=len, reverse=True))))
+  ordered = sorted(secrets, key=len, reverse=True)
+  in_numbers, in_text = (
+    re.compile("|".join(_secret_pattern(secret) for secret in ordered
+                        if bool(re.fullmatch(r"[0-9.eE+-]+", secret)) is numeric) or "(?!)")
+    for numeric in (True, False))
+
+  def hide(text: str) -> str:
+    text = in_text.sub(_HIDDEN_MODEL, text)
+    if not in_numbers.search(text):
+      return text
+    # In a JSON object only the quoted text is masked: a bare number there must stay one.
+    start, end = text.find("{"), text.rfind("}") + 1
+    try:
+      json.loads(text[start:end])
+    except (ValueError, RecursionError):
+      return in_numbers.sub(_HIDDEN_MODEL, text)
+    quoted = re.sub(r'"(?:[^"\\]|\\.)*"', lambda found: in_numbers.sub(_HIDDEN_MODEL, found[0]), text[start:end])
+    return in_numbers.sub(_HIDDEN_MODEL, text[:start]) + quoted + in_numbers.sub(_HIDDEN_MODEL, text[end:])
+
   root = [reply]
   pending = [root]
   while pending:
     node = pending.pop()
     if isinstance(node, dict):
-      entries = [(pattern.sub(_HIDDEN_MODEL, key), value) for key, value in node.items()]
+      entries = [(hide(key), value) for key, value in node.items()]
       node.clear()
     else:
       entries = list(enumerate(node))
     for key, value in entries:
       if isinstance(value, (dict, list)):
         pending.append(value)
-      node[key] = pattern.sub(_HIDDEN_MODEL, value) if isinstance(value, str) else value
+      node[key] = hide(value) if isinstance(value, str) else value
   return root[0]
 
 
