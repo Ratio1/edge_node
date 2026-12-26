@@ -2,6 +2,7 @@
 from copy import deepcopy
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from itertools import product
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +13,7 @@ from extensions.business.cybersec.red_mesh.services.engagement_stop import STOP_
 from extensions.business.cybersec.red_mesh.services.query import get_job_report
 
 PORTS = {"node-a": 443, "node-b": 444}
+DELETION_LABELS = ("Stop and delete requested", "Job stopped and deleted")  # what a node stores now, and what older ones stored
 
 
 class StoppedOwner(EngagementOwner):
@@ -81,6 +83,14 @@ class StoppedOwner(EngagementOwner):
   def stop(self, now=1000):
     self.now = now
     return control.stop_monitoring(self, "job-1", "HARD")
+
+  def stop_and_delete(self, label):
+    """A stop and delete, stored by a node whose version writes `label`."""
+    answer = control.stop_and_delete_job(self, "job-1")
+    if self.job is not None:
+      [event] = [event for event in self.job["timeline"] if event["label"] in DELETION_LABELS]
+      event["label"] = label
+    return answer["status"]
 
   def stop_all(self, now=1000):
     self.now = now
@@ -300,10 +310,9 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
         self.assertEqual(len(owner.archives), 1)
 
   def test_a_deletion_stored_while_a_later_pass_is_finalized_brings_nothing_back(self):
-    for context in ("finalize_collecting", "finalize_finalizing"):
-      with self.subTest(context=context):
-        owner = self.finalized_during(
-          context, lambda owner: control.stop_and_delete_job(owner, "job-1"), purge_fails=True)
+    for context, label in product(("finalize_collecting", "finalize_finalizing"), DELETION_LABELS):
+      with self.subTest(context=context, label=label):
+        owner = self.finalized_during(context, lambda owner: owner.stop_and_delete(label), purge_fails=True)
         self.assertEqual((owner.job["job_status"], owner.job.get("job_cid"), owner.archives), ("STOPPED", None, []))
         owner.r1fs.delete_file = lambda cid, **kwargs: bool(owner.r1fs.values.pop(cid, None))
         self.assertEqual(control.purge_job(owner, "job-1")["status"], "success")
@@ -390,9 +399,9 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
     owner.tick(1000 + 86400)
     self.assertEqual(owner.job, before)
 
-  def assert_deleted_for_good(self, owner):
+  def assert_deleted_for_good(self, owner, label):
     owner.r1fs.delete_file = lambda cid, **kwargs: False  # the purge cannot finish: the record is kept for a retry
-    self.assertEqual(control.stop_and_delete_job(owner, "job-1")["status"], "partial")
+    self.assertEqual(owner.stop_and_delete(label), "partial")
     owner.save("node-b")
     kept, writes = deepcopy(owner.job), len(owner.r1fs.writes)
     for now in (owner.now + 10, owner.now + 300):
@@ -406,14 +415,18 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
     self.assertEqual((owner.job, owner.archives, len(owner.r1fs.writes)), (None, [], writes))
 
   def test_stop_and_delete_in_the_first_pass_brings_nothing_back(self):
-    owner = StoppedOwner()
-    owner.now = 1000
-    self.assert_deleted_for_good(owner)
+    for label in DELETION_LABELS:
+      with self.subTest(label=label):
+        owner = StoppedOwner()
+        owner.now = 1000
+        self.assert_deleted_for_good(owner, label)
 
   def test_stop_and_delete_in_a_later_pass_brings_nothing_back(self):
-    owner = self.second_pass()
-    owner.now = 1000
-    self.assert_deleted_for_good(owner)
+    for label in DELETION_LABELS:
+      with self.subTest(label=label):
+        owner = self.second_pass()
+        owner.now = 1000
+        self.assert_deleted_for_good(owner, label)
 
 
 class TestAStopAllKeepsThePartialReport(unittest.TestCase):

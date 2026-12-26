@@ -81,3 +81,15 @@ def is_terminal_job_status(status: str) -> bool:
 
 def is_intermediate_job_status(status: str) -> bool:
   return status in INTERMEDIATE_JOB_STATUSES
+
+
+# The timeline label by which a stopped record says that it is deleted; nodes of older versions stored the second one.
+STOP_AND_DELETE_LABEL = "Stop and delete requested"
+_STOP_AND_DELETE_LABELS = (STOP_AND_DELETE_LABEL, "Job stopped and deleted")
+
+
+def is_stopped_and_deleted(job_specs) -> bool:
+  """`stop_and_delete_job` stored the stop; the record that is left waits for another purge and is never archived."""
+  return isinstance(job_specs, dict) and any(
+    event.get("type") == "stopped" and event.get("label") in _STOP_AND_DELETE_LABELS
+    for event in job_specs.get("timeline") or [])

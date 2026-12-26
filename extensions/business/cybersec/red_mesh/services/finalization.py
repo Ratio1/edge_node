@@ -51,7 +51,9 @@ from .misp_auto_push import enqueue_misp_auto_push, poll_misp_auto_push
 from .reconciliation import build_stop_info, excused_end, missing_reports
 from .rulebook_assessment import ensure_rulebook_assessment
 from .scan_strategy import coerce_scan_type, get_scan_strategy
-from .state_machine import is_intermediate_job_status, is_terminal_job_status, set_job_status
+from .state_machine import (
+  is_intermediate_job_status, is_stopped_and_deleted, is_terminal_job_status, set_job_status,
+)
 
 
 def _job_repo(owner):
@@ -255,8 +257,7 @@ def _stopped_pass(owner, job_specs):
       or job_specs.get("next_pass_at")  # stopped between two passes: the last one has ended
       or _current_pass_ref(job_specs) is not None
       # `stop_and_delete_job` stored the stop and purges the job, or left it for another purge
-      or any(event.get("type") == "stopped" and event.get("label") == "Job stopped and deleted"
-             for event in job_specs.get("timeline") or [])):
+      or is_stopped_and_deleted(job_specs)):
     return None
   try:
     age = owner.time() - datetime.fromisoformat(stop_info["at"]).timestamp()
@@ -550,12 +551,6 @@ def _archive_stopped(owner, job_key, job_specs):
     owner._build_job_archive(job_key, job_specs)
 
 
-def _stopped_and_deleted(job_specs):
-  """`stop_and_delete_job` stored the stop; the record that is left waits for another purge."""
-  return any(event.get("type") == "stopped" and event.get("label") == "Job stopped and deleted"
-             for event in job_specs.get("timeline") or [])
-
-
 def _overtaken(job_specs, stopped_pass):
   """The answer of a write that a purge (None) or a stop stored meanwhile (the stopped record) refused. The next tick
   builds the pass of the stopped job."""
@@ -572,7 +567,7 @@ def awaits_late_reports(owner, job_specs):
   report after the stop. An archived or deleted job, one that has every report, and one stopped more than a day ago
   (or by a version that stored no stop time) are left as they are."""
   if (job_specs.get("job_status") != JOB_STATUS_STOPPED or job_specs.get("job_type") == "model_test"
-      or job_specs.get("job_cid") or _stopped_and_deleted(job_specs)):
+      or job_specs.get("job_cid") or is_stopped_and_deleted(job_specs)):
     return False
   try:
     age = owner.time() - datetime.fromisoformat(job_specs["stop_info"]["at"]).timestamp()
@@ -1277,7 +1272,7 @@ def maybe_finalize_pass(owner):
         continue
     if is_terminal_job_status(job_status) and not stopped_pass:
       (getattr(owner, "_collected_reports", None) or {}).pop(job_id, None)  # stopped while its reports were collected
-      if _stopped_and_deleted(job_specs):
+      if is_stopped_and_deleted(job_specs):
         continue
       if (job_status == JOB_STATUS_STOPPED and not job_specs.get("job_cid") and not job_specs.get("pass_reports")
           and _name_pass_gaps(job_specs)):  # no archive follows that would name them
@@ -1657,7 +1652,7 @@ def maybe_finalize_pass(owner):
         # gets it too, for its next purge, and nothing else.
         job_specs.setdefault("pass_reports", []).append(pass_ref)
         job_specs = _write_job_record(owner, job_key, job_specs, context="finalize_finalizing")
-      if job_specs is None or job_specs.get("job_cid") or _stopped_and_deleted(job_specs):  # None: purged meanwhile
+      if job_specs is None or job_specs.get("job_cid") or is_stopped_and_deleted(job_specs):  # None: purged meanwhile
         continue
       job_specs = _ensure_rulebook_assessment_after_pass(owner, job_specs, job_id=job_id, pass_nr=job_pass)
       job_specs = _record_engagement_ledger_after_pass(
