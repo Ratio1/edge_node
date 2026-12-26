@@ -152,20 +152,21 @@ def _signed_reports(owner, tenants, found, live):
   from ..services.report_upload import _hkeys  # late: the services package imports this one
   hkey = _hkeys(owner)[1]
 
-  def writer(key, row):
+  def writer(key, tenant_id):
     def write():
-      if live(row["tenant_id"]):
-        if not isinstance(owner.chainstore_hget(hkey=hkey, key=key), dict):
+      if live(tenant_id):
+        row = owner.chainstore_hget(hkey=hkey, key=key)  # not the planned one: its file may have been replaced since
+        if not isinstance(row, dict):
           if key not in owner.chainstore_hkeys(hkey=hkey):
             return None  # purged since the plan; a row whose read failed is still listed and stops the run
           raise RuntimeError("Signed report row cannot be read")
         # the same event `services.report_upload` anchors; its sweep records the row's `anchor_state`
         return anchor_event(
-          owner, tenant_id=row["tenant_id"], subject_id=key, event_key=key, category="signed_report",
+          owner, tenant_id=tenant_id, subject_id=key, event_key=key, category="signed_report",
           event_type="uploaded", item_type="assessment_report", occurred_at=row["uploaded_at"],
           payload={"job_id": row["job_id"], "pass_nr": row["pass_nr"], "file_sha256": row["sha256"],
                    "signer": [{"fingerprint": signer.get("fingerprint")} for signer in row.get("signers") or ()],
-                   "link_hash": link_hash(row["tenant_id"], row["job_id"], str(row["pass_nr"]))},
+                   "link_hash": link_hash(tenant_id, row["job_id"], str(row["pass_nr"]))},
           display={"pass": row["pass_nr"], "revision": row["revision"]}, later=True)
     return write
 
@@ -175,7 +176,7 @@ def _signed_reports(owner, tenants, found, live):
       continue
     events.append(_event(
       row["uploaded_at"], row["tenant_id"], str(key), "signed_report", "uploaded", "assessment_report", str(key),
-      writer(str(key), row), row["sha256"], tenantId=row["tenant_id"],
+      writer(str(key), row["tenant_id"]), row["sha256"], tenantId=row["tenant_id"],
       tenantName=tenants[row["tenant_id"]].get("display_name"), jobId=row["job_id"], revision=row["revision"],
       name=row.get("filename"), **{"pass": row["pass_nr"]}))
   return events

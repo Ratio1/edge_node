@@ -114,6 +114,43 @@ class TestPurgeDeletesReportsNamedOnce(unittest.TestCase):
                                {"type": "pass_aborted", "meta": {"missing_reports": {"report_cid": "x"}}}]
     self.assert_deleted(control.purge_job(self.owner, "job-1"), "arch-job-1")
 
+  def one_failed_read(self, nth):
+    """The `nth` read of the record of `job-1` fails; it stays listed."""
+    real, reads = self.owner.chainstore_hget, []
+
+    def read(hkey, key, **kwargs):
+      if (hkey, key) == ("inst", "job-1"):
+        reads.append(key)
+        if len(reads) == nth:
+          return None
+      return real(hkey=hkey, key=key, **kwargs)
+
+    return patch.object(self.owner, "chainstore_hget", read)
+
+  def assert_a_bulk_purge_keeps_the_job_then_deletes(self, nth, *cids):
+    with self.one_failed_read(nth):
+      result = control.purge_all_jobs(self.owner)
+    self.assertEqual(([row["outcome"] for row in result["outcomes"]], self.owner.deleted), (["retained"], []), result)
+    self.assertIn("job-1", self.owner.hashes["inst"])
+    self.assert_deleted(control.purge_all_jobs(self.owner), *cids)
+    self.assertNotIn("job-1", self.owner.hashes["inst"])
+
+  def test_a_bulk_purge_whose_read_of_an_archived_job_fails_leaves_no_report_behind(self):
+    self.record["job_status"] = "FINALIZED"
+    self.record.pop("workers", None)  # the archive stub names its archive only
+    self.owner.archives["arch-job-1"]["passes"][0]["worker_reports"] = {"node-b": {"report_cid": "report"}}
+    self.owner.archives["report"] = _worker_report("evidence")
+    self.assert_a_bulk_purge_keeps_the_job_then_deletes(1, "arch-job-1", "report", "evidence")
+
+  def test_a_bulk_purge_whose_read_after_the_stop_fails_leaves_no_report_behind(self):
+    self.record.update(job_status="RUNNING", workers={})
+    del self.record["job_cid"]
+    self.owner.hashes["inst:live"] = {"job-1:node-b": {"report_cid": "report"}}  # only this row names it
+    self.owner.archives["report"] = _worker_report("evidence")
+    with patch.object(control, "_store_stop", lambda owner, job_id, specs, *args, **kwargs:
+                      self.owner.hashes["inst"].update({job_id: deepcopy(specs)}) or True):
+      self.assert_a_bulk_purge_keeps_the_job_then_deletes(2, "report", "evidence")
+
   def test_a_failed_delete_of_a_pass_gap_report_leaves_the_purge_partial(self):
     self.owner.archives["gap"] = _worker_report()
     self.record["timeline"] = [_gap("gap")]
