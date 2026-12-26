@@ -144,3 +144,13 @@ class TestPurgeDeletesReportsNamedOnce(unittest.TestCase):
     del self.record["job_cid"]
     self.assert_deleted(control.stop_and_delete_job(self.owner, "job-1"))
     self.assertNotIn("job-1", self.owner.hashes["inst"])
+
+  def test_stop_and_delete_of_an_archived_finalized_job_deletes_its_files_and_no_others(self):
+    record = self.owner.add_graybox_job("job-2", TENANT_A, "report", _worker_report("evidence"))
+    self.owner.archives["arch-job-2"]["passes"][0]["aggregated_report_cid"] = "aggregate"
+    other = self.owner.add_graybox_job("job-3", TENANT_A, "other-report", _worker_report("other-evidence"))
+    self.assertEqual(record["job_status"], "FINALIZED")
+    self.assert_deleted(control.stop_and_delete_job(self.owner, "job-2"))
+    self.assertEqual(sorted(self.owner.deleted), ["aggregate", "arch-job-2", "evidence", "report"])
+    self.assertNotIn("job-2", self.owner.hashes["inst"])
+    self.assertEqual(self.owner.hashes["inst"]["job-3"], other)
