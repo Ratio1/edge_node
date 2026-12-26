@@ -14,10 +14,12 @@ from unittest.mock import patch
 from extensions.business.cybersec.red_mesh.models import CStoreJobRunning
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.services import finalization
+from extensions.business.cybersec.red_mesh.services.control import stop_monitoring
 from extensions.business.cybersec.red_mesh.services.engagement_stop import engagement_stop_state, stop_confirmation
 from extensions.business.cybersec.red_mesh.services.finalization import maybe_finalize_pass
 from extensions.business.cybersec.red_mesh.services.reconciliation import reconcile_workers_from_live
-from extensions.business.cybersec.red_mesh.tenancy.administration import TenantStoreError
+from extensions.business.cybersec.red_mesh.tenancy.administration import TenantAdministrationService, TenantStoreError
+from extensions.business.cybersec.red_mesh.tenancy.identity import IdentityStoreError
 
 from . import test_tenant_engagements as engagements
 from .conftest import mock_plugin_modules
@@ -1026,6 +1028,53 @@ class TestContinuousJobHoldsItsNextPassWhileSuspended(unittest.TestCase):
         if denial is None:
           self.assertEqual([i["key"] for i in owner.job["anchor_intents"]], ["completed:1"])
 
+  # Refusals of a new pass that neither hold the job with an entry nor stop it.
+  OTHER_REFUSALS = ("account_changed", "not_found", "forbidden", "ineligible_node", "contract_archived",
+                    "contract_expired", "invalid_execution_binding")
+
+  def test_a_soft_stop_between_passes_ends_the_job_whatever_refuses_the_next_pass(self):
+    ref = {"pass_nr": 1, "report_cid": "pass-report", "risk_score": 0}
+    for denial in self.OTHER_REFUSALS + ("store_unavailable", "engagement_suspended", None):
+      for refused_before in (True, False) if denial else (False,):
+        with self.subTest(denial=denial, refused_before=refused_before):
+          owner = self.held()
+          owner.new_pass_denial = denial
+          owner.job["pass_reports"] = [dict(ref)]
+          owner.r1fs.values["pass-report"] = {"pass_nr": 1}
+          if refused_before:
+            maybe_finalize_pass(owner)
+            self.assertEqual((owner.job["job_status"], owner.job["job_pass"]), ("RUNNING", 1))
+          stop_monitoring(owner, "job-1", "SOFT")
+          owner.now = 161
+          maybe_finalize_pass(owner)
+          self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"]), ("STOPPED", "soft_stop"))
+          self.assertEqual([job["pass_reports"] for job in owner.archives], [[ref]])
+          owner.suspended = False
+          owner.now = 9000
+          maybe_finalize_pass(owner)
+          self.assertEqual((owner.job["job_status"], owner.job["job_pass"]), ("STOPPED", 1))
+          self.assertNotIn("pass_started", [event["type"] for event in owner.job["timeline"]])
+
+  def test_without_a_stop_any_other_refusal_leaves_the_job_running_until_it_clears(self):
+    for denial in self.OTHER_REFUSALS:
+      with self.subTest(denial=denial):
+        owner = self.held()
+        owner.new_pass_denial = denial
+        for owner.now in (100, 161):
+          maybe_finalize_pass(owner)
+        self.assertEqual((owner.job["job_status"], owner.job["job_pass"], owner.job["timeline"]), ("RUNNING", 1, []))
+        owner.suspended = False
+        owner.now = 222
+        maybe_finalize_pass(owner)
+        self.assertEqual((owner.job["job_status"], owner.job["job_pass"]), ("RUNNING", 2))
+
+  def test_a_soft_stop_lets_the_running_pass_finish_first(self):
+    owner = SuspendedOwner().running_pass()
+    owner.new_pass_denial = "account_changed"
+    stop_monitoring(owner, "job-1", "SOFT")
+    maybe_finalize_pass(owner)
+    self.assertEqual((owner.job["job_status"], owner.job["workers"]["node-a"]["finished"]), ("SCHEDULED_FOR_STOP", False))
+
   def test_a_soft_stop_of_a_held_job_reads_100_percent_only_after_a_completed_pass(self):
     aborted = {"aborted": True, "abort_reason": "unreachable", "abort_phase": "scan", "abort_reason_class": "host_failed"}
     for name, report, progress in (("completed", {"pass_nr": 2}, 100.0), ("aborted", {"pass_nr": 2, **aborted}, None),
@@ -1073,6 +1122,60 @@ class TestContinuousJobHoldsItsNextPassWhileSuspended(unittest.TestCase):
         maybe_finalize_pass(owner)
         self.assertEqual(owner.job["job_status"], "STOPPED")
         self.assertEqual(owner.job["job_pass"], 1)
+
+
+class AccountsUnreadableOwner(EngagementOwner):
+  """Held before its next pass; the real service answers, through the plugin's seam, over accounts it cannot read."""
+
+  def __init__(self):
+    super().__init__()
+    self.job.update(next_pass_at=50, pass_reports=[{"pass_nr": 1, "report_cid": "pass-report", "risk_score": 0}])
+    self.r1fs.values["pass-report"] = {"pass_nr": 1}
+    self.service = TenantAdministrationService(SimpleNamespace(get_account=self.unreadable),
+                                               SimpleNamespace(namespace=self.job["execution_binding"]["namespace"]))
+    self.account_reads = 0
+
+  def unreadable(self, account_id):
+    self.account_reads += 1
+    raise IdentityStoreError("unreachable")
+
+  def _execution_service(self):
+    return self.service
+
+  def _execution_denial_reason(self, job_specs, **kwargs):
+    from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+    return PentesterApi01Plugin._execution_denial_reason(self, job_specs, **kwargs)
+
+
+class TestContinuousJobWhileTheAccountStoreIsDown(unittest.TestCase):
+  def refused(self):
+    mock_plugin_modules()
+    owner = AccountsUnreadableOwner()
+    for owner.now in (100, 101, 102):
+      maybe_finalize_pass(owner)
+    self.assertGreater(owner.account_reads, 0)
+    self.assertEqual((owner.job["job_status"], owner.job["job_pass"], owner.job["timeline"]), ("RUNNING", 1, []))
+    return owner
+
+  def accounts_are_back(self, owner):
+    owner.service = SimpleNamespace(reauthorize_execution=lambda binding, **kwargs: None)
+    owner.now = 9000
+    maybe_finalize_pass(owner)
+
+  def test_a_short_outage_neither_stops_the_job_nor_writes_an_entry_and_the_next_pass_starts_after_it(self):
+    owner = self.refused()
+    self.accounts_are_back(owner)
+    self.assertEqual((owner.job["job_status"], owner.job["job_pass"]), ("RUNNING", 2))
+
+  def test_a_soft_stop_ends_the_job_during_the_outage_and_no_pass_starts_after_it(self):
+    owner = self.refused()
+    stop_monitoring(owner, "job-1", "SOFT")
+    owner.now = 161
+    maybe_finalize_pass(owner)
+    self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"]), ("STOPPED", "soft_stop"))
+    self.assertEqual([[ref["report_cid"] for ref in job["pass_reports"]] for job in owner.archives], [["pass-report"]])
+    self.accounts_are_back(owner)
+    self.assertEqual((owner.job["job_status"], owner.job["job_pass"]), ("STOPPED", 1))
 
 
 class TestContinuousJobStopsBeforeTheNextPassOnNodeIpDrift(unittest.TestCase):
