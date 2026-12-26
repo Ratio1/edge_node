@@ -1363,11 +1363,12 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     is_remote = settings["provider"] == "remote"
     call = self._call_remote_llm_api if is_remote else self._call_local_llm_api
     model = payload["model"] if is_remote else payload["metadata"]["requested_model"]
-    credential = self._credential(settings)  # the configuration can change while the call runs
+    # Read now, as the configuration can change while the call runs. An override does not replace the configured name.
+    hidden = (self._credential(settings), model, settings["model"])
     reply = call(payload, settings["timeout_seconds_effective"])
     used = {"provider": settings["provider"], "timeout_seconds": settings["timeout_seconds_effective"]}
     if "error" not in reply:
-      reply = _without_secrets({**reply, "timeout_seconds": used["timeout_seconds"]}, credential, model)
+      reply = _without_secrets({**reply, "timeout_seconds": used["timeout_seconds"]}, *hidden)
       if not is_remote and reply["model"]:
         self._local_model = reply["model"]
       return reply
@@ -1377,8 +1378,8 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     if "upstream_status" in reply:
       used["upstream_status"] = reply["upstream_status"]
     if isinstance(reply["error"], dict):
-      return _without_secrets({**reply, "error": {**reply["error"], **used}}, credential, model)
-    return _without_secrets(self._name_the_call(reply, used), credential, model)
+      return _without_secrets({**reply, "error": {**reply["error"], **used}}, *hidden)
+    return _without_secrets(self._name_the_call(reply, used), *hidden)
 
   @staticmethod
   def _name_the_call(reply: Dict, used: Dict[str, Any]) -> Dict:

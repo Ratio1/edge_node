@@ -1093,6 +1093,16 @@ class RemoteTargetSettingsTests(unittest.TestCase):
           self.assertEqual(
             result["choices"][0]["message"]["content"], "(hidden) scanned a ProLiantDL380Gen10Plus for (hidden)")
 
+  def test_a_call_with_a_model_override_still_hides_the_configured_key_like_name(self):
+    named = "0f9a8b7c6d5e4f3a2b1c0d9e"
+    with _stub_llm(payload={"choices": [{"message": {"content": f"not {named}"}}]}) as server:
+      plugin = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_MODEL": named})
+      result = plugin.chat(messages=MESSAGES, model="other-model")
+      analysis = plugin.analyze_scan(scan_results={"open_ports": [80]}, model="other-model")
+
+    self.assertEqual(
+      (result["choices"][0]["message"]["content"], analysis["content"]), ("not (hidden)",) * 2)
+
   def test_a_model_name_with_a_key_after_an_alias_is_hidden_as_a_whole(self):
     pasted = "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
     for alias in ("alias/", "a" * 600 + "/"):
