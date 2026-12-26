@@ -8,13 +8,14 @@ launched after a resume is not stopped by the earlier marker. A node reads each 
 `STOP_ALL_READ_SECONDS`, keeps the highest generation it saw, and never reads an outage as a stop-all.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from ..constants import (
   JOB_STATUS_RUNNING, JOB_STATUS_SCHEDULED_FOR_STOP, JOB_STATUS_STOPPED, RUN_MODE_CONTINUOUS_MONITORING,
 )
+from ..model_testing.constants import MODEL_TEST_JOB_TYPE, MODEL_TEST_PHASE_CANCELED, is_model_test_job
 from ..repositories import JobStateRepository
-from .reconciliation import _matched_live_progress, _safe_int, excused_end
+from .reconciliation import _matched_live_progress, _safe_int, build_stop_info, excused_end
 
 STOP_ALL_REASON = "engagement_stop_all"
 STOP_ALL_READ_SECONDS = 15
@@ -161,14 +162,17 @@ def _confirmed(job_specs, node, live_rows):
 
 def confirm_idle_node(owner, job_specs):
   """RM-362: this node runs no thread of a STOPPED job but never closed it (it restarted, or never started one), so
-  it publishes its finished row here. Call it only when `scan_jobs` does not hold the job.
+  it publishes its finished row here. Call it only when `scan_jobs` does not hold the job. A model test is confirmed
+  while its stop is scheduled, and only when `model_test_jobs` does not hold it: its launcher ends it on this row.
 
   An entry already marked finished is left alone: it is a confirmation, or the stop-time mark of older code.
   """
   repo = _job_repo(owner)
   job_id, node = job_specs.get("job_id"), owner.ee_addr
   entry = job_specs["workers"][node]
-  if job_specs.get("job_status") != JOB_STATUS_STOPPED or entry.get("finished"):
+  model_test = is_model_test_job(job_specs)
+  stopping = JOB_STATUS_SCHEDULED_FOR_STOP if model_test else JOB_STATUS_STOPPED
+  if job_specs.get("job_status") != stopping or entry.get("finished"):
     return
   key = f"{job_id}:{node}"
   row = repo.get_live_progress(key)
@@ -176,15 +180,38 @@ def confirm_idle_node(owner, job_specs):
     return
   if row is None and key in (repo.list_live_progress() or {}):
     return  # listed but unreadable: it may name a report, so it is not overwritten
-  if (repo.get_job(job_id) or {}).get("job_status") != JOB_STATUS_STOPPED:
+  if (repo.get_job(job_id) or {}).get("job_status") != stopping:
     return  # purged meanwhile: a row now would outlive the job
   pass_nr, now = _safe_int(job_specs.get("job_pass", 1), 1), owner.time()
   kept = row if isinstance(row, dict) and row.get("pass_nr") == pass_nr else {"phase": "done"}
+  if model_test:
+    kept = {"model_test_summary": job_specs.get("model_test_summary"), **kept, "phase": MODEL_TEST_PHASE_CANCELED,
+            "scan_type": MODEL_TEST_JOB_TYPE, "job_type": MODEL_TEST_JOB_TYPE, "error_class": entry.get("error_class"),
+            # the store refuses a row that does not follow the one it holds
+            "progress_sequence": _safe_int((row or {}).get("progress_sequence"), 0) + 1}
   repo.put_live_progress_model({
     **kept, "job_id": job_id, "worker_addr": node, "pass_nr": pass_nr,
     "assignment_revision_seen": _safe_int(entry.get("assignment_revision", 1), 1),
     "finished": True, "canceled": True, "updated_at": now, "last_seen_at": now})
   owner.P(f"Confirmed the stop of job {job_id}: this node runs no thread of it")
+
+
+def silent_model_stop(owner, job_specs, node):
+  """The `stop_info` of a model test whose node has shown no progress row since the stop, naming it unconfirmed; None
+  while the node still has time to answer (`STOP_ALL_OVERDUE_SECONDS`, none when the record holds no stop time)."""
+  timeline = [event for event in job_specs.get("timeline") or [] if isinstance(event, dict)]
+  request = next((event for event in reversed(timeline) if event.get("type") == "cancel_requested"), {})
+  stopped_at = request.get("date")
+  if stopped_at is not None and owner.time() - stopped_at < STOP_ALL_OVERDUE_SECONDS:
+    return None
+  reason, actor = OPERATOR_STOP_REASON, "user"
+  if request.get("actor_type") == "system":
+    ended = next((event for event in reversed(timeline) if event.get("type") == "engagement_ended"), {})
+    reason, actor = (ended.get("meta") or {}).get("reason") or STOP_ALL_REASON, "system"
+  stop_info = build_stop_info(owner, job_specs, reason, actor, live_payloads={})
+  if stopped_at is not None:
+    stop_info["at"] = datetime.fromtimestamp(stopped_at, tz=timezone.utc).isoformat()
+  return {**stop_info, "unconfirmed_nodes": [node]}
 
 
 def stop_confirmation(job_specs, live_rows, now):
