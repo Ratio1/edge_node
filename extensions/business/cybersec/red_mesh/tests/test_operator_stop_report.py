@@ -478,6 +478,18 @@ class TestAContinuousPassThatLacksAReport(unittest.TestCase):
     self.assertEqual(set(self.stored_pass(owner, ref)["worker_reports"]), {"node-a"})
     self.assert_next_pass_runs(owner)
 
+  def test_the_last_allowed_pass_without_a_report_ends_the_job_stopped_with_the_node_named(self):
+    owner = self.monitor()
+    with patch.object(finalization, "MAX_CONTINUOUS_PASSES", 1):
+      self.collect(owner)
+    self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"], owner.job["stop_info"]["progress"]),
+                     ("STOPPED", "max_passes", None))
+    self.assertEqual(owner.archive["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": "report-node-b"}])
+    [report] = owner.archive["passes"]
+    self.assertTrue(report["aborted"])
+    self.assertEqual([event["pass_nr"] for event in owner.anchored], [1])  # anchored as stopped
+    self.assertNotIn("completed:1", [intent["key"] for intent in owner.job.get("anchor_intents") or []])
+
   def test_a_report_that_stays_unreadable_cuts_the_pass_short_and_the_next_pass_runs(self):
     owner = self.monitor()
     owner.current_allowed = True
