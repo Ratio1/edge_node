@@ -207,9 +207,11 @@ ENGAGEMENT_END_COLLECT_SECONDS = 300
 # How many times a pass is still tried after that. Each try is stored before its reads, so a launcher that exits in
 # one gets the next, and a read that always ends the launcher cannot repeat for ever.
 ENGAGEMENT_END_FINAL_TRIES = 3
-# How long, and how often, a saved worker report of a single pass that cannot be read is retried before the pass is
-# finalized without it.
+# How long after the first try, and how often, a saved worker report of a single pass that cannot be read is retried
+# before the pass is finalized without it. Slow reads or a restart can use up that time, so the reads must also have
+# failed this many times.
 REPORT_READ_RETRY_SECONDS = 240
+REPORT_READ_MIN_FAILURES = 2
 REPORT_READ_RETRY_INTERVAL_SECONDS = 30
 # The stops by hand: both keep the partial report of the pass they cut short.
 HAND_STOP_REASONS = (OPERATOR_STOP_REASON, STOP_ALL_REASON)
@@ -224,8 +226,11 @@ REPORT_MISSING = "report_missing"
 
 
 def _reports_settled(job_specs, workers):
-  """Every report that can still come is in: all of them, or, once collecting started, whatever was saved."""
-  if job_specs.get("collecting"):
+  """Every report that can still come is in: all of them, or, once collecting started, whatever was saved. A worker
+  given up or excused at the engagement's end says so too: a node that does not know `collecting` drops it when it
+  rewrites the record (the deletion of engagement data does)."""
+  if job_specs.get("collecting") or any(worker.get("canceled") or worker.get("engagement_end")
+                                        for worker in workers.values()):
     return all(worker.get("finished") for worker in workers.values())
   return _all_workers_finished_with_reports(workers)
 
@@ -243,9 +248,12 @@ def _start_collecting(owner, job_specs, *, restart=False):
 
 def _collecting_is_over(owner, job_specs):
   """The bound passed and the engagement has ended, or the job was stopped by hand. While the engagement is in force a
-  store outage is waited out: its end always comes, so the job ends too."""
+  store outage is waited out: its end always comes, so the job ends too. A stored end can be out of date: the engagement
+  was extended after it."""
   return ((job_specs.get("collecting") or {}).get("tries", 0) >= ENGAGEMENT_END_FINAL_TRIES
-          and (job_specs.get("job_status") == JOB_STATUS_STOPPED or known_end(owner, job_specs) is not None))
+          and (job_specs.get("job_status") == JOB_STATUS_STOPPED
+               or (known_end(owner, job_specs) is not None
+                   and (excused_end(job_specs) is not None or not engagement_in_force(owner, job_specs)))))
 
 
 def _keeps_stopped_pass(job_specs):
@@ -287,7 +295,8 @@ def _stopped_pass(owner, job_specs):
 
 def _read_reports(owner, job_id, workers):
   """The worker reports, each read from storage once: one that was read is kept in memory until the pass is finished,
-  so a later failed read does not lose it."""
+  so a later failed read does not lose it. The caller gets a copy: aggregation changes the reports in place, and the
+  pass can come round again (after the analysis, or a failed write)."""
   cache = getattr(owner, "_collected_reports", None)
   if not isinstance(cache, dict):
     cache = owner._collected_reports = {}
@@ -298,8 +307,8 @@ def _read_reports(owner, job_id, workers):
   unread = {node: worker for node, worker in workers.items() if not identity[node] or (node, identity[node]) not in kept}
   read = owner._collect_node_reports(unread) if unread else {}
   kept.update({(node, identity[node]): report for node, report in read.items() if identity[node]})
-  return {node: read[node] if node in read else kept[(node, identity[node])] for node in workers
-          if node in read or (node, identity[node]) in kept}
+  return {node: deepcopy(kept[(node, identity[node])]) if (node, identity[node]) in kept else read[node]
+          for node in workers if node in read or (node, identity[node]) in kept}
 
 
 def _drop_collecting(job_specs):
@@ -1369,7 +1378,9 @@ def maybe_finalize_pass(owner):
         # cut short. A continuous job goes on after it, unless its end is known.
         collecting, now = job_specs["collecting"], owner.time()
         unread = [node for node in left_out if workers[node].get("report_cid")]
-        waiting = bool(unread) and now - collecting["since"] < REPORT_READ_RETRY_SECONDS
+        collecting["failures"] = collecting.get("failures", 0) + bool(unread)
+        waiting = bool(unread) and (now - collecting["since"] < REPORT_READ_RETRY_SECONDS or (
+          collecting["failures"] < REPORT_READ_MIN_FAILURES and collecting["tries"] < ENGAGEMENT_END_FINAL_TRIES))
         halted = (_pass_abort_state({}, node_reports) or {}).get("engagement_halt")
         cut = cut or known_end(owner, job_specs) or claimed_end(owner, job_specs) or halted or (
           REPORT_MISSING if run_mode == RUN_MODE_CONTINUOUS_MONITORING else "worker_error")

@@ -564,6 +564,19 @@ class TestAGivenUpNodeNeverLeavesTheJobOpen(unittest.TestCase):
     self.assert_cut_short_report(owner)
     self.assert_stopped_once(owner, reports=1)
 
+  def test_a_record_an_older_node_rewrote_meanwhile_still_finishes_the_pass(self):
+    owner = self.given_up(failing=True)
+    self.tick(owner, 400)
+    self.assertEqual(owner.job["job_status"], "COLLECTING")
+    for field in ("collecting", "engagement_end"):  # an older node's job model drops the fields it does not know
+      del owner.job[field]
+    owner.r1fs.add_json = owner.store
+    state = {"generation": 0, "stop_all_at": None, "ended": "engagement_revoked"}
+    owner._execution_service = lambda: SimpleNamespace(engagement_stop_state=lambda *ref: state)
+    self.tick(owner, 430)
+    self.assert_stopped_once(owner, reports=1)
+    self.assert_cut_short_report(owner)
+
   def test_a_restart_after_the_report_was_stored_finishes_the_pass(self):
     class Exit(Exception):
       pass
@@ -796,7 +809,8 @@ class TestAnEndSeenOnceIsKeptOnTheJobRecord(unittest.TestCase):
     owner.__class__ = Stored
     self.tick(owner, 100)
     self.assertEqual(owner.job["engagement_end"], {"reason": "engagement_revoked", "at": 100})
-    self.assertEqual(owner.job["collecting"], {"since": 100, "tries": 0, "left_out": ["node-b"], "reason": None, "retry_at": 130})
+    self.assertEqual(owner.job["collecting"], {"since": 100, "tries": 0, "failures": 1, "left_out": ["node-b"],
+                                               "reason": None, "retry_at": 130})
     self.tick(owner, 340)
     self.assert_stopped(owner, missing=[{"node": "node-b", "report_cid": "report-b"}], reports=1)
 
@@ -933,6 +947,72 @@ class TestAnEndSeenOnceIsKeptOnTheJobRecord(unittest.TestCase):
     self.assertEqual((owner.job["job_status"], owner.job["failure_class"], owner.job["stop_info"]["missing_reports"]),
                      ("FAILED", "report_aggregation_failed", [{"node": "node-b", "report_cid": "report-b"}]))
     self.assertNotIn("engagement_end", owner.job)
+
+  def test_an_end_that_was_lifted_does_not_stop_the_job_in_a_store_outage(self):
+    owner = self.two_nodes("engagement_expired", finished=False)
+    self.tick(owner, 100)
+    self.assertEqual(owner.job["engagement_end"]["reason"], "engagement_expired")
+    owner.ended = owner.reason = None  # extended, and node-b finishes before the next check
+    saved = {**owner.r1fs.values["worker-report"], "start_port": 444, "end_port": 444, "open_ports": [444]}
+    owner.r1fs.values["report-b"] = saved
+    owner.job["workers"]["node-b"].update(finished=True, report_cid="report-b")
+    store, owner.r1fs.add_json = owner.r1fs.add_json, lambda *args, **kwargs: None
+    for now in (120, 420, 430, 440, 450):
+      self.tick(owner, now)
+      self.assertEqual(owner.job["job_status"], "COLLECTING")
+    owner.r1fs.add_json = store
+    self.tick(owner, 460)
+    self.assertEqual((owner.job["job_status"], len(owner.job["pass_reports"])), ("FINALIZED", 1))
+    self.assertNotIn("engagement_end", owner.job)
+
+  def slow_store(self):
+    """Three saved reports whose reads take 90 s and fail until `owner.up`; node-d never reports."""
+    owner = self.two_nodes("engagement_revoked", finished=True, report_cid="report-b")
+    owner.job["workers"]["node-c"] = {"finished": True, "report_cid": "report-c", "start_port": 445, "end_port": 445}
+    owner.job["workers"]["node-d"] = {"finished": False, "start_port": 446, "end_port": 446}
+    for port, cid in ((444, "report-b"), (445, "report-c")):
+      owner.r1fs.values[cid] = {**owner.r1fs.values["worker-report"], "start_port": port, "end_port": port,
+                                "open_ports": [port]}
+    owner.up, read = False, owner.r1fs.get_json
+
+    def slow_read(cid, **kwargs):
+      if cid not in ("worker-report", "report-b", "report-c"):
+        return read(cid, **kwargs)
+      owner.now += 90
+      return read(cid, **kwargs) if owner.up else None
+
+    owner.r1fs.get_json = slow_read
+    for now in (100, 400):  # the grace gives up on node-d; the first try at the reads ends 270 s later
+      self.tick(owner, now)
+    self.assertEqual((owner.now, owner.job["job_status"]), (670, "COLLECTING"))
+    return owner
+
+  def test_reads_that_use_up_the_wait_in_the_first_try_get_a_second_one(self):
+    owner = self.slow_store()
+    owner.up = True
+    self.tick(owner, 671)
+    self.assertEqual(owner.now, 671)  # not on the next tick, but after the retry interval
+    self.tick(owner, 701)
+    self.assert_stopped(owner, missing=[{"node": "node-d", "report_cid": None}], reports=1)
+    report = owner.r1fs.values[owner.job["pass_reports"][0]["report_cid"]]
+    self.assertEqual(set(report["worker_reports"]), {"node-a", "node-b", "node-c"})
+
+  def test_slow_reads_that_fail_twice_end_the_job(self):
+    owner = self.slow_store()
+    self.tick(owner, 701)
+    self.assertEqual((owner.job["job_status"], len(owner.job["stop_info"]["missing_reports"])), ("STOPPED", 4))
+
+  def test_a_launcher_back_after_the_bound_does_not_lose_a_report_to_one_failed_read(self):
+    before, saved = self.unreadable_report()
+    with patch.object(before, "_collect_node_reports", side_effect=KeyboardInterrupt), \
+        self.assertRaises(KeyboardInterrupt):  # exits in its first read
+      self.tick(before, 100)
+    owner = self.restarted(before)
+    self.tick(owner, 400)
+    self.assertEqual(owner.job["job_status"], "COLLECTING")
+    owner.r1fs.values["report-b"] = saved
+    self.tick(owner, 430)
+    self.assertEqual(owner.job["job_status"], "FINALIZED")
 
   def test_a_pass_with_no_readable_report_ends_without_a_pass_report(self):
     owner, _ = self.unreadable_report()
