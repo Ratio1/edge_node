@@ -3,6 +3,7 @@ import inspect
 import io
 import json
 import os
+import random
 import socket
 import threading
 import time
@@ -1124,6 +1125,131 @@ class RemoteTargetSettingsTests(unittest.TestCase):
       result = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url}).chat(messages=MESSAGES)
 
     self.assertEqual(result["choices"][0]["message"]["content"], text)
+
+  def _masked_text(self, text, credential):
+    """The content of a remote chat reply whose content is `text`, after a call with `credential`."""
+    with _stub_llm(payload={"choices": [{"message": {"content": text}}]}) as server:
+      result = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_API_KEY": credential}).chat(
+        messages=MESSAGES)
+    return result["choices"][0]["message"]["content"]
+
+  def test_json_text_with_the_credential_changes_only_where_the_credential_was(self):
+    for credential, text, expected in (
+      ("remote-secret", '{"note":"remote-secret", "big":1e999,"price":0.12345678901234567890123}',
+       '{"note":"(hidden)", "big":1e999,"price":0.12345678901234567890123}'),
+      ("remote-secret", '{"note":"remote-secret","note":7, "a":"\\/", "a":1.50}',
+       '{"note":"(hidden)","note":7, "a":"\\/", "a":1.50}'),
+      ("12345678", 'First {"a":12345678} then {"b":[12345678, "12345678"]}, 12345678',
+       'First {"a":12345678} then {"b":[12345678, "(hidden)"]}, (hidden)'),
+      ("12345678", json.dumps({"inner": '{"a": 12345678, "b": "12345678"}'}),
+       json.dumps({"inner": '{"a": 12345678, "b": "(hidden)"}'})),
+      ("remote-secret", '{"remote-secret": 1, "remote-secret": 2}', '{"(hidden)": 1, "(hidden)": 2}'),
+      ("1]remote-secret", "You sent [1]remote-secret", "You sent [(hidden)"),
+      ('12"remote-secret', '"12"remote-secret', '"(hidden)'),
+      ("remote-secret", r'{"cut": "{\"deep\": \"\\u0072emote-secret', r'{"cut": "{\"deep\": \"(hidden)'),
+    ):
+      with self.subTest(text=text):
+        self.assertEqual(self._masked_text(text, credential), expected)
+
+  def test_a_long_run_of_one_piece_of_json_is_masked_in_a_short_time(self):
+    for credential in ("remote-secret", r"remote\\\\/secret", "12345678"):
+      same_name = json.dumps(credential) + ": 1, "
+      for start, run, end in (("", "[", ""), ("", "\\", ""), ("", '{"a":', ""), ("", '["', ""), ("", "[]", ""),
+                              ("", '"model":"', ""), ("{", same_name, '"a": 1}')):
+        with self.subTest(credential=credential, run=run):
+          started = time.monotonic()
+          shown = self._masked_text(start + run * 100_000 + end + credential, credential)
+
+          self.assertNotIn(credential, shown)
+          self.assertLess(time.monotonic() - started, 10)
+
+  def test_random_json_replies_lose_the_credential_and_nothing_else(self):
+    rng = random.Random(692)
+    pieces = ["web ", "\\", '"', "/", "\n", "\u00e9", "\U0001f600", "{", "]", ", ", "1.50", "C:\\dir"]
+    numbers = ["1e999", "-0.0", "1.50", "0.12345678901234567890123", "12345678901234567890", "1E+2", "true", "null"]
+
+    def spelled(text):
+      """`text` as a JSON string, with some characters escaped that need no escape."""
+      return '"' + "".join(
+        f"\\u{ord(char):04x}" if ord(char) < 0x10000 and rng.random() < 0.2 else
+        "\\/" if char == "/" and rng.random() < 0.5 else json.dumps(char, ensure_ascii=rng.random() < 0.5)[1:-1]
+        for char in text) + '"'
+
+    def random_text(credential):
+      """A random text, and the same text with the credential hidden."""
+      parts = [credential if rng.random() < 0.2 else rng.choice(pieces) for _ in range(rng.randrange(5))]
+      return "".join(parts), "".join("(hidden)" if part is credential else part for part in parts)
+
+    def random_value(credential, depth):
+      """The source of a random JSON value, and the source expected after the call."""
+      kind = rng.randrange(6 if depth else 3)
+      if kind == 0:
+        return (rng.choice([*numbers, credential] if credential.isdigit() else numbers),) * 2
+      if kind < 3:
+        text, hidden = random_text(credential)
+        source = spelled(text)
+        return source, source if text == hidden else json.dumps(hidden)
+      if kind == 3:  # JSON inside a string
+        inner, hidden = random_value(credential, depth - 1)
+        while inner[0] not in "{[":  # a text that is only a number is plain text
+          inner, hidden = random_value(credential, depth)
+        source = spelled(inner)
+        return source, source if inner == hidden else json.dumps(hidden)
+      gap = rng.choice(["", " ", "\n  "])
+      items = [random_value(credential, depth - 1) for _ in range(rng.randrange(1, 4))]
+      if kind == 4:
+        return tuple("[" + f",{gap}".join(side) + "]" for side in zip(*items))
+      names = [spelled(rng.choice(["a", "b", "\u00e9/"])) for _ in items]  # a name can repeat
+      members = [tuple(f"{name}:{gap}{side}" for side in item) for name, item in zip(names, items)]
+      if rng.random() < 0.3:
+        members.append((f"{spelled(credential)}: 1.50", '"(hidden)": 1.50'))
+      return tuple("{" + f"{gap},".join(side) + "}" for side in zip(*members))
+
+    changed = 0
+    for _ in range(40):
+      digits = rng.random() < 0.3
+      alphabet = "0123456789" if digits else 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789-_+/="\\'
+      credential = rng.choice("123456789") + "".join(rng.choices(alphabet, k=20)) + "7"
+      pairs = [pair for pair in (random_value(credential, 4) for _ in range(100)) if pair[0][0] in "{["]
+      reply = {"choices": [{"message": {"content": "ok"}}], "metadata": [source for source, _ in pairs]}
+      with _stub_llm(payload=reply) as server:
+        result = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_API_KEY": credential}).chat(
+          messages=MESSAGES)
+      for (source, expected), shown in zip(pairs, result["metadata"], strict=True):
+        with self.subTest(source=source):
+          self.assertEqual(shown, expected)
+          json.loads(shown)
+          if not digits:
+            self.assertNotIn(credential, shown)
+        changed += shown != source
+    self.assertGreater(changed, 200)
+
+  def test_a_key_like_model_named_in_json_inside_a_text_is_hidden(self):
+    pasted = "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
+    inner = json.dumps({"model": pasted, "count": 1})
+    for text in (inner, json.dumps({"inner": inner}), f"Report: {inner}, by {pasted}", inner[:-12],
+                 rf'{{"Model_Name" : "vendor\/{pasted}"}}'):
+      with self.subTest(text=text):
+        shown = self._masked_text(text, "remote-secret")
+
+        self.assertNotIn(pasted, shown)
+        self.assertIn("(hidden)", shown)
+
+  def test_a_request_field_or_address_with_a_secret_is_not_shown_by_a_scan_analysis(self):
+    pasted = "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
+    for model in (None, "other-model"):
+      for secret in ("remote-secret", pasted):
+        with self.subTest(model=model, secret=secret), _stub_llm() as server:
+          plugin = _make_plugin({
+            **REMOTE_CARD, "REMOTE_LLM_API_URL": f"{server.url}/{secret}", "REMOTE_LLM_MODEL": pasted})
+          result = plugin.analyze_scan(
+            scan_results={"open_ports": [80]}, scan_type=secret, focus_areas=[secret, "web"], model=model)
+          refused = [plugin.analyze_scan(scan_results={}, analysis_type=secret),
+                     plugin.chat(messages=[{"role": secret, "content": "x"}])]
+
+          self.assertEqual(result["focus_areas"], ["(hidden)", "web"])
+          self.assertEqual((result["scan_type"], result["scan_summary"]["scan_type"]), ("(hidden)",) * 2)
+          self.assertNotIn(secret, json.dumps([result, refused, plugin.logs, server.seen[0]["body"]["messages"]]))
 
   def test_a_failed_local_call_names_the_requested_model(self):
     for model, shown in (("gsk_Ab12Cd34Ef56Gh78Ij90Kl12", "(hidden)"), ("local-model", "local-model")):

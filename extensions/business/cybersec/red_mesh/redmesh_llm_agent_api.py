@@ -342,6 +342,13 @@ _KEY_LIKE_RE = re.compile("|".join((
 )))
 _HIDDEN_MODEL = "(hidden)"
 _MODEL_NAME_KEYS = ("model", "model_name", "requested_model")
+# A model name in JSON inside a text. A UUID there is taken as an id of the report, not as a key.
+_QUOTED_MODEL_RE = re.compile(
+  rf'"(?:{"|".join(_MODEL_NAME_KEYS)})' r'\\*"\s*:\s*\\*"(?![0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\\*")'
+  r'((?:[^"\\]|\\+[^"\\])+)', re.IGNORECASE)
+_JSON_STRING = r'"[^"\\]*(?:\\.[^"\\]*)*"'
+_JSON_START = rf'\A\s*(?={_JSON_STRING}\s*\Z)"|[{{\[]'  # a text that is one string, or an object or a list in it
+_JSON_TOKEN_RE = re.compile(rf'({_JSON_STRING})(\s*:)?|[{{}}]')
 
 
 def _shown_model(model: str) -> str:
@@ -350,7 +357,10 @@ def _shown_model(model: str) -> str:
 
 
 def _hide_key_like_models(reply: Any) -> List[str]:
-  """Apply `_shown_model` in place to every text under a model name key, at any depth. Return the hidden names."""
+  """
+  Apply `_shown_model` in place to every text under a model name key, at any depth. Return the hidden names, and
+  those to hide in JSON inside a text.
+  """
   hidden = []
   pending = [(reply, False)]
   while pending:
@@ -362,23 +372,34 @@ def _hide_key_like_models(reply: Any) -> List[str]:
       elif is_name and isinstance(value, str) and _shown_model(value) != value:
         hidden.append(value)
         node[key] = _HIDDEN_MODEL
+      elif isinstance(value, str):
+        hidden += [name for name in _QUOTED_MODEL_RE.findall(value) if _KEY_LIKE_RE.search(name)]
   return hidden
 
 
 def _secret_pattern(secret: str) -> str:
-  """Match `secret` as it is, or with JSON escapes: a text can hold a piece of JSON, such as a report that was cut."""
-  return "".join(
-    (r"(?:\\?" if c in '/"\\' else "(?:") + re.escape(c) + rf"|\\u(?i:{ord(c):04x}))" for c in secret)
-
-
-def _without_secrets(reply: Any, credential: Optional[str], model: Optional[str]) -> Any:
   """
-  The finished `reply` of an endpoint without the credential of the call and without key-like model names: `model`, the
-  one asked for, and those that `reply` names. Only text and dict keys change, also in JSON inside a text.
+  Match `secret` as it is, or with JSON escapes: a text can hold a piece of JSON, such as a report that was cut. JSON in
+  a string doubles each backslash, so up to 16 count as one: 5 levels, and a long run costs little time.
+  """
+  parts = []
+  for part in re.findall(r"\\+|[^\\]", secret):
+    if part[0] == "\\":
+      parts.append(r"(?:\\{%d,%d}|(?:\\{1,16}u005[cC]){%d})" % (len(part), 16 * len(part), len(part)))
+    else:
+      quoted = r"\\{0,16}" if part in '/"' else ""
+      parts.append(rf"(?:{quoted}{re.escape(part)}|\\{{1,16}}u(?i:{ord(part):04x}))")
+  return "".join(parts)
+
+
+def _without_secrets(reply: Any, credential: Optional[str], *models: Optional[str]) -> Any:
+  """
+  The finished `reply` of an endpoint without the credential of the call and without key-like model names: `models`,
+  those asked for, and those that `reply` names. Only text and dict keys change, also in JSON inside a text.
   """
   # simplicity: only 16 names, and 512 characters and 8 slashes of each, are looked for in other text, as names come
   # from outside; revisit when a provider has longer names.
-  names = list(dict.fromkeys([str(model or ""), *_hide_key_like_models([reply])]))[:16]
+  names = list(dict.fromkeys([*map(str, filter(None, models)), *_hide_key_like_models([reply])]))[:16]
   secrets = {credential} if credential and len(credential) >= MIN_MASKED_CREDENTIAL_LENGTH else set()
   for segments in (name[:512].split("/", 8) for name in names):
     # A router can drop the vendor prefix, and a key can hold a `/`: each segment, and all that follows each `/`.
@@ -388,23 +409,49 @@ def _without_secrets(reply: Any, credential: Optional[str], model: Optional[str]
   if not secrets:
     return reply
   # The longest first: one can be a part of another.
-  pattern = re.compile("|".join(map(_secret_pattern, sorted(secrets, key=len, reverse=True))))
+  pattern = "|".join(map(_secret_pattern, sorted(secrets, key=len, reverse=True)))
+  # A secret with a bracket could hold the end of a list, so then no JSON is looked for and each match is replaced.
+  finder = re.compile(f"({pattern})" + ("" if re.search(r"[]{}[]", "".join(secrets)) else f"|{_JSON_START}"))
+  read_json = json.JSONDecoder().raw_decode
 
   def hide_text(text: str) -> str:
-    # The whole text can be JSON, or hold one object or list, such as a report in a code fence.
-    for start, end in ((0, len(text)), (text.find("{"), text.rfind("}") + 1), (text.find("["), text.rfind("]") + 1)):
-      try:
-        value = json.loads(text[start:end])
-        if not isinstance(value, (dict, list, str)) or any(
-            found.start() < edge < found.end() for found in pattern.finditer(text) for edge in (start, end)):
+    # simplicity: 64 brackets that begin no JSON, then the rest counts as plain text, where a number is masked too;
+    # revisit when a report has more of them before its JSON.
+    parts, done, start, failed = [], 0, 0, 0
+    while found := finder.search(text, start):
+      begin, start = found.start(), found.end()
+      shown = _HIDDEN_MODEL
+      if not found[1]:
+        if failed == 64:
           continue
-        shown = hide(value)
-        # Decoding drops the first of two equal keys, so the text itself is looked at too.
-        inner = json.dumps(shown) if shown != value or pattern.search(text, start, end) else text[start:end]
-      except (ValueError, RecursionError):
-        continue
-      return pattern.sub(_HIDDEN_MODEL, text[:start]) + inner + pattern.sub(_HIDDEN_MODEL, text[end:])
-    return pattern.sub(_HIDDEN_MODEL, text)
+        try:
+          end = read_json(text, start - 1)[1]
+          shown = hide_json(text[start - 1:end])
+        except (ValueError, RecursionError):
+          failed += 1
+          continue
+        begin, start = start - 1, end
+      parts += text[done:begin], shown
+      done = start
+    return "".join(parts) + text[done:]
+
+  def hide_json(text: str) -> str:
+    """Write again only the strings that hold a secret: numbers, spacing and repeated names stay as they are."""
+    objects = []  # for each open object: the name that each hidden name stands for
+
+    def hide_token(found: re.Match) -> str:
+      token, colon = found.groups(default="")
+      if not token:
+        objects.append({}) if found[0] == "{" else objects.pop()
+        return found[0]
+      value = json.loads(token)
+      shown = hide_text(value)
+      if colon and _HIDDEN_MODEL in shown:
+        while objects[-1].setdefault(shown, value) != value:
+          shown += "*"  # two hidden names: both keep their value
+      return found[0] if shown == value else json.dumps(shown) + colon
+
+    return _JSON_TOKEN_RE.sub(hide_token, text)
 
   def hide(value: Any) -> Any:
     if isinstance(value, dict):
@@ -1256,7 +1303,8 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       "Content-Type": "application/json",
       "Authorization": f"Bearer {api_key}"
     }
-    self.Pd(f"Calling third-party API: {_without_secrets(api_url, api_key, None)}")
+    shown_url = _without_secrets(api_url, api_key, payload["model"], self.cfg_remote_llm_model)
+    self.Pd(f"Calling third-party API: {shown_url}")
     status_code, body, error = self._post_model_call("remote", api_url, headers, payload, limit_seconds)
     if error is not None:
       return error
@@ -1537,7 +1585,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       }
       # No model was called, so no model is named.
       used = {"provider": settings["provider"], "timeout_seconds": settings["timeout_seconds_effective"]}
-      return _without_secrets(self._name_the_call(refused, used), self._credential(settings), model)
+      return _without_secrets(self._name_the_call(refused, used), self._credential(settings), model, settings["model"])
 
     if settings["provider"] == "remote":
       payload = self._build_remote_request(
@@ -1631,18 +1679,21 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       return _without_secrets({
         "error": "analysis_type_invalid", "analysis_type": analysis_type, "valid_types": valid_types, "detail": f"Invalid analysis_type '{analysis_type}'. Must be one of: {valid_types}",
         "status": LLM_API_STATUS_ERROR,
-      }, self._credential(settings), model)
+      }, self._credential(settings), model, settings["model"])
 
     # Get system prompt for analysis type (scan-type-aware)
     prompts = _get_analysis_prompts(scan_type or "network")
     system_prompt = prompts.get(analysis_type, prompts[LLM_ANALYSIS_SECURITY_ASSESSMENT])
 
+    # The answer repeats these two fields, and the prompt holds the focus areas.
+    hidden = (self._credential(settings), model, settings["model"])
+    scan_type = _without_secrets(scan_type, *hidden)
+
     # Add focus areas if provided
     secrets = probe_secrets(scan_results)  # the passwords our probes saw accepted, wherever they are repeated
     if focus_areas:
       focus_areas = _without_secrets(
-        [mask_report_credentials(mask_secrets(str(area), secrets)) for area in focus_areas],
-        self._credential(settings), model)
+        [mask_report_credentials(mask_secrets(str(area), secrets)) for area in focus_areas], *hidden)
       focus_str = ", ".join(focus_areas)
       system_prompt += f"\n\nFocus your analysis on these areas: {focus_str}"
 
