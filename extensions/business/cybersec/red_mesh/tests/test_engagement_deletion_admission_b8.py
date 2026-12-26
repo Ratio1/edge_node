@@ -43,7 +43,7 @@ def test_partial_purge_keeps_counts_over_the_wire(response_format):
   routes = native_fixture.READ_ROUTES + ("purge_job",)
   with patch.object(native_fixture, "READ_ROUTES", routes), \
        patch.object(read_fixture, "READ_ROUTES", routes):
-    source, _harness = native_fixture._render_native()
+    source, _harness = native_fixture._render_native.__wrapped__()  # a source cached by an earlier test lacks the route
     module = types.ModuleType("_rm290_purge_native_fixture")
     comms = types.ModuleType("naeural_core.utils.uvicorn_fast_api_ipc_manager")
     comms.UvicornPluginComms = native_fixture._Comms

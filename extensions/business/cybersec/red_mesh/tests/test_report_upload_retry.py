@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.services.finalization import maybe_finalize_pass
 from extensions.business.cybersec.red_mesh.services.engagement_stop import stop_confirmation
-from extensions.business.cybersec.red_mesh.services.reconciliation import reconcile_workers_from_live
+from extensions.business.cybersec.red_mesh.services.reconciliation import pending_uploads, reconcile_workers_from_live
 
 from .conftest import mock_plugin_modules
 from .test_engagement_end_stop import EngagementOwner
@@ -359,6 +359,40 @@ class TestAFailedReportUploadIsTriedAgain(unittest.TestCase):
         self.assertEqual(mesh.job["job_status"], "RUNNING")
         mesh.launcher_tick(520)
         self.assert_stopped_and_the_other_report_kept(mesh, 550)
+
+  def waits(self):
+    """A launcher that waits for the upload of `job-1`, and a function that starts the wait for one more job, with
+    this listing of the jobs, and returns the waits by job."""
+    mesh = Mesh()
+    mesh.store.down = True
+    mesh.run(100, 100)
+    row, listing = mesh.row, mesh.launcher.chainstore_hkeys
+
+    def wait_for(job_id, listed=listing):
+      mesh.jobs[job_id] = {**deepcopy(mesh.job), "job_id": job_id}
+      mesh.launcher.now += 5
+      mesh.launcher.chainstore_hkeys = listed
+      pending_uploads(mesh.launcher, mesh.jobs[job_id], {f"{job_id}:{ME}": {**row, "job_id": job_id}})
+      return {key[0]: wait for key, wait in mesh.launcher._upload_waits.items()}
+
+    return mesh, wait_for
+
+  def test_the_wait_for_a_deleted_job_is_forgotten(self):
+    mesh, wait_for = self.waits()
+    self.assertEqual(set(wait_for("job-2")), {"job-1", "job-2"})
+    del mesh.jobs["job-2"]
+    self.assertEqual(set(wait_for("job-3")), {"job-1", "job-3"})
+
+  def test_the_wait_for_an_open_job_is_not_begun_again(self):
+    for case, listed, readable in (("a listing without it", ["job-2"], True), ("a failed read", ["job-1", "job-2"], False),
+                                   ("no listing", None, False), ("an empty listing", [], False)):
+      with self.subTest(case):
+        mesh, wait_for = self.waits()
+        [first] = mesh.launcher._upload_waits.values()
+        if not readable:
+          mesh.launcher.chainstore_hget = lambda **kwargs: None
+        waits = wait_for("job-2", lambda **kwargs: listed)
+        self.assertEqual((set(waits), waits.get("job-1")), ({"job-1", "job-2"}, first))
 
   def test_an_upload_that_hangs_past_the_bound_is_given_up_and_published_if_it_ends_after_all(self):
     mesh = Mesh()

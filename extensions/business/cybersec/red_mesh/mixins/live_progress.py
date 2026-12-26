@@ -360,7 +360,7 @@ class _LiveProgressMixin:
     now = self.time()
     ee_addr = self.ee_addr
     raw_job_specs = self.chainstore_hget(hkey=self.cfg_instance_id, key=job_id)
-    pass_nr = 1
+    pass_nr = (live_meta or {}).get("pass_nr", 1)  # for a read that failed
     worker_entry = {}
     if isinstance(raw_job_specs, dict):
       pass_nr = raw_job_specs.get("job_pass", 1)

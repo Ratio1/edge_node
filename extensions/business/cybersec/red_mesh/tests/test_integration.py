@@ -1979,7 +1979,7 @@ class TestPurgeAllJobs(unittest.TestCase):
     # attributes this class stubs and asserts against, with the historical one-argument shape.
     from extensions.business.cybersec.red_mesh.services import control as control_module
     for name in ("purge_job", "stop_and_delete_job"):
-      patcher = patch.object(control_module, name, (lambda n: (lambda owner, job_id: getattr(plugin, n)(job_id)))(name))
+      patcher = patch.object(control_module, name, (lambda n: (lambda owner, job_id, **_kwargs: getattr(plugin, n)(job_id)))(name))
       patcher.start()
       self.addCleanup(patcher.stop)
     plugin.cfg_instance_id = "test-instance"

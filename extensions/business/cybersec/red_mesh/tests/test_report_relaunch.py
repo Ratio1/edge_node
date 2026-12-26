@@ -202,6 +202,87 @@ class TestAFinishedPassIsNotScannedAgain(unittest.TestCase):
     self.assert_stopped_once(nodes, B)
 
 
+class TestTheJobRecordCannotBeReadAtTheClose(unittest.TestCase):
+
+  def fail_reads(self, nodes, in_pass, failing=None):
+    """Reads of the job record by node-b answer None, as the store does for an error: those with these numbers during
+    its close of this pass, or (None) every one from that close until `lost` is emptied. The job stays listed."""
+    node, close, lost = nodes.nodes[B], plugin_class()._close_job, []
+    read, reads = node.chainstore_hget, []
+
+    def hget(hkey, key, **kwargs):
+      if hkey == "deployment" and lost:
+        reads.append(key)
+        if failing is None or len(reads) in failing:
+          return None
+      return read(hkey=hkey, key=key, **kwargs)
+
+    def close_job(job_id, **kwargs):
+      if nodes.job["job_pass"] == in_pass:
+        lost.append(True)
+      close(node, job_id, **kwargs)
+      if failing is not None:
+        lost.clear()
+
+    node.chainstore_hget, node._close_job = hget, close_job
+    return lost
+
+  def test_a_failed_read_loses_no_report_and_scans_nothing_again(self):
+    for failing in ((1,), (2,), (1, 2), (4,)):  # 4: the read for the row that names the stored report
+      with self.subTest(failing=failing):
+        nodes = Nodes(self, B)
+        self.fail_reads(nodes, 2, failing)
+        nodes.run(START + 220)
+        reports = nodes.job["pass_reports"]
+        self.assertEqual((nodes.job["job_status"], len(reports)), ("RUNNING", 2))
+        for report in reports:
+          self.assertEqual(set(nodes.nodes[A].r1fs.values[report["report_cid"]]["worker_reports"]), {A, B})
+        self.assertEqual([launch for launch in nodes.launches if launch[0] == B], [(B, 1, 1), (B, 2, 1)])
+
+  def outage(self):
+    """node-b cannot read the record from its close on."""
+    nodes = Nodes(self, B, continuous=False)
+    nodes.nodes[B]._redact_report = lambda report: {**report, "redacted": True}
+    lost = self.fail_reads(nodes, 1)
+    nodes.run(START + 100)
+    self.assertEqual((nodes.job["job_status"], list(nodes.nodes[B]._report_uploads)), ("RUNNING", ["job-1"]))
+    return nodes, lost
+
+  def test_the_report_is_redacted_and_stored_when_the_record_can_be_read_again(self):
+    nodes, lost = self.outage()
+    lost.clear()
+    nodes.run(START + 120)
+    self.assertEqual((nodes.job["job_status"], nodes.count(B)), ("FINALIZED", 1))
+    self.assertEqual(set(nodes.nodes[A].archive["passes"][0]["worker_reports"]), {A, B})
+    [stored] = [value for value in nodes.nodes[A].r1fs.values.values()
+                if value.get("node_ip") and value["start_port"] == 444]
+    self.assertTrue(stored["redacted"])
+
+  def test_a_record_that_is_never_read_again_ends_the_job_at_the_bound(self):
+    nodes, _ = self.outage()
+    nodes.run(START + 470)
+    self.assertEqual(nodes.job["job_status"], "RUNNING")
+    nodes.run(START + 490)
+    self.assertEqual((nodes.job["job_status"], nodes.count(B)), ("STOPPED", 1))
+    self.assertEqual(nodes.nodes[A].archive["stop_info"]["missing_reports"], [{"node": B, "report_cid": None}])
+
+  def test_a_job_deleted_meanwhile_drops_the_report(self):
+    nodes, _ = self.outage()
+    del nodes.nodes[A].rows["deployment"]["job-1"]
+    nodes.run(START + 200)
+    node = nodes.nodes[B]
+    self.assertEqual((node._report_uploads, node.completed_jobs_reports, node.r1fs.uploads, nodes.row(B)),
+                     ({}, {"job-1": {}}, 0, None))
+
+  def test_a_job_stopped_meanwhile_keeps_the_report(self):
+    nodes, lost = self.outage()
+    nodes.nodes[A].stop(now=nodes.now)
+    lost.clear()
+    nodes.run(START + 200)
+    self.assertEqual((nodes.job["job_status"], nodes.count(B)), ("STOPPED", 1))
+    self.assertEqual(set(nodes.nodes[A].archive["passes"][0]["worker_reports"]), {A, B})
+
+
 class TestARestartWithThePendingUploadLost(unittest.TestCase):
 
   def in_first_upload(self, **kwargs):

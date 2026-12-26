@@ -522,7 +522,7 @@ class TestWebSchemeFromTls(unittest.TestCase):
     for module in ("hardening", "injection", "api_exposure", "discovery"):
       with self.subTest(module=module), patch(
           f"extensions.business.cybersec.red_mesh.worker.web.{module}.requests.get", side_effect=record), patch(
-          f"extensions.business.cybersec.red_mesh.worker.web.{module}.requests.request", side_effect=record,
+          f"extensions.business.cybersec.red_mesh.worker.web.{module}.requests.request", side_effect=lambda method, url, **kwargs: record(url),
           create=True):
         seen.clear()
         for method in [name for name in dir(worker) if name.startswith("_web_test_")

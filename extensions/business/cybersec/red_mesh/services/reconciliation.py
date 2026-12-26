@@ -206,6 +206,11 @@ def _upload_wait(owner, node, live, now):
       or _safe_float(live.upload_pending_since) is None):
     seen.pop(key, None)
     return None
+  if seen and key not in seen:  # drop those of deleted jobs: neither listed nor readable, in a listing that has this job
+    listed = owner.chainstore_hkeys(hkey=owner.cfg_instance_id) or []
+    for gone in [old for old in seen if live.job_id in listed and old[0] not in listed
+                 and _job_repo(owner).get_job(old[0]) is None]:
+      del seen[gone]
   first, sign, changed = seen.get(key, (now, None, now))
   if live.last_seen_at != sign:
     changed = now

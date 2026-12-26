@@ -1013,8 +1013,10 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
     try:
       if use_direct_purge:
         result = purge_job(owner, job_id)
-      else:
-        result = stop_and_delete_job(owner, job_id)
+      elif (record := _job_repo(owner).get_job(job_id)) is None:  # it was listed: the read failed, or it just went
+        result = {"error_code": "job_running", "detail": "The job record could not be read; the job was not purged."}
+      else:  # handed on: a second read could fail and answer "nothing to delete"
+        result = stop_and_delete_job(owner, job_id, checked_job=record)
     except Exception as exc:
       if raw_status in JOB_STATUS_TRANSITIONS and not use_direct_purge:
         result = {"error_code": "job_running", "detail": type(exc).__name__}  # maybe not stopped: refused below

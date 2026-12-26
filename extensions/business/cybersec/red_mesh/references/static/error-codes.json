@@ -1168,6 +1168,10 @@
       ]
     },
     {
+      "code": "unreadable_file",
+      "params": []
+    },
+    {
       "code": "unsupported_archive_version",
       "params": [
         "job_cid",
