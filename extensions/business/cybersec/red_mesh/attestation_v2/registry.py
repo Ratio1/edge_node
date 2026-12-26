@@ -121,15 +121,17 @@ class RegistrySink(AnchorSink):
   def __init__(self, w3, registry_address, chain_id, account, sign):
     """`account`: the attestor's `eth_account` account; `sign(types, values)`: the node's signature, 0x hex."""
     self._w3, self._chain_id, self._account, self._sign = w3, int(chain_id), account, sign
-    self._address = registry_address
+    self._address = self.registry_address = registry_address
     self._registry = w3.eth.contract(address=registry_address, abi=REGISTRY_ABI)
     self._lock = threading.Lock()
     self._nonce, self._nonce_at = None, 0.0
     self.stale = None
 
-  def attested_at(self, hash_hex, block="latest"):
-    """The block time the registry attested `hash_hex` at, as of `block`; 0 when it has not."""
-    return int(self._registry.functions.getAttestation(bytes.fromhex(hash_hex)).call(block_identifier=block)[1])
+  def attested_at(self, hash_hex, block="latest", registry=None):
+    """The block time `registry` (None: this sink's) attested `hash_hex` at, as of `block`; 0 when it has not."""
+    contract = self._registry if registry in (None, self._address) else \
+      self._w3.eth.contract(address=registry, abi=REGISTRY_ABI)
+    return int(contract.functions.getAttestation(bytes.fromhex(hash_hex)).call(block_identifier=block)[1])
 
   def send(self, hash_hex, category, event_type, item_type):
     kind = contract_kind(category, event_type, item_type)

@@ -14,6 +14,7 @@ from extensions.business.cybersec.red_mesh.attestation_v2.outbox import attestat
 from extensions.business.cybersec.red_mesh.attestation_v2 import outbox
 from extensions.business.cybersec.red_mesh.attestation_v2.sink import FakeAnchorSink, SinkTransientError, SinkUnmapped
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
+from extensions.business.cybersec.red_mesh.services.data_maintenance import erasable
 
 ROWS = "jobs:attest:rows"
 KEY = "0x" + "11" * 32  # the deployment attestation key, the same on every node
@@ -311,7 +312,7 @@ class TestOutbox(unittest.TestCase):
       """`confirm` reads a server that holds the record; the time is then asked of one that does not have it yet."""
       time_read = staticmethod(lambda: 0)
 
-      def attested_at(self, hash_hex):
+      def attested_at(self, hash_hex, registry=None):
         return self.time_read()
 
     def refused():
@@ -358,6 +359,32 @@ class TestOutbox(unittest.TestCase):
     self.assertIsNone(self.rows()["t1\x1fk"])
     self.assertNotIn(sent["cid"], self.owner.store["r1fs"])
     self.assertEqual(self.rows()["t1\x1fk2"]["status"], "anchored")
+
+  def test_erasure_keeps_a_sent_row_the_chain_confirmed_while_its_time_is_unread(self):
+    kept = event(self.owner, account_id="acc")
+    self.sink.attested_at = lambda hash_hex, registry=None: 0
+    drain(self.owner, self.sink)
+    self.sink.mine()
+    drain(self.owner, self.sink)
+    self.assertFalse(erasable(self.rows()["t1\x1fk"]))
+    self.assertEqual(erase_person(self.owner, "t1", "acc"), 0)
+    self.assertEqual(self.rows()["t1\x1fk"]["status"], "sent")
+    self.assertIn(kept["cid"], self.owner.store["r1fs"])
+
+  def test_a_confirmed_row_is_anchored_from_the_registry_that_holds_it_after_a_registry_change(self):
+    self.sink.attested_at = lambda hash_hex, registry=None: 0
+    event(self.owner)
+    drain(self.owner, self.sink)
+    self.sink.mine()
+    drain(self.owner, self.sink)
+    old, attested = self.sink.registry_address, int(time.time())
+    moved = FakeAnchorSink()  # the new registry does not hold the record
+    moved.registry_address = "another"
+    moved.attested_at = lambda hash_hex, registry=None: attested if registry == old else 0
+    self.rows()["t1\x1fk"]["sent_at"] -= outbox.REQUEUE_SECONDS
+    drain(self.owner, moved)
+    row = self.rows()["t1\x1fk"]
+    self.assertEqual((row["status"], row.get("anchored_at"), moved.sends), ("anchored", attested, []))
 
   def test_a_deployment_without_an_attestation_key_writes_nothing(self):
     owner = FakeOwner(key="  ")

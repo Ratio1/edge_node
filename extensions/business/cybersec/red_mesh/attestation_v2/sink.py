@@ -20,6 +20,8 @@ class SinkUnmapped(RuntimeError):
 
 
 class AnchorSink:
+  registry_address = "registry"  # names the registry the records are on
+
   def send(self, hash_hex, category, event_type, item_type):
     """Submit one anchor; returns a tx hash. Raises SinkTransientError, SinkReverted, SinkDuplicate or
     SinkUnmapped."""
@@ -33,8 +35,9 @@ class AnchorSink:
     """True when the chain head holds the hash, confirmed or not yet: a row that landed is never sent again."""
     return self.confirm(hash_hex)
 
-  def attested_at(self, hash_hex):
-    """The chain's time (epoch seconds) of the record that holds the hash; 0 when unknown."""
+  def attested_at(self, hash_hex, registry=None):
+    """The chain's time (epoch seconds) of the record that holds the hash in `registry` (None: this sink's own); 0 when
+    unknown."""
     return 0
 
   def find_tx(self, hash_hex):
@@ -72,5 +75,5 @@ class FakeAnchorSink(AnchorSink):
   def confirm(self, hash_hex):
     return hash_hex in self.chain
 
-  def attested_at(self, hash_hex):
+  def attested_at(self, hash_hex, registry=None):
     return int(time.time()) if hash_hex in self.chain else 0

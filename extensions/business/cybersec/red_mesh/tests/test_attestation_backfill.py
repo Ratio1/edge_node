@@ -47,7 +47,7 @@ class _Chain(FakeAnchorSink):
   def confirm(self, hash_hex):
     return hash_hex in self.accepted
 
-  def attested_at(self, hash_hex):
+  def attested_at(self, hash_hex, registry=None):
     return self.at
 
 
@@ -331,16 +331,16 @@ class TestPreviewAndRun(_BackfillCase):
 
   def test_an_event_whose_signed_file_cannot_be_read_is_skipped_and_anchored_once_the_file_is_back(self):
     with before_anchoring():
-      events = self.file_events(4)
-      lost = [events[0], events[2]]
+      events = self.file_events(5)
+      lost = [events[0], events[2], events[4]]
       envelopes = {ref: self.documents.envelopes.pop(ref) for _, ref in lost}
 
-      self.assertEqual(self.run_backfill(), {"total": 4, "created": 2, "failed": 0, "skipped": 2, "running": False})
+      self.assertEqual(self.run_backfill(), {"total": 5, "created": 2, "failed": 0, "skipped": 3, "running": False})
       self.assertEqual(self.listed(), [key for key, _ in lost])
       self.assertEqual({row["event_key"] for row in self.all_rows().values()}, {events[1][0], events[3][0]})
 
       self.documents.envelopes.update(envelopes)
-      self.assertEqual(self.run_backfill(), {"total": 2, "created": 2, "failed": 0, "running": False})
+      self.assertEqual(self.run_backfill(), {"total": 3, "created": 3, "failed": 0, "running": False})
       self.assertEqual(self.listed(), [])
 
   @contextmanager
