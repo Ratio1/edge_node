@@ -1235,6 +1235,22 @@ class RemoteTargetSettingsTests(unittest.TestCase):
         self.assertNotIn(pasted, shown)
         self.assertIn("(hidden)", shown)
 
+  def test_a_product_name_in_reply_text_stays_and_a_prefixed_key_is_hidden(self):
+    for name, expected in (
+      *((product, product) for product in (
+        "ProLiantDL380Gen10Plus", "WS-C2960X-48FPD-L", "RT-AX88U", "FortiGate-100F", "PN4Z8K2M7Q1X9B3V5T6R")),
+      ("gsk_Ab12Cd34Ef56Gh78Ij90Kl12", "(hidden)"), ("sk-Ab12Cd34Ef56", "(hidden)"),
+      ("glpat-AbCdEf-GhIjKl_Mn", "(hidden)"), ("ghp_Ab12Cd34Ef56Gh78Ij90", "(hidden)"),
+    ):
+      text = f'{json.dumps({"model": name})} and {name}'
+      reply = {"model": name, "choices": [{"message": {"content": text}}]}
+      with self.subTest(name=name), _stub_llm(payload=reply) as server:
+        result = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url}).chat(messages=MESSAGES)
+
+        self.assertEqual(
+          (result["model"], result["choices"][0]["message"]["content"]),
+          (expected, f'{json.dumps({"model": expected})} and {expected}'))
+
   def test_a_request_field_or_address_with_a_secret_is_not_shown_by_a_scan_analysis(self):
     pasted = "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
     for model in (None, "other-model"):

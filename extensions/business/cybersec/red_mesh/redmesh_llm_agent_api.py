@@ -80,6 +80,7 @@ from .services.config import configured_layers, setting_source
 from .services.llm_structured import (
   LlmCallError, build_sized_local_input, estimate_prompt_tokens, local_prompt_context,
 )
+from .services.rulebook_assessment import _PROVIDER_TOKEN_RE
 
 __VER__ = '0.1.0'
 
@@ -324,6 +325,14 @@ def _get_analysis_prompts(scan_type: str) -> dict:
 ANALYSIS_PROMPTS = _NETWORK_PROMPTS
 
 
+# The known credential prefixes. A value found in reply text must have one: scan reports name hardware and software
+# products, whose names can look like a key.
+_PREFIXED_KEY_RE = re.compile("|".join((
+  # In a reply a shorter value is a name, such as `sk-model-7b`; the setting takes no `sk-`
+  r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{12,}",
+  r"(?<![A-Za-z0-9])(?:gsk_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{30,}|AIza[A-Za-z0-9_-]{30,}|glpat-[A-Za-z0-9_-]{16,})",
+  _PROVIDER_TOKEN_RE.pattern,
+)))
 # The forms of an API key. Some model names have one too (a version hash), so such a value of the model setting is
 # still sent to the provider and only hidden in status, health and every reply.
 # simplicity: a key in short groups that is no UUID (`AB12C-3DE4F-...`) is shown; revisit when a provider issues one.
@@ -335,16 +344,14 @@ _KEY_LIKE_RE = re.compile("|".join((
   r"(?<![A-Za-z0-9])[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}(?![A-Za-z0-9])",
   # a long unbroken run of letters and digits
   r"(?<![A-Za-z0-9])(?=[A-Za-z]*[0-9])(?=[0-9]*[A-Za-z])[A-Za-z0-9]{20,}",
-  # a common key prefix. In a reply a shorter value is a name, such as `sk-model-7b`; the setting takes no `sk-`
-  r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{12,}",
-  # prefixes of tokens that can pass the forms above
-  r"(?<![A-Za-z0-9])(?:hf_[A-Za-z0-9]{30,}|AIza[A-Za-z0-9_-]{30,}|glpat-[A-Za-z0-9_-]{16,})",
+  # tokens with a known prefix, which can pass the forms above
+  _PREFIXED_KEY_RE.pattern,
 )))
 _HIDDEN_MODEL = "(hidden)"
 _MODEL_NAME_KEYS = ("model", "model_name", "requested_model")
-# A model name in JSON inside a text. A UUID there is taken as an id of the report, not as a key.
+# A model name in JSON inside a text.
 _QUOTED_MODEL_RE = re.compile(
-  rf'"(?:{"|".join(_MODEL_NAME_KEYS)})' r'\\*"\s*:\s*\\*"(?![0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\\*")'
+  rf'"(?:{"|".join(_MODEL_NAME_KEYS)})' r'\\*"\s*:\s*\\*"'
   r'((?:[^"\\]|\\+[^"\\])+)', re.IGNORECASE)
 _JSON_STRING = r'"[^"\\]*(?:\\.[^"\\]*)*"'
 _JSON_START = rf'\A\s*(?={_JSON_STRING}\s*\Z)"|[{{\[]'  # a text that is one string, or an object or a list in it
@@ -358,8 +365,8 @@ def _shown_model(model: str) -> str:
 
 def _hide_key_like_models(reply: Any) -> List[str]:
   """
-  Apply `_shown_model` in place to every text under a model name key, at any depth. Return the hidden names, and
-  those to hide in JSON inside a text.
+  Hide in place every text with a prefixed key under a model name key, at any depth. Return those keys, and the ones
+  under such a key in JSON inside a text.
   """
   hidden = []
   pending = [(reply, False)]
@@ -369,11 +376,11 @@ def _hide_key_like_models(reply: Any) -> List[str]:
       is_name = names_model or isinstance(key, str) and key.lower() in _MODEL_NAME_KEYS
       if isinstance(value, (dict, list)):
         pending.append((value, is_name))
-      elif is_name and isinstance(value, str) and _shown_model(value) != value:
-        hidden.append(value)
+      elif is_name and isinstance(value, str) and _PREFIXED_KEY_RE.search(value):
+        hidden += _PREFIXED_KEY_RE.findall(value)
         node[key] = _HIDDEN_MODEL
       elif isinstance(value, str):
-        hidden += [name for name in _QUOTED_MODEL_RE.findall(value) if _KEY_LIKE_RE.search(name)]
+        hidden += [found for name in _QUOTED_MODEL_RE.findall(value) for found in _PREFIXED_KEY_RE.findall(name)]
   return hidden
 
 
@@ -394,8 +401,8 @@ def _secret_pattern(secret: str) -> str:
 
 def _without_secrets(reply: Any, credential: Optional[str], *models: Optional[str]) -> Any:
   """
-  The finished `reply` of an endpoint without the credential of the call and without key-like model names: `models`,
-  those asked for, and those that `reply` names. Only text and dict keys change, also in JSON inside a text.
+  The finished `reply` of an endpoint without the credential of the call, without key-like model names among `models`
+  (configured or asked for), and without prefixed keys that `reply` names as a model. Only text and dict keys change, also in JSON inside a text.
   """
   # simplicity: only 16 names, and 512 characters and 8 slashes of each, are looked for in other text, as names come
   # from outside; revisit when a provider has longer names.
