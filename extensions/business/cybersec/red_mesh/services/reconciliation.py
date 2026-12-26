@@ -175,20 +175,18 @@ def end_give_up_info(owner, job_specs, reason):
   return {**build_stop_info(owner, job_specs, reason, "system"), "progress": None, "end_gave_up": True}
 
 
-def _stored_end(job_specs):
-  """The engagement end kept on the entry of a worker whose upload failed after it, or None."""
-  return next((worker["engagement_end"] for worker in job_specs["workers"].values()
-               if isinstance(worker, dict) and worker.get("engagement_end")), None)
+# A node that ran its part and has no stored report (`_close_job`); any other error class is a failed launch.
+_REPORT_NOT_STORED = ("report_storage_failed", "report_unavailable")
 
 
-def _upload_failure_end(owner, job_specs):
-  """Why the engagement of a single-pass scan ended, when one of its uploads fails; None for any other job, for
-  one that already records why it stopped, and when no end is known."""
-  if ("stop_info" in job_specs or job_specs.get("job_type") == "model_test"
+def _upload_failure_end(owner, job_specs, error_class):
+  """Why the engagement of a single-pass scan ended, when one of its uploads fails; None for any other job or
+  error, for a job that already records why it stopped, and when no end is known."""
+  if (error_class not in _REPORT_NOT_STORED or "stop_info" in job_specs or job_specs.get("job_type") == "model_test"
       or job_specs.get("run_mode") == RUN_MODE_CONTINUOUS_MONITORING):
     return None
   from .engagement_stop import known_end  # it imports this module
-  return _stored_end(job_specs) or known_end(owner, job_specs)
+  return known_end(owner, job_specs)
 
 
 def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, stats=None):
@@ -262,10 +260,8 @@ def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, 
       worker_entry["terminal_reason"] = live.error_class
       worker_entry["error_class"] = live.error_class
       worker_entry["result"] = None
-      ended = _upload_failure_end(owner, job_specs)
-      if ended:  # not a worker error: the pass keeps what the other nodes saved
-        worker_entry["canceled"] = True
-        worker_entry["engagement_end"] = ended
+      if _upload_failure_end(owner, job_specs, live.error_class):
+        worker_entry["canceled"] = True  # not a worker error: the pass keeps what the other nodes saved
         changed_workers.append(worker_addr)
         continue
       job_specs["job_status"] = JOB_STATUS_STOPPED
@@ -288,11 +284,12 @@ def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, 
   if not changed_workers:
     return False
 
-  # Once no node is left to wait for: the time in the mark starts the bound on collecting the reports. The reason is
-  # the stored one, so an engagement read that fails now cannot leave the job open.
-  ended = _stored_end(job_specs)
-  if ended and "stop_info" not in job_specs and all(worker.get("finished") for worker in workers.values()):
-    job_specs["stop_info"] = end_give_up_info(owner, job_specs, ended)
+  # Once no node is left to wait for and one has no report: the time in the mark starts the bound on collecting the
+  # others. The reason is the stored one, so an engagement read that fails now cannot leave the job open.
+  ended = job_specs.get("engagement_end")
+  if (ended and "stop_info" not in job_specs and all(worker.get("finished") for worker in workers.values())
+      and not all(worker.get("report_cid") for worker in workers.values())):
+    job_specs["stop_info"] = end_give_up_info(owner, job_specs, ended["reason"])
 
   emit = getattr(owner, "_emit_timeline_event", None)
   if callable(emit):

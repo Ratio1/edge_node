@@ -377,8 +377,10 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
     if str(key).startswith(f"{job_id}:") and isinstance(row, dict):
       _track(row.get("report_cid"), f"live[{key}].report_cid")
       evidence_cids.update(_graybox_evidence_cids(artifacts, row.get("report_cid"), unreadable_reports))
-  for partial in (job_specs.get("stop_info") or {}).get("partial_reports") or []:  # RM-362: the archive cleared the rows
-    _track(partial.get("report_cid"), "stop_info.partial_reports")
+  stop_info = job_specs.get("stop_info") or {}
+  # RM-362: the archive cleared the rows, and names no report its pass was built without
+  for partial in [*(stop_info.get("partial_reports") or []), *(stop_info.get("missing_reports") or [])]:
+    _track(partial.get("report_cid"), "stop_info.reports")
     evidence_cids.update(_graybox_evidence_cids(artifacts, partial.get("report_cid"), unreadable_reports))
   # An archived job keeps its pass report pinned for the completed anchor; the archive stub names it only here.
   for intent in job_specs.get("anchor_intents") or []:

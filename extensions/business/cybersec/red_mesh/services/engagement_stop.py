@@ -90,7 +90,10 @@ def engagement_stop_state(owner, job_specs, *, fresh=False):
       owner.P(f"[STOP-ALL] Engagement read for job {job_specs.get('job_id')} unavailable: {type(exc).__name__}",
               color='y')
     return entry["state"] if entry is not None else None
-  state = {**state, "ended": confirmed_end(owner, ref, state["ended"])}
+  missing, ended = state["ended"] == "engagement_not_found", confirmed_end(owner, ref, state["ended"])
+  if missing and entry is not None:
+    ended = ended or entry["state"]["ended"]  # a row that is not found now does not undo an end this node saw
+  state = {**state, "ended": ended}
   if entry is not None and entry["state"]["generation"] > state["generation"]:
     # A stale row replicated after a newer one does not undo a halt this node saw.
     state = {**state, "generation": entry["state"]["generation"], "stop_all_at": entry["state"]["stop_all_at"]}
@@ -98,14 +101,30 @@ def engagement_stop_state(owner, job_specs, *, fresh=False):
   return state
 
 
+def keep_end(owner, job_specs, reason):
+  """Keep the first end seen of the job's engagement on the job record, for every later decision and a restarted
+  launcher; the caller writes the record."""
+  return job_specs.setdefault("engagement_end", {"reason": reason, "at": owner.time()})
+
+
 def known_end(owner, job_specs):
-  """Why the job's engagement ended, or None. The recent answer comes first: a fresh read that fails or misses the
-  row must not hide an end this node already saw."""
+  """Why the engagement of a single-pass scan ended, or None. The stored end comes first, then the recent answer: a
+  fresh read that fails or misses the row must not hide an end already seen. The caller writes the record."""
+  if job_specs.get("engagement_end"):
+    return job_specs["engagement_end"]["reason"]
   for fresh in (False, True):
     state = engagement_stop_state(owner, job_specs, fresh=fresh)
     if state and state["ended"]:
-      return state["ended"]
+      return keep_end(owner, job_specs, state["ended"])["reason"]
   return None
+
+
+def engagement_in_force(owner, job_specs):
+  """True only when the engagement row is read now and has not ended; a failed read or a missing row is no answer."""
+  try:
+    return owner._execution_service().engagement_stop_state(*_engagement_ref(job_specs))["ended"] is None
+  except Exception:
+    return False
 
 
 # The reasons an engagement ends (`_end_reason` in tenancy/administration.py, `contract_expired` with RM-358). A node

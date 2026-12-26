@@ -191,7 +191,9 @@ class TestStopConfirmation(unittest.TestCase):
 
     def archive(key, job):  # as `_build_job_archive`: the stub drops the workers, then the rows are cleared
       cid = self.a.add_json({"job_id": "job-1", "passes": []})
-      anchors._store_job(self.a, anchors._job(job_status="STOPPED", job_cid=cid, stop_info=job["stop_info"]))
+      reports.append(self.a.add_json({"unread": True}))  # a saved report the pass was built without
+      anchors._store_job(self.a, anchors._job(job_status="STOPPED", job_cid=cid, stop_info={
+        **job["stop_info"], "missing_reports": [{"node": self.C, "report_cid": reports[-1]}]}))
       for node in (self.A, self.C):
         JobStateRepository(self.a).delete_live_progress(f"job-1:{node}")
 
