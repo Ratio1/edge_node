@@ -1556,7 +1556,9 @@ def maybe_finalize_pass(owner):
         # the first held tick leaves one timeline entry, and the pass starts after the resume.
         # RM-358: a contract whose term has not started holds it the same way, until the start date.
         # RM-367: so does a pass whose anchor cannot be recorded, until the registry address is set.
-        if denial in ("engagement_suspended", "contract_not_yet_effective", ATTESTATION_NOT_RECORDABLE):
+        # So does a tenant row without the engagement's contract, until the newer row is restored.
+        if denial in ("engagement_suspended", "contract_not_yet_effective", "contract_unmatched",
+                      ATTESTATION_NOT_RECORDABLE, "store_unavailable"):
           ref = _current_pass_ref(job_specs)
           if _stop_scheduled(job_specs, job_status) and ref is not None:
             # A soft stop has no pass to wait for here: the stored one was the last. Its report says whether it
@@ -1574,6 +1576,8 @@ def maybe_finalize_pass(owner):
               pass_date_started=None, pass_date_completed=owner.time(), pass_window_egress_ips=[],
               pass_window_report_refs={"pass_report_cid": ref.get("report_cid")}, stop_scheduled=True,
               report_unreadable=not readable)
+            continue
+          if denial == "store_unavailable":  # an outage is not a hold: no entry, and the next tick asks again
             continue
           holds[job_id] = owner.time()
           held = len(job_specs.get("timeline") or [])
