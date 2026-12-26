@@ -831,13 +831,34 @@ class RemoteTargetSettingsTests(unittest.TestCase):
         shown = str(plugin.chat(messages=MESSAGES)) + str(plugin.status()) + str(plugin.health()) + str(plugin.logs)
 
         self.assertNotIn(pasted, shown)
-        self.assertIn("REMOTE_LLM_MODEL", plugin.status()["config"]["missing_settings"])
 
-  def test_a_long_model_name_of_short_words_is_kept_with_no_key_set(self):
-    for model in ("meta-llama/Llama-3.1-405B-Instruct-Turbo", "vendor.model-v2:20250101", "internationalization-model"):
-      with self.subTest(model=model):
-        plugin = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_KEY": "", "REMOTE_LLM_MODEL": model})
-        self.assertEqual(plugin.status()["config"]["model"], model)
+  def test_a_key_like_model_name_is_sent_but_not_shown_when_the_key_is_set(self):
+    pasted = "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
+    with _stub_llm(status=404) as server:
+      plugin = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_MODEL": pasted})
+      shown = str(plugin.chat(messages=MESSAGES)) + str(plugin.status()) + str(plugin.health()) + str(plugin.logs)
+
+    self.assertEqual(server.seen[0]["body"]["model"], pasted)
+    self.assertNotIn(pasted, shown)
+    self.assertEqual(plugin.status()["config"]["model"], "(hidden)")
+
+  def test_a_real_model_name_is_shown_and_sent_with_or_without_a_key(self):
+    for model in (
+      "gpt-4o-mini-2024-07-18", "meta-llama/Llama-3.1-405B-Instruct-Turbo", "vendor.model-v2:20250101",
+      "accounts/vendor/models/llama-v3p1-70b-instruct", "eu.vendor.model-3-5-sonnet-20241022-v2:0",
+      "ft:gpt-4o-mini-2024-07-18:org-name:run:9AbCdEfG", "internationalization-model",
+    ):
+      for key in ("", "remote-secret"):
+        with self.subTest(model=model, key=key), _stub_llm(status=404) as server:
+          plugin = _make_plugin({
+            **REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_API_KEY": key, "REMOTE_LLM_MODEL": model})
+          failed = plugin.chat(messages=MESSAGES)
+
+          self.assertEqual(plugin.status()["config"]["model"], model)
+          self.assertEqual(plugin.health()["model"], model)
+          if key:
+            self.assertEqual(failed["result"]["requested_model"], model)
+          self.assertEqual([seen["body"]["model"] for seen in server.seen], [model] if key else [])
 
 
 class LlmCallTests(unittest.TestCase):

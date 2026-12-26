@@ -696,7 +696,7 @@ class AgentHttpTests(unittest.TestCase):
   def test_a_switch_typed_in_the_wrong_case_is_named_and_not_guessed(self):
     for block, warned, enabled in (
       ({"enabled": True}, 1, False), ({"Enabled": True}, 1, False),
-      ({"ENABLED": True, "enabled": False}, 0, True), ({}, 0, False),
+      ({"ENABLED": True, "enabled": False}, 1, True), ({}, 0, False),
     ):
       with self.subTest(block=block):
         owner = _HttpOwner(card={"LLM_AGENT": block}, semaphored_keys=("llm_agent",))

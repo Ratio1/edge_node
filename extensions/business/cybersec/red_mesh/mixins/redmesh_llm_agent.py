@@ -55,6 +55,7 @@ REMOTE_REPORT_CALLS = 2  # the report and one correction
 
 _NON_RETRYABLE_HTTP_STATUSES = {400, 401, 403, 404, 409, 410, 413, 422}
 _NON_RETRYABLE_PROVIDER_STATUSES = _NON_RETRYABLE_HTTP_STATUSES
+_RETRYABLE_REMOTE_4XX = {408, 409, 425, 429}  # every other 4xx of the remote provider is permanent
 
 # What the agent says a failed call used. An agent without these fields is still understood.
 _CALL_FIELDS = (("provider", "provider", ""), ("requested_model", "model", ""), ("timeout_seconds", "timeout", " s"))
@@ -106,9 +107,9 @@ class _RedMeshLlmAgentMixin(object):
       problems.append(
         "SEMAPHORED_KEYS is not set, so AI analysis will fail. Set it to the semaphore of the LLM agent plugin.")
     block = card.get("LLM_AGENT")
-    if isinstance(block, dict) and "ENABLED" not in block:
+    if isinstance(block, dict):
       for key in block:
-        if str(key).upper() == "ENABLED":  # a case variant of the switch, so its text is safe to log
+        if key != "ENABLED" and str(key).upper() == "ENABLED":  # a case variant of the switch: safe to log
           problems.append(f'LLM_AGENT key "{key}" is not read: the key is "ENABLED" in capitals.')
     warned = self.__dict__.setdefault("_warned_llm_problems", set())
     for problem in problems:
@@ -278,7 +279,8 @@ class _RedMeshLlmAgentMixin(object):
 
         # A request the remote provider refuses as such (a wrong model or path) is refused again: name its status.
         upstream = final.get("upstream_status")
-        if final.get("detail") == REMOTE_PROVIDER_STATUS and upstream in _NON_RETRYABLE_PROVIDER_STATUSES:
+        if final.get("detail") == REMOTE_PROVIDER_STATUS and isinstance(upstream, int) \
+            and 400 <= upstream < 500 and upstream not in _RETRYABLE_REMOTE_4XX:
           return {
             "error": REMOTE_PROVIDER_STATUS, "detail": f"The remote LLM provider returned status {upstream}",
             "status": "provider_request_error", "upstream_status": upstream, "provider_status": upstream, **used,

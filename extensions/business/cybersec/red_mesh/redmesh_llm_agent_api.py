@@ -318,8 +318,14 @@ def _get_analysis_prompts(scan_type: str) -> dict:
 ANALYSIS_PROMPTS = _NETWORK_PROMPTS
 
 
-# API keys are long unbroken runs of letters and digits; model names are short words joined by punctuation.
+# API keys are long unbroken runs of letters and digits. So are some model names (a version hash), so such a value
+# of the model setting is still sent to the provider and only hidden in status, health and failure replies.
 _UNBROKEN_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(?=[A-Za-z]*[0-9])(?=[0-9]*[A-Za-z])[A-Za-z0-9]{20,}")
+
+
+def _shown_model(model: Optional[str]) -> Optional[str]:
+  """The remote model id as it may be shown: a value that can be a pasted key is not."""
+  return "(hidden)" if model and _UNBROKEN_TOKEN_RE.search(model) else model
 
 
 class _ReplyTooLargeError(requests.exceptions.RequestException):
@@ -529,10 +535,8 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       api_key = self._remote_api_key()
       # The model name is shown, logged and sent. No word of a model name starts with `sk-`, as a key does, and a
       # key of the third-party API is also known by its form where it was pasted onto a name. An invisible character
-      # would hide a key from these forms, so only printable ASCII passes. With the key field empty, the key may
-      # have been pasted here instead, whatever its form: a long run of letters and digits is then not used either.
+      # would hide a key from these forms, so only printable ASCII passes.
       if re.search(r"(?<![A-Za-z0-9])sk-|sk-[0-9a-f]{32}", card_model) or api_key and api_key in card_model \
-          or not api_key and _UNBROKEN_TOKEN_RE.search(card_model) \
           or not (card_model.isascii() and card_model.isprintable()):
         self._warn_once("REMOTE_LLM_MODEL holds an API key or a character that is not printable ASCII. It is not used.")
         card_model = ""
@@ -1148,7 +1152,8 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       return {**reply, "timeout_seconds": used["timeout_seconds"]}
     # The configuration can change before the caller reads it, so a failure names what this call used.
     if payload.get("model"):
-      used["requested_model"] = payload["model"]
+      remote = settings["provider"] == "remote"
+      used["requested_model"] = _shown_model(payload["model"]) if remote else payload["model"]
     if "upstream_status" in reply:
       used["upstream_status"] = reply["upstream_status"]
     if isinstance(reply["error"], dict):
@@ -1231,7 +1236,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         **base,
         "remote_provider": REMOTE_PROVIDER,
         "api_key_configured": self._remote_api_key() is not None,
-        "model": settings["model"],
+        "model": _shown_model(settings["model"]),
         "api_url": self._remote_api_url(),
         "missing_settings": settings["missing_settings"],
       }
@@ -1299,6 +1304,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       },
       "config": {
         **settings,
+        "model": _shown_model(settings["model"]) if is_remote else settings["model"],
         "remote_provider": REMOTE_PROVIDER if is_remote else None,
         "api_url": self._remote_api_url() if is_remote else self._local_llm_base_url(),
         "default_temperature": DEFAULT_TEMPERATURE,
