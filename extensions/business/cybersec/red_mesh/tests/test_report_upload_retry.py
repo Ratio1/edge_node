@@ -379,3 +379,64 @@ class TestAResultOfADeletedJobIsDropped(unittest.TestCase):
     mesh.node_tick(100)
     self.assert_nothing_left(mesh, stored)
     self.assertEqual(mesh.store.uploads, 0)
+
+
+class TestAnEndThatOnlyTheWorkerSaw(unittest.TestCase):
+  """The report of `node-b`, which would say why it was cut short, is never stored. Its row says it instead."""
+
+  def failed(self, *, launcher, claim="engagement_revoked"):
+    mesh = Mesh(claim=claim)
+    mesh.launcher.ended = launcher
+    mesh.store.down = True
+    mesh.run(100, 395)
+    self.assertEqual(mesh.job["job_status"], "RUNNING")
+    mesh.node_tick(400)
+    mesh.store.down = False
+    mesh.launcher_tick(400)
+    return mesh
+
+  def outcome(self, mesh):
+    return mesh.job["job_status"], mesh.job["stop_info"]["reason"], len(mesh.job["pass_reports"])
+
+  def test_a_launcher_that_cannot_read_the_engagement_takes_the_reason_and_keeps_the_other_report(self):
+    mesh = self.failed(launcher="unreadable")
+    self.assertEqual(mesh.row["engagement_halt"], "engagement_revoked")
+    self.assertEqual(self.outcome(mesh), ("STOPPED", "engagement_revoked", 1))
+    self.assertEqual((mesh.pass_nodes(), mesh.job["stop_info"]["missing_reports"]),
+                     ({"node-a"}, [{"node": ME, "report_cid": None}]))
+
+  def test_a_reason_the_launcher_reads_as_wrong_is_a_worker_error(self):
+    self.assertEqual(self.outcome(self.failed(launcher=None)), ("STOPPED", "worker_error", 1))
+
+  def test_a_wrong_reason_does_not_stop_the_nodes_that_still_run(self):
+    mesh = Mesh(claim="engagement_revoked")
+    mesh.job["workers"]["node-c"] = {"start_port": 445, "end_port": 445, "finished": False}
+    mesh.store.down = True
+    mesh.run(100, 400)
+    mesh.store.down = False
+    mesh.run(405, 1500, step=60)
+    self.assertEqual((mesh.job["job_status"], mesh.job["workers"][ME]["finished"]), ("RUNNING", True))
+    self.assertNotIn("engagement_end", mesh.job)
+
+  def test_an_end_the_launcher_sees_before_the_pass_is_over_is_the_reason(self):
+    mesh = Mesh(claim="engagement_revoked")
+    mesh.job["workers"]["node-c"] = {"start_port": 445, "end_port": 445, "finished": False}
+    mesh.store.down = True
+    mesh.run(100, 400)
+    mesh.store.down, mesh.launcher.ended, mesh.launcher.reason = False, "engagement_revoked", "engagement_revoked"
+    mesh.live["job-1:node-c"] = {"job_id": "job-1", "worker_addr": "node-c", "pass_nr": 1, "finished": True,
+                                 "canceled": True, "report_cid": "worker-report"}
+    mesh.run(405, 480)
+    self.assertEqual(self.outcome(mesh), ("STOPPED", "engagement_revoked", 1))
+
+  def test_a_real_worker_error_stays_one(self):
+    # no reason, one that is no engagement end, and a node that never ran its part
+    for error, reason in (("report_storage_failed", None), ("report_storage_failed", "operator"),
+                          ("report_storage_failed", "made_up"), ("launch_failed", "engagement_revoked")):
+      with self.subTest(error=error, reason=reason):
+        mesh = Mesh()
+        mesh.launcher.ended = "unreadable"
+        mesh.live[f"job-1:{ME}"] = {"job_id": "job-1", "worker_addr": ME, "pass_nr": 1, "finished": True,
+                                    "error_class": error, "engagement_halt": reason}
+        mesh.launcher_tick(100)
+        self.assertEqual(self.outcome(mesh), ("STOPPED", "worker_error", 0))

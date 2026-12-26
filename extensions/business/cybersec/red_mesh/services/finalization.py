@@ -47,7 +47,7 @@ from .event_hooks import (
 )
 from .llm_structured import FINAL_LLM_CODES
 from .misp_auto_push import enqueue_misp_auto_push, poll_misp_auto_push
-from .reconciliation import build_stop_info, excused_end, missing_reports, pending_uploads
+from .reconciliation import build_stop_info, claimed_end, excused_end, missing_reports, pending_uploads
 from .rulebook_assessment import ensure_rulebook_assessment
 from .scan_strategy import coerce_scan_type, get_scan_strategy
 from .state_machine import is_intermediate_job_status, is_terminal_job_status, set_job_status
@@ -1172,7 +1172,7 @@ def maybe_finalize_pass(owner):
         unread = [node for node in left_out if workers[node].get("report_cid")]
         waiting = bool(unread) and now - collecting["since"] < REPORT_READ_RETRY_SECONDS
         halted = (_pass_abort_state({}, node_reports) or {}).get("engagement_halt")
-        cut = known_end(owner, job_specs) or halted or "worker_error"
+        cut = known_end(owner, job_specs) or claimed_end(owner, job_specs) or halted or "worker_error"
         collecting.pop("retry_at", None)
         collecting.update({"retry_at": now + REPORT_READ_RETRY_INTERVAL_SECONDS} if waiting else {"reason": cut})
         if unread:
