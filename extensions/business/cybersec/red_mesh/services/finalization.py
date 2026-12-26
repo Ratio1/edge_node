@@ -1524,6 +1524,8 @@ def maybe_finalize_pass(owner):
           llm_failure_reason = "job_secrets_unavailable"
         else:
           set_job_status(job_specs, JOB_STATUS_ANALYZING)
+          # Every report was read: the tries before that do not count when the engagement ends during the analysis.
+          job_specs["collecting"] = {"since": owner.time(), "tries": 0}
           job_specs = _write_job_record(owner, job_key, job_specs, context="finalize_analyzing")
           if job_specs is None:  # refused: the job was purged meanwhile
             continue
