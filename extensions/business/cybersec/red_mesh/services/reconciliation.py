@@ -20,10 +20,12 @@ DEFAULT_DISTRIBUTED_JOB_RECONCILIATION_CONFIG = {
   "LIVE_HSYNC_FALLBACK_DEFAULT_PEERS": True,
 }
 
-# When a node tries again to store a report, in seconds after the first failure. The last try comes after the launcher's
-# wait for an unreadable report (`REPORT_READ_RETRY_SECONDS`), so an outage that one survives does not lose the upload.
+# When a node tries again to store a report, in seconds after its first try began; a try that takes longer delays the
+# next one. The last try comes after the launcher's wait for an unreadable report (`REPORT_READ_RETRY_SECONDS`), so an
+# outage that one survives does not lose the upload.
 REPORT_UPLOAD_RETRY_AT = (15, 45, 105, 195, 300)
-# How long both sides wait for such a report at most: the last try plus the time it may take. Then it is a failed upload.
+# How long both sides wait for such a report at most, each on its own clock: the last try plus the time it may take.
+# Then it is a failed upload.
 REPORT_UPLOAD_WAIT_SECONDS = 420
 
 
@@ -175,13 +177,24 @@ def _stats_inc_once(stats, key, identity):
   _stats_inc(stats, key)
 
 
-def _upload_wait(live, now):
-  """Seconds since a node that finished began to retry its upload; None when it retries none. A clock ahead of this
-  one counts as a wait too, so no value holds the job for ever."""
-  since = _safe_float(live.upload_pending_since)
-  if since is None or now is None or not live.finished or live.report_cid or live.error_class:
+def _upload_wait(owner, node, live, now):
+  """`(waited, silent)` for a node that finished and still tries to store its report: the seconds since this launcher
+  first saw that, and since the row last changed. None when it tries none. Both are on this launcher's clock, as the
+  clock of the node can be minutes off.
+
+  simplicity: in memory only, so a launcher that restarts begins both again; a node that lives gives up by itself.
+  Revisit when launchers restart so often that a job of a dead node does not end."""
+  seen = vars(owner).setdefault("_upload_waits", {})
+  key = (live.job_id, node, live.pass_nr, live.assignment_revision_seen)
+  if (now is None or not live.finished or live.report_cid or live.error_class
+      or _safe_float(live.upload_pending_since) is None):
+    seen.pop(key, None)
     return None
-  return abs(now - since)
+  first, sign, changed = seen.get(key, (now, None, now))
+  if live.last_seen_at != sign:
+    changed = now
+  seen[key] = (first, live.last_seen_at, changed)
+  return now - first, now - changed
 
 
 def pending_uploads(owner, job_specs, live_payloads, now=None):
@@ -194,8 +207,8 @@ def pending_uploads(owner, job_specs, live_payloads, now=None):
     live, _ = _matched_live_progress(
       job_specs.get("job_id"), node, _safe_int(job_specs.get("job_pass", 1), 1),
       _safe_int((entry or {}).get("assignment_revision", 1), 1), live_payloads)
-    wait = _upload_wait(live, now) if live is not None else None
-    if wait is not None and wait < REPORT_UPLOAD_WAIT_SECONDS and abs(now - _safe_float(live.last_seen_at, 0)) <= silent_after:
+    wait = _upload_wait(owner, node, live, now) if live is not None else None
+    if wait and wait[0] < REPORT_UPLOAD_WAIT_SECONDS and wait[1] <= silent_after:
       nodes.append(node)
   return nodes
 
@@ -315,7 +328,7 @@ def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, 
     if not live.finished:
       continue
     if not live.report_cid:
-      overdue = (_upload_wait(live, now) or 0) >= REPORT_UPLOAD_WAIT_SECONDS
+      overdue = (_upload_wait(owner, worker_addr, live, now) or (0,))[0] >= REPORT_UPLOAD_WAIT_SECONDS
       error_class = live.error_class or ("report_storage_failed" if overdue else None)
       if not error_class or uploading:  # an error ends the job: not before the other uploads are settled
         _stats_inc_once(stats, "ignored_no_report_cid", (job_id, worker_addr))
