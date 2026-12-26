@@ -14,7 +14,7 @@ from unittest.mock import patch
 from extensions.business.cybersec.red_mesh.models import CStoreJobRunning
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.services import finalization
-from extensions.business.cybersec.red_mesh.services.engagement_stop import engagement_stop_state
+from extensions.business.cybersec.red_mesh.services.engagement_stop import engagement_stop_state, stop_confirmation
 from extensions.business.cybersec.red_mesh.services.finalization import maybe_finalize_pass
 from extensions.business.cybersec.red_mesh.services.reconciliation import reconcile_workers_from_live
 from extensions.business.cybersec.red_mesh.tenancy.administration import TenantStoreError
@@ -297,12 +297,13 @@ class TestSinglePassJobStopsWhenTheEngagementEnds(unittest.TestCase):
     owner.job["workers"]["node-a"]["canceled"] = True
     return owner
 
-  def test_a_halted_pass_ends_stopped_with_the_reason_and_keeps_the_partial_result(self):
+  def test_a_halted_pass_ends_stopped_with_the_reason_keeps_the_partial_result_and_is_not_analyzed(self):
     for reason in ("engagement_revoked", "engagement_expired", "contract_archived"):
       with self.subTest(reason=reason):
         owner = self.halted(reason)
+        owner.current_allowed = True
         maybe_finalize_pass(owner)
-        self.assertEqual(owner.job["job_status"], "STOPPED")
+        self.assertEqual((owner.job["job_status"], owner.executor.submissions), ("STOPPED", []))
         self.assertEqual((owner.job["stop_info"]["reason"], owner.job["stop_info"]["actor"],
                           owner.job["stop_info"]["progress"]), (reason, "system", None))
         [ref] = owner.job["pass_reports"]
@@ -335,12 +336,6 @@ class TestSinglePassJobStopsWhenTheEngagementEnds(unittest.TestCase):
         self.assertEqual([event for event, _ in owner.audit], [audit])
         report = owner.r1fs.values[owner.job["pass_reports"][0]["report_cid"]]
         self.assertEqual(report["abort_reason_class"], "stopped")
-
-  def test_a_halted_pass_sends_nothing_to_the_analysis_provider(self):
-    owner = self.halted("engagement_revoked")
-    owner.current_allowed = True
-    maybe_finalize_pass(owner)
-    self.assertEqual((owner.executor.submissions, owner.job["job_status"]), ([], "STOPPED"))
 
   def test_a_halted_pass_is_anchored_as_stopped_not_completed(self):
     owner = self.halted("engagement_revoked")
@@ -432,8 +427,11 @@ class TestSinglePassJobStopsWhenTheEngagementEnds(unittest.TestCase):
       self.assertEqual((owner.job["job_status"], owner.job["pass_reports"]), ("RUNNING", []))
     owner.now = 460
     maybe_finalize_pass(owner)
-    self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"],
-                      owner.job["stop_info"]["unconfirmed_nodes"]), ("STOPPED", "engagement_revoked", ["node-b"]))
+    self.assertEqual((owner.job["job_status"], owner.archives), ("STOPPED", []))
+    owner.now = 520  # node-b had this long to confirm the stop
+    maybe_finalize_pass(owner)
+    self.assertEqual((owner.job["stop_info"]["reason"], owner.job["stop_info"]["unconfirmed_nodes"]),
+                     ("engagement_revoked", ["node-b"]))
     [ref] = owner.job["pass_reports"]
     report = owner.r1fs.values[ref["report_cid"]]
     self.assertEqual(report["abort_reason"], "run cut short (engagement_revoked)")
@@ -474,8 +472,9 @@ class TestAGivenUpNodeNeverLeavesTheJobOpen(unittest.TestCase):
     maybe_finalize_pass(owner)
 
   def assert_stopped_once(self, owner, *, reports):
-    self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"],
-                      owner.job["stop_info"]["unconfirmed_nodes"]), ("STOPPED", "engagement_revoked", ["node-b"]))
+    self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"]), ("STOPPED", "engagement_revoked"))
+    self.tick(owner, owner.now + 60)  # node-b still has this long to confirm the stop
+    self.assertEqual(stop_confirmation(owner.job, {}, owner.now)["stop_unconfirmed_nodes"], ["node-b"])
     self.assertIn({"node": "node-b", "report_cid": None}, owner.job["stop_info"]["missing_reports"])
     self.assertEqual(len(owner.job["pass_reports"]), reports)
     self.tick(owner, owner.now + 60)

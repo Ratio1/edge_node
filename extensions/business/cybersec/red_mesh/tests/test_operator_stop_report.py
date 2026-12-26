@@ -280,5 +280,44 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
     self.assertIsNone(owner.job)
 
 
+class TestASystemStopWaitsForItsNodesBeforeTheArchive(unittest.TestCase):
+
+  def given_up(self):
+    """The engagement ended and the grace gave up on node-b, which is only slow."""
+    owner = StoppedOwner()
+    owner.reason = "engagement_revoked"
+    owner.r1fs.values["report-node-a"]["engagement_halt"] = "engagement_revoked"
+    owner.save("node-a")
+    for now in (1000, 1300):
+      owner.tick(now)
+    self.assertEqual((owner.job["job_status"], owner.job.get("job_cid")), ("STOPPED", None))
+    return owner
+
+  def test_a_node_that_answers_within_the_limit_is_confirmed_and_its_late_report_is_kept(self):
+    owner = self.given_up()
+    owner.save("node-b")
+    owner.tick(1310)
+    self.assertEqual(owner.archive["stop_info"]["unconfirmed_nodes"], [])
+    self.assertIn({"report_cid": "report-node-b"}, owner.archive["stop_info"]["partial_reports"])
+    self.assertEqual((len(owner.archives), owner.live), (1, {}))
+
+  def test_a_silent_node_is_named_in_the_archive_after_the_limit(self):
+    owner = self.given_up()
+    owner.tick(1359)
+    self.assertNotIn("job_cid", owner.job)
+    owner.tick(1360)
+    self.assertEqual(owner.archive["stop_info"]["unconfirmed_nodes"], ["node-b"])
+    self.assertEqual([event["type"] for event in owner.archive["timeline"]].count("stopped"), 1)
+
+  def test_a_failed_archive_keeps_the_rows_that_name_a_report(self):
+    owner = StoppedOwner()
+    for node in PORTS:
+      owner.r1fs.values[f"report-{node}"]["engagement_halt"] = "engagement_revoked"
+      owner.save(node)
+    owner._build_job_archive = lambda *args: None
+    owner.tick(1000)
+    self.assertEqual((owner.job["job_status"], set(owner.live)), ("STOPPED", {"job-1:node-a", "job-1:node-b"}))
+
+
 if __name__ == "__main__":
   unittest.main()

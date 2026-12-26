@@ -489,16 +489,10 @@ def _stop_settled(owner, job_key, job_specs):
   return _write_job_record(owner, job_key, job_specs, context="stop_confirmation") is not None
 
 
-def _unconfirmed_nodes(owner, job_specs):
-  """RM-362: the nodes that have not confirmed the stop of this STOPPED job. Its pass finalized, so it is archived
-  on this tick and the list is taken now, without the wait of `_stop_settled`."""
-  live_rows = _job_repo(owner).list_live_progress() or {}
-  return stop_confirmation(job_specs, live_rows, float("inf"))["stop_unconfirmed_nodes"]
-
-
 def _archive_stopped(owner, job_key, job_specs):
-  """Archive a job that ended STOPPED, once its nodes confirmed. Until then the terminal branch of
-  `maybe_finalize_pass` retries it."""
+  """Archive a job that ended STOPPED, once its nodes confirmed or the limit passed. Until then the terminal branch of
+  `maybe_finalize_pass` retries it. The build clears the `:live` rows once the archive is stored, and not before: a
+  row may hold the only CID of a late report."""
   if _stop_settled(owner, job_key, job_specs):
     owner._build_job_archive(job_key, job_specs)
 
@@ -951,7 +945,6 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     if report_unreadable:
       _name_unavailable_pass(job_specs, workers)
     set_job_status(job_specs, JOB_STATUS_STOPPED)
-    job_specs["stop_info"]["unconfirmed_nodes"] = _unconfirmed_nodes(owner, job_specs)
     engagement_id = (job_specs.get("execution_binding") or {}).get("engagement_id")
     if engagement_ended:
       owner._emit_timeline_event(
@@ -978,9 +971,8 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
       "job_id": job_id, "engagement_id": engagement_id, "reason": halted, "pass_nr": job_pass})
     if report_unreadable:  # nothing to archive: the record keeps the worker reports, as a hard stop does
       return
-    owner._build_job_archive(job_key, job_specs)
+    _archive_stopped(owner, job_key, job_specs)
     enqueue_misp_auto_push(owner, job_specs, job_pass)
-    owner._clear_live_progress(job_id, list(workers.keys()))
     return
 
   if run_mode == RUN_MODE_SINGLEPASS or stop_scheduled or job_pass >= MAX_CONTINUOUS_PASSES:
@@ -1004,7 +996,6 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     if abort_state or report_unreadable:  # an aborted pass, empty or partial, did not finish: no 100%
       job_specs["stop_info"]["progress"] = None
     set_job_status(job_specs, JOB_STATUS_STOPPED)
-    job_specs["stop_info"]["unconfirmed_nodes"] = _unconfirmed_nodes(owner, job_specs)
     owner._emit_timeline_event(job_specs, "scan_completed", f"Scan completed (pass {job_pass})", **partial_meta)
     emit_lifecycle_event(
       owner,
@@ -1023,9 +1014,8 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     # End state first: a failed archive build leaves it, not FINALIZING, so the terminal archive
     # retry takes over and this tail (and its stop events) does not run again (I-268).
     _write_job_record(owner, job_key, job_specs, context="finalize_terminal")
-    owner._build_job_archive(job_key, job_specs)
+    _archive_stopped(owner, job_key, job_specs)
     enqueue_misp_auto_push(owner, job_specs, job_pass)
-    owner._clear_live_progress(job_id, list(workers.keys()))
     return
 
   if job_pass >= MAX_CONTINUOUS_PASSES:
@@ -1033,7 +1023,6 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     if abort_state:  # an aborted pass, empty or partial, did not finish: no 100%
       job_specs["stop_info"]["progress"] = None
     set_job_status(job_specs, JOB_STATUS_STOPPED)
-    job_specs["stop_info"]["unconfirmed_nodes"] = _unconfirmed_nodes(owner, job_specs)
     owner._emit_timeline_event(job_specs, "scan_completed", f"Scan completed (pass {job_pass})", **partial_meta)
     emit_lifecycle_event(
       owner,
@@ -1066,9 +1055,8 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     # End state first: a failed archive build leaves it, not FINALIZING, so the terminal archive
     # retry takes over and this tail (and its stop events) does not run again (I-268).
     _write_job_record(owner, job_key, job_specs, context="finalize_terminal")
-    owner._build_job_archive(job_key, job_specs)
+    _archive_stopped(owner, job_key, job_specs)
     enqueue_misp_auto_push(owner, job_specs, job_pass)
-    owner._clear_live_progress(job_id, list(workers.keys()))
     return
 
   set_job_status(job_specs, JOB_STATUS_RUNNING)
