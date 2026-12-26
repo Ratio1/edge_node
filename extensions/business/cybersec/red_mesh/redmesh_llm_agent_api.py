@@ -53,8 +53,10 @@ import re
 import requests
 
 from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from functools import wraps
-from threading import Thread
+from socket import SHUT_RDWR
+from threading import Lock, Thread
 from time import monotonic
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
@@ -91,6 +93,7 @@ FRONT_REQUEST_TIMEOUT_SECONDS = 960
 CONNECT_TIMEOUT_SECONDS = 10
 # A completion is a few hundred kB at most.
 MAX_REPLY_BYTES = 16 * 1024 * 1024
+HEALTH_TIMEOUT_SECONDS = 5
 
 LOCAL_COMPLETION_PATH = "/create_chat_completion"
 LOCAL_API_TOKEN_ENV = "LLM_API_TOKEN"
@@ -332,9 +335,59 @@ class _ReplyTooLargeError(requests.exceptions.RequestException):
   """A model API sent more than MAX_REPLY_BYTES."""
 
 
-def _http_session(provider: str) -> requests.Session:
+class _CallConnections:
+  """The connections of one model call. `end` closes them from outside, wherever the reader stands: in the TLS
+  handshake, the headers, the body or its trailers."""
+
+  def __init__(self):
+    self._lock = Lock()
+    self._held = []
+    self._ended = False
+
+  def hold(self, sock):
+    # A duplicate stays valid whoever closes the original, and shutting it down ends the connection of both.
+    with self._lock:
+      self._held.append(sock.dup())
+    if self._ended:
+      self.end()
+    return sock
+
+  def end(self):
+    with self._lock:
+      self._ended = True
+      held, self._held = self._held, []
+    for sock in held:
+      try:
+        sock.shutdown(SHUT_RDWR)
+      except OSError:
+        pass  # already closed by the other side
+      sock.close()
+
+
+class _HeldAdapter(requests.adapters.HTTPAdapter):
+  """Register each connection it opens, direct or through a proxy, in `connections`."""
+
+  def __init__(self, connections: _CallConnections):
+    super().__init__()
+    self._connections = connections
+
+  def get_connection_with_tls_context(self, *args, **kwargs):
+    pool = super().get_connection_with_tls_context(*args, **kwargs)
+    connections = self._connections
+
+    class HeldConnection(pool.ConnectionCls):
+      def _new_conn(self):
+        return connections.hold(super()._new_conn())
+
+    pool.ConnectionCls = HeldConnection
+    return pool
+
+
+def _http_session(provider: str, connections: _CallConnections) -> requests.Session:
   """Return a session that sends scan data and credentials to the configured address only."""
   session = requests.Session()
+  for scheme in ("http://", "https://"):
+    session.mount(scheme, _HeldAdapter(connections))
   # The local address is the LAN address of this node, which NO_PROXY rarely lists.
   session.trust_env = provider == "remote"
   # No request follows a redirect. With `allow_redirects=False`, `requests` would still read
@@ -347,29 +400,57 @@ def _send_model_request(
     provider: str,
     url: str,
     headers: Dict[str, str],
-    payload: Dict,
+    payload: Optional[Dict],
     limit_seconds: int,
-    deadline: float,
+    connections: _CallConnections,
 ) -> Tuple[int, bytes]:
-  """Send one model request and return the HTTP status and the body."""
+  """Send one request to a model API, a GET when `payload` is None, and return the HTTP status and the body."""
   timeout = (min(CONNECT_TIMEOUT_SECONDS, limit_seconds), limit_seconds)
-  with _http_session(provider) as session, \
-       session.post(url, headers=headers, json=payload, timeout=timeout, stream=True) as response:
+  options = {"headers": headers, "timeout": timeout, "stream": True}
+  with _http_session(provider, connections) as session, \
+       (session.get(url, **options) if payload is None else session.post(url, json=payload, **options)) as response:
     body = bytearray()
-    # `read1` returns what has arrived, so a slow body cannot hide the deadline.
     try:
+      # `urllib3` from 2.6 decodes no more than the asked size in one read, so the cap holds for any encoding.
       while chunk := response.raw.read1(65536, decode_content=True):
         body += chunk
         if len(body) > MAX_REPLY_BYTES:
           raise _ReplyTooLargeError()
-        if monotonic() >= deadline:
-          raise requests.exceptions.Timeout()
     except (requests.exceptions.RequestException, HTTPError):
       # A 504 is a timeout whatever its body holds. A cut body can end inside a number.
       if response.status_code != 504:
         raise
       body.clear()
     return response.status_code, bytes(body)
+
+
+def _reply_within(
+    provider: str,
+    url: str,
+    headers: Dict[str, str],
+    payload: Optional[Dict],
+    limit_seconds: int,
+    deadline: float,
+) -> Tuple[int, bytes]:
+  """`_send_model_request`, ended at `deadline` whatever the server sends."""
+  reply = Future()
+  connections = _CallConnections()
+
+  def send():
+    try:
+      reply.set_result(_send_model_request(provider, url, headers, payload, limit_seconds, connections))
+    except Exception as exc:
+      reply.set_exception(exc)
+
+  # The timeout of `requests` restarts with each received byte, so the call runs in a thread
+  # and this one waits for it until the deadline, then closes its connections.
+  # simplicity: a thread that is still looking up the name or connecting then ends with that step,
+  # after `CONNECT_TIMEOUT_SECONDS` per address. Revisit when a provider name resolves slowly.
+  Thread(target=send, name="redmesh-llm-call", daemon=True).start()
+  try:
+    return reply.result(timeout=max(0, deadline - monotonic()))
+  finally:
+    connections.end()
 
 
 def _checks_provider_in_extras(endpoint):
@@ -992,22 +1073,8 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     if provider == "remote":
       source["remote_provider"] = REMOTE_PROVIDER
     deadline = monotonic() + limit_seconds
-    reply = Future()
-
-    def send():
-      try:
-        reply.set_result(_send_model_request(provider, url, headers, payload, limit_seconds, deadline))
-      except Exception as exc:
-        reply.set_exception(exc)
-
-    # The timeout of `requests` restarts with each received byte, so the call runs in a thread
-    # and this one waits for it until the deadline.
-    # simplicity: a thread left behind ends with the next byte of the body, or after one more
-    # limit without any; response headers sent byte by byte can hold it longer. Revisit when a
-    # provider does that.
-    Thread(target=send, name="redmesh-llm-call", daemon=True).start()
     try:
-      status_code, content = reply.result(timeout=max(0, deadline - monotonic()))
+      status_code, content = _reply_within(provider, url, headers, payload, limit_seconds, deadline)
     except Exception as e:
       if monotonic() >= deadline:
         return None, None, self._timeout_error(
@@ -1257,27 +1324,28 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       }
 
     try:
-      with _http_session("local") as session:
-        response = session.get(local_base_url + "/health", headers=self._local_headers(), timeout=5)
-      local_status["provider_status"] = response.status_code
-      local_status["available"] = response.status_code == 200
-      if response.status_code == 200:
-        try:
-          local_status["local_llm_health"] = self._sanitize_local_health(response.json())
-        except Exception:
-          local_status["local_llm_health"] = {"status": "non_json_health"}
-      else:
-        local_status["status"] = LLM_API_STATUS_ERROR
-        local_status["error"] = "local_llm_api_returned_status"
-        local_status["upstream_status"] = response.status_code
-        local_status["detail"] = f"Local LLM API returned status {response.status_code}"
-      return local_status
-    except requests.exceptions.RequestException as exc:
+      status_code, content = _reply_within(
+        "local", local_base_url + "/health", self._local_headers(), None, HEALTH_TIMEOUT_SECONDS,
+        monotonic() + HEALTH_TIMEOUT_SECONDS)
+    except (requests.exceptions.RequestException, HTTPError, FutureTimeoutError) as exc:
       return {
         **local_status,
         "status": LLM_API_STATUS_ERROR,
-        "error": "llm_request_failed", "detail": str(exc),
+        "error": "llm_request_failed", "detail": str(exc) or type(exc).__name__,
       }
+    local_status["provider_status"] = status_code
+    local_status["available"] = status_code == 200
+    if status_code == 200:
+      try:
+        local_status["local_llm_health"] = self._sanitize_local_health(json.loads(content))
+      except Exception:
+        local_status["local_llm_health"] = {"status": "non_json_health"}
+    else:
+      local_status["status"] = LLM_API_STATUS_ERROR
+      local_status["error"] = "local_llm_api_returned_status"
+      local_status["upstream_status"] = status_code
+      local_status["detail"] = f"Local LLM API returned status {status_code}"
+    return local_status
 
   @BasePlugin.endpoint(method="GET")
   def status(self) -> Dict:

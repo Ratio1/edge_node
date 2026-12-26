@@ -1,3 +1,4 @@
+import gzip
 import inspect
 import io
 import json
@@ -6,12 +7,14 @@ import socket
 import threading
 import time
 import unittest
+import zlib
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import requests
+import urllib3
 
 from .conftest import mock_plugin_modules
 
@@ -36,6 +39,7 @@ class _Response:
     self.status_code = status_code
     self._payload = payload or {}
     self.text = text
+    self.headers = {}
     body = io.BytesIO(json.dumps(self._payload).encode("utf-8"))
     self.raw = SimpleNamespace(read1=lambda amount, decode_content=None: body.read(amount))
 
@@ -91,15 +95,29 @@ def _call_as_the_http_front(plugin, name, **body):
   return endpoint(*[body.get(param.name, param.default) for param in declared], **body.get("extras", {}))
 
 
+# Replies that never end: what is sent first, what is then repeated, and the pause between two sends.
+_GZIP_HEADER = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03"
+_EMPTY_BLOCK = b"\x00\x00\x00\xff\xff"  # a deflate block that decodes to nothing
+_ENDLESS = {
+  "endless": (b"", b"a" * 65536, 0),
+  "endless_empty_gzip": (_GZIP_HEADER, _EMPTY_BLOCK * 4096, 0),
+  "endless_slow_gzip": (_GZIP_HEADER, _EMPTY_BLOCK, 0.1),
+  # `http.client` gives up after 100 lines, which the pause puts far past the time a test allows
+  "endless_trailers": (b"", b"X-Trailer: 1\r\n", 0.5),
+  "endless_headers": (b"", b"X-Header: 1\r\n", 0.5),
+}
+
+
 @contextmanager
-def _stub_llm(status=200, payload=None, delay=0, mode="late", raw=None, location=None):
+def _stub_llm(status=200, payload=None, delay=0, mode="late", raw=None, location=None, encoding=None):
   """
   A local HTTP server in place of a model API. It yields the server; `server.seen` lists the requests.
 
   Modes: `late` replies after `delay` seconds. `keep_alive` sends a blank line every 0.2 s until
   then. `drip` sends the reply one byte per 0.5 s. `stall` and `stall_chunked` send the headers
   and no complete body until then, and `late_stall` sends those headers after 2.5 s. `cut` closes
-  the connection before the end of the declared body.
+  the connection before the end of the declared body. The modes of `_ENDLESS` send headers, a chunked
+  body or its trailers until the client closes; the gzip ones declare that encoding.
   """
   class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -123,6 +141,11 @@ def _stub_llm(status=200, payload=None, delay=0, mode="late", raw=None, location
         self.send_response(status)
         if location:
           self.send_header("Location", location)
+        if encoding:
+          self.send_header("Content-Encoding", encoding)
+        if mode in _ENDLESS:
+          self._send_endlessly(*_ENDLESS[mode])
+          return
         length = len(reply) + (100 if mode == "cut" else 0)
         self.send_header(*(("Transfer-Encoding", "chunked") if chunked else ("Content-Length", str(length))))
         self.end_headers()
@@ -147,6 +170,24 @@ def _stub_llm(status=200, payload=None, delay=0, mode="late", raw=None, location
         self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(reply), reply) if chunked else reply)
       except OSError:
         pass  # The agent closed the connection at its limit.
+
+    def _send_endlessly(self, first, repeated, pause):
+      self.close_connection = True
+      if first:
+        self.send_header("Content-Encoding", "gzip")
+      if mode == "endless_headers":
+        self.flush_headers()
+      else:
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+      if mode == "endless_trailers":
+        self.wfile.write(b"0\r\n")
+      as_lines = mode in ("endless_headers", "endless_trailers")
+      piece = first
+      while not self.server.release.wait(pause):
+        piece = piece or repeated
+        self.wfile.write(piece if as_lines else b"%x\r\n%s\r\n" % (len(piece), piece))
+        piece = b""
 
     def log_message(self, *_args):
       return
@@ -987,6 +1028,80 @@ class LlmCallTests(unittest.TestCase):
           self.assertEqual(plugin.chat(messages=MESSAGES)["upstream_status"], 307)
       self.assertEqual(_make_plugin(inference_env=server.env).health()["upstream_status"], 307)
       self.assertEqual(target.seen, [])
+
+  def test_a_reply_that_never_ends_is_cut_and_its_reader_stops(self):
+    margin = 10  # seconds past the limit of 1 s; the server never ends a reply itself
+    for target in ("remote", "local", "health"):
+      for mode in _ENDLESS:
+        with self.subTest(target=target, mode=mode), _stub_llm(mode=mode) as server, \
+             patch.object(agent_api, "MIN_LLM_TIMEOUT_SECONDS", 1), \
+             patch.object(agent_api, "HEALTH_TIMEOUT_SECONDS", 1), \
+             patch.object(agent_api, "MAX_REPLY_BYTES", 200_000):
+          card = {**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url} if target == "remote" else {}
+          plugin = _make_plugin({**card, "LLM_TIMEOUT_SECONDS": 1}, inference_env=server.env)
+          before = set(threading.enumerate())
+          started = time.monotonic()
+          result = plugin.health() if target == "health" else plugin.chat(messages=MESSAGES)
+          self.assertLess(time.monotonic() - started, 1 + margin)
+          for reader in set(threading.enumerate()) - before:
+            if reader.name == "redmesh-llm-call":
+              reader.join(timeout=max(0, started + 1 + margin - time.monotonic()))
+              self.assertFalse(reader.is_alive())
+
+          if mode == "endless":
+            self.assertEqual(result["error"], "llm_request_failed")
+            self.assertIn("_ReplyTooLargeError", result["detail"])
+          elif target == "health":
+            self.assertEqual(result["error"], "llm_request_failed")
+            self.assertIn("Timeout", result["detail"])
+          else:
+            self.assertEqual(result["error"]["code"], "llm_call_timeout")
+
+  def test_every_reply_encoding_is_read_within_the_size_cap_and_the_deadline(self):
+    plain = json.dumps({"MODEL_NAME": "stub-model", "TEXT_RESPONSE": "a" * 300_000}).encode("utf-8")
+    raw_deflate = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    encodings = [
+      ("identity", None, plain),
+      ("gzip", "gzip", gzip.compress(plain)),
+      ("x-gzip", "x-gzip", gzip.compress(plain)),
+      ("two gzip members", "gzip", gzip.compress(plain[:1000]) + gzip.compress(plain[1000:])),
+      ("zlib deflate", "deflate", zlib.compress(plain)),
+      ("raw deflate", "deflate", raw_deflate.compress(plain) + raw_deflate.flush()),
+    ]
+    # br and zstd are optional packages of urllib3: they count where it can decode them.
+    if "br" in urllib3.response.HTTPResponse.CONTENT_DECODERS:
+      import brotli
+      encodings.append(("br", "br", brotli.compress(plain)))
+    if "zstd" in urllib3.response.HTTPResponse.CONTENT_DECODERS:
+      try:
+        from compression import zstd
+      except ImportError:
+        try:
+          from backports import zstd
+        except ImportError:
+          import zstandard
+          zstd = SimpleNamespace(compress=zstandard.ZstdCompressor().compress)
+      encodings.append(("zstd", "zstd", zstd.compress(plain)))
+    for name, encoding, raw in encodings:
+      for cap, mode, error in (
+        (400_000, "late", None),
+        (50_000, "late", "_ReplyTooLargeError"),
+        (400_000, "stall_chunked", "llm_call_timeout"),
+      ):
+        limit = 1 if error == "llm_call_timeout" else 60
+        with self.subTest(encoding=name, cap=cap, mode=mode), \
+             _stub_llm(raw=raw, encoding=encoding, mode=mode, delay=30 if limit == 1 else 0) as server, \
+             patch.object(agent_api, "MIN_LLM_TIMEOUT_SECONDS", 1), \
+             patch.object(agent_api, "MAX_REPLY_BYTES", cap):
+          result = _make_plugin({"LLM_TIMEOUT_SECONDS": limit}, inference_env=server.env).chat(messages=MESSAGES)
+
+          if error is None:
+            self.assertNotIn("error", result)
+            self.assertEqual(result["choices"][0]["message"]["content"], "a" * 300_000)
+          elif error == "llm_call_timeout":
+            self.assertEqual(result["error"]["code"], error)
+          else:
+            self.assertIn(error, result["detail"])
 
   def test_reply_that_is_not_a_json_object_is_counted_and_logged_without_its_content(self):
     for raw in (b"", b"<html>page-secret</html>", b'["page-secret"]'):
