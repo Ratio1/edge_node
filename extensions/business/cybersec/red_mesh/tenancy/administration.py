@@ -1458,14 +1458,6 @@ class TenantAdministrationService:
         block["supersedes"], block["superseded_by"], contract_id != in_force))
     return entries
 
-  @_endpoint
-  def authorize_engagement_create(self, actor, tenant_id):
-    """The plugin stores an uploaded document outside this lock, and only after this check."""
-    tenant, account = self._authorized_tenant(actor, tenant_id, "engagements:create")
-    if tenant.get("contract") is None:
-      raise AdministrationDenied(400, "contract_required")
-    return {"accountId": account.account_id}
-
   @staticmethod
   def _engagement_request(display_name, valid_from, valid_until, context, assets,
                           documents, supersedes, roe=None):
@@ -2856,6 +2848,10 @@ class TenantAdministrationService:
     # RM-127: the signed contract lists the nodes; the copy is dropped first, in its own update.
     if previous["items"]["contract"]["state"] == "signed" and row["nodes"] != previous["nodes"]:
       raise AdministrationDenied(409, "nodes_locked")
+    contract = previous["items"]["contract"]  # and its dates
+    if contract["state"] == "signed" and drafts.term_of(row["items"]["contract"]) != drafts.term_of(contract):
+      raise AdministrationDenied(409, "term_locked")
+    row = {**row, "items": {**row["items"], "contract": drafts.keep_printed_term(row["items"]["contract"], contract)}}
     self._check_node_plan(account, previous, row)
     return {"draft": self._write_tenant_draft(row, account, previous), "dropped": dropped}
 
@@ -3516,7 +3512,12 @@ class TenantAdministrationService:
       raise AdministrationDenied(400, "invalid_request") from None
     if nodes != row["nodes"] or (contract_id and note != row.get("note")):
       raise AdministrationDenied(409, "draft_changed")
-    return {"accountId": account.account_id, "nodes": nodes, "note": note, "node_ips": self._snapshot_node_ips(snapshot)}
+    # The dates the pack printed; a snapshot without a `term` names none to compare, the draft's dates now stand for them.
+    term = json.loads(snapshot).get("term")
+    if term is not None and term != {"effectiveFrom": slot["effective_from"], "effectiveUntil": slot["effective_until"]}:
+      raise AdministrationDenied(409, "draft_changed")
+    return {"accountId": account.account_id, "nodes": nodes, "note": note, "node_ips": self._snapshot_node_ips(snapshot),
+            "term": drafts.term_of(slot)}
 
   def _pack_snapshot(self, row, snapshot):
     """RM-252: the contract and nodes an engagement pack's snapshot printed, refused (`draft_changed`)
@@ -3588,7 +3589,7 @@ class TenantAdministrationService:
   @_endpoint
   def attach_generated_document(self, actor, draft_id, engagement_draft_id, document_kind, document, snapshot_sha256,
                                 generated_at, nodes=None, tenant_id=None, contract_id=None, note=None,
-                                pack_contract=None, pack_scope=None, pack_roe=None, node_ips=None):
+                                pack_contract=None, pack_scope=None, pack_roe=None, node_ips=None, term=None):
     """Write the `generated` block (the stored ref plus the baseline stamps; `uploaded_by` and
     `generated_by` are the generating admin) and set the item `generated`, from `missing`,
     `generated` or `awaiting_signature` (never from `signed`). Answers the row and the ref of the
@@ -3608,6 +3609,8 @@ class TenantAdministrationService:
       # RM-343: the IPs the pack printed, the baseline activation and launch compare with.
       if node_ips is not None:
         generated["node_ips"] = node_ips
+      # As authorized, not the draft's now: a date saved while the file was being stored makes the pack stale.
+      generated["term"] = term
     if (not drafts.valid_generated(generated, with_nodes=with_nodes)
         or generated["uploaded_by"] != account.account_id):
       raise AdministrationDenied(400, refusal)
@@ -3941,6 +3944,9 @@ class TenantAdministrationService:
       raise AdministrationDenied(409, "nodes_locked")
     if previous["state"] == "signed" and row.get("note") != previous.get("note"):
       raise AdministrationDenied(409, "note_locked")
+    if previous["state"] == "signed" and drafts.term_of(row) != drafts.term_of(previous):
+      raise AdministrationDenied(409, "term_locked")
+    row = drafts.keep_printed_term(row, previous)
     if dropped and self._draft_named(tenant_id, contract_id):
       raise AdministrationDenied(409, "contract_draft_in_use")
     # RM-249: a signed copy of an engagement names this contract draft as it is.

@@ -139,6 +139,100 @@ class TestStaleAndLocked(_ContractNodesCase):
     ok(self, self.plan(draft_id, [SHARED_A]))
     self.assertIn("item:contract_stale", self.missing(draft_id))
 
+  def test_a_term_changed_after_generation_makes_the_contract_stale_until_regenerated(self):
+    draft_id = self.create()["draft_id"]
+    term = lambda **dates: self.update(draft_id, {"items": {"contract": dates}})
+    ok(self, self.plan(draft_id, PLAN))
+    ok(self, term(effective_from="2026-10-01", effective_until="2027-12-31"))
+    generated = ok(self, self.generate_for(draft_id))["items"]["contract"]["generated"]
+    self.assertEqual(generated["term"], {"effective_from": "2026-10-01", "effective_until": "2027-12-31"})
+    for dates in ({"effective_from": "2026-10-02"}, {"effective_until": None}):
+      with self.subTest(dates):
+        ok(self, term(**dates))
+        self.assertIn("item:contract_stale", self.missing(draft_id))
+        ok(self, term(effective_from="2026-10-01", effective_until="2027-12-31"))
+        self.assertNotIn("item:contract_stale", self.missing(draft_id))
+    # The signed old pack is accepted as a file, and activation still asks for a new pack.
+    ok(self, term(effective_until="2028-12-31"))
+    ok(self, self.upload(draft_id))
+    result = self.activate(draft_id, str(uuid4()))
+    refused(self, result, 409, "draft_incomplete")
+    self.assertIn("item:contract_stale", result["missing"])
+    # Another item's dates are not printed in the pack.
+    ok(self, term(state="missing"))
+    ok(self, self.generate_for(draft_id, raw=SCHEDULE_PDF))
+    ok(self, self.update(draft_id, {"items": {"data_handling": {"effective_from": "2026-11-01"}}}))
+    self.assertNotIn("item:contract_stale", self.missing(draft_id))
+
+  def test_a_signed_contract_locks_its_term(self):
+    draft_id = self.ready_without_admin()
+    writes = len(self.store.writes)
+    refused(self, self.update(draft_id, {"items": {"contract": {"effective_until": "2028-12-31"}}}), 409, "term_locked")
+    # Dropping the copy in the same update does not unlock it.
+    refused(self, self.update(draft_id, {"items": {"contract": {"state": "missing", "effective_from": "2026-10-02"}}}),
+            409, "term_locked")
+    self.assertEqual(len(self.store.writes), writes)
+    # The same dates, and another item's, still save.
+    ok(self, self.update(draft_id, {"items": {"contract": {"effective_from": "2026-10-01"},
+                                              "data_handling": {"effective_from": "2026-11-01"}}}))
+
+  def test_a_pack_from_before_its_term_was_recorded_is_not_stale(self):
+    draft_id = self.ready_without_admin()
+    row = self.stored(draft_id)
+    del row["items"]["contract"]["generated"]["term"]
+    self.repo.put("tenant_draft", draft_id, record=row)
+    self.assertNotIn("item:contract_stale", self.missing(draft_id))
+    ok(self, self.activate(draft_id, str(uuid4())))
+
+  def test_a_changed_term_makes_a_pack_without_a_recorded_term_stale_until_it_is_set_back(self):
+    draft_id = self.create()["draft_id"]
+    term = lambda **dates: self.update(draft_id, {"items": {"contract": dates}})
+    ok(self, self.plan(draft_id, PLAN))
+    ok(self, term(effective_from="2026-10-01", effective_until="2027-12-31"))
+    ok(self, self.generate_for(draft_id))
+    row = self.stored(draft_id)
+    del row["items"]["contract"]["generated"]["term"]
+    self.repo.put("tenant_draft", draft_id, record=row)
+    # An update that leaves the dates alone leaves the pack as it was.
+    ok(self, term(effective_until="2027-12-31"))
+    self.assertNotIn("term", self.stored(draft_id)["items"]["contract"]["generated"])
+    # The dates before the first change stay the printed ones through a second change.
+    for until in ("2028-12-31", "2029-12-31"):
+      ok(self, term(effective_until=until))
+      self.assertIn("item:contract_stale", self.missing(draft_id))
+    ok(self, term(effective_until="2027-12-31"))
+    self.assertNotIn("item:contract_stale", self.missing(draft_id))
+
+  def test_a_snapshot_of_another_term_is_refused_before_anything_is_stored(self):
+    draft_id = self.create()["draft_id"]
+    ok(self, self.plan(draft_id, PLAN))
+    ok(self, self.update(draft_id, {"items": {"contract": {"effective_from": "2026-10-01"}}}))
+    snapshot = lambda **term: snapshot_of(PLAN, term=term)
+    refused(self, self.generate(draft_id, snapshot=snapshot(effectiveFrom="2026-10-01", effectiveUntil="2027-12-31")),
+            409, "draft_changed")
+    self.assertEqual(self.documents.puts, [])
+    ok(self, self.generate(draft_id, snapshot=snapshot(effectiveFrom="2026-10-01", effectiveUntil=None)))
+
+  def test_a_term_saved_while_the_file_is_stored_does_not_count_as_printed(self):
+    call = self.plugin._call_tenant_administration
+    for sent, snapshot in (("term sent", snapshot_of([SHARED_A], term={"effectiveFrom": "2026-10-01", "effectiveUntil": None})),
+                           ("no term sent", snapshot_of([SHARED_A]))):
+      with self.subTest(sent):
+        draft_id = self.create()["draft_id"]
+        ok(self, self.plan(draft_id, [SHARED_A]))
+        ok(self, self.update(draft_id, {"items": {"contract": {"effective_from": "2026-10-01"}}}))
+
+        def date_saved_before_attach(operation, actor, **kwargs):
+          if operation == "attach_generated_document":
+            self.plugin._call_tenant_administration = call
+            ok(self, self.update(draft_id, {"items": {"contract": {"effective_from": "2026-11-01"}}}))
+          return call(operation, actor, **kwargs)
+        self.plugin._call_tenant_administration = date_saved_before_attach
+        data = ok(self, self.generate(draft_id, snapshot=snapshot))
+        self.assertEqual(self.stored(draft_id)["items"]["contract"]["generated"]["term"],
+                         {"effective_from": "2026-10-01", "effective_until": None})
+        self.assertIn("item:contract_stale", data["completeness"]["missing"])
+
 
 class TestActivationAssignsTheContractNodes(_ContractNodesCase):
   def test_activation_assigns_every_node_and_fixes_them(self):

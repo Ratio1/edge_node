@@ -296,6 +296,37 @@ class TestLifecycle(_ContractSetCase):
     self.assertEqual(self.events[-1][0], "tenant_contract_draft_deleted")
     del refs
 
+  def test_a_changed_term_makes_the_pack_stale_and_a_signed_copy_locks_it(self):
+    _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
+    contract_id = self.ready_contract(tenant_id, [SHARED_A])
+    longer = {"effective_until": "2028-12-31"}
+    refused(self, self.update_contract(tenant_id, contract_id, longer), 409, "term_locked")
+    ok(self, self.update_contract(tenant_id, contract_id, {"effective_from": "2026-10-01"}))  # the same date still saves
+    ok(self, self.update_contract(tenant_id, contract_id, {"state": "missing"}))
+    ok(self, self.update_contract(tenant_id, contract_id, longer))
+    # The signed old pack does not activate under the new term.
+    ok(self, self.upload_contract(tenant_id, contract_id))
+    result = self.activate_contract(tenant_id, contract_id)
+    refused(self, result, 409, "draft_incomplete")
+    self.assertEqual(result["missing"], ["item:contract_stale"])
+
+  def test_a_changed_term_makes_a_pack_without_a_recorded_term_stale_until_it_is_set_back(self):
+    _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
+    contract_id = self.ready_contract(tenant_id, [SHARED_A])
+    ok(self, self.update_contract(tenant_id, contract_id, {"state": "missing"}))
+    row = self.stored_contract(tenant_id, contract_id)
+    del row["generated"]["term"]
+    self.repo.put("tenant_contract_draft", tenant_id, contract_id, record=row)
+    ok(self, self.update_contract(tenant_id, contract_id, {"effective_until": "2028-12-31"}))
+    ok(self, self.upload_contract(tenant_id, contract_id))
+    result = self.activate_contract(tenant_id, contract_id)
+    refused(self, result, 409, "draft_incomplete")
+    self.assertEqual(result["missing"], ["item:contract_stale"])
+    ok(self, self.update_contract(tenant_id, contract_id, {"state": "missing"}))
+    ok(self, self.update_contract(tenant_id, contract_id, {"effective_until": None}))
+    ok(self, self.upload_contract(tenant_id, contract_id))
+    ok(self, self.activate_contract(tenant_id, contract_id))
+
   def test_the_id_forms_of_generation_are_exclusive_and_the_plan_is_bound(self):
     draft_id, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
     contract_id = ok(self, self.contract_draft(tenant_id))["contract_id"]

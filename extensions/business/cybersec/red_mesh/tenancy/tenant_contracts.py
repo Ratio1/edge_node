@@ -12,7 +12,7 @@ from datetime import date, timezone
 import re
 
 from .drafts import (DOC_REF_KEYS, ITEM_STATES, _UUID, _effective_date, _nonempty_text, _same, normalize_nodes,
-                     normalize_note, valid_generated)
+                     normalize_note, term_stale, valid_generated)
 from .engagements import valid_doc_ref
 
 FIRST_CONTRACT_ID = "c_1"
@@ -93,11 +93,12 @@ def document_refs(row):
 
 
 def contract_stale(row):
-  """As `drafts.contract_stale`: the generated pack printed other nodes or another note (RM-249), or a
+  """As `drafts.contract_stale`: the generated pack printed other nodes, another note (RM-249) or other dates, or a
   signed copy has no generated pack behind it. A row or pack without `note` has none."""
   if row["generated"] is None:
     return row["state"] == "signed"
-  return row["generated"].get("nodes") != row["nodes"] or row["generated"].get("note") != row.get("note")
+  return (row["generated"].get("nodes") != row["nodes"] or row["generated"].get("note") != row.get("note")
+          or term_stale(row))
 
 
 def completeness(row):

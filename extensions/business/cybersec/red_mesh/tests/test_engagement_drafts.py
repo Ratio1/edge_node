@@ -19,7 +19,7 @@ from extensions.business.cybersec.red_mesh.services.pdf_signature import verify_
 from extensions.business.cybersec.red_mesh.services.tenant_contract import document_signer
 from .signed_pdf_fixture import signed_variant
 from .asset_fixture import pick, register_asset
-from .engagement_fixture import legacy_plugin_engagement
+from .engagement_fixture import legacy_document, legacy_plugin_engagement
 from .contract_fixture import envelope
 from .test_tenant_drafts import (GENERATED_AT, PLAN, PNG, SCHEDULE_PDF, TENANCY_HKEY, _ActivationCase, ok, refused,
                                  snapshot_of)
@@ -940,8 +940,8 @@ class TestEngagementReplacement(_EngagementDraftCase):
   def setUp(self):
     super().setUp()
     _, self.tenant_id = self.active_tenant()
-    refs = [ok(self, self.plugin.upload_engagement_document(
-              self.actor, self.tenant_id, "doc.pdf", base64.b64encode(raw).decode("ascii"), kind, title, comment))["ref"]
+    refs = [legacy_document(self.plugin, self.actor, self.tenant_id, "doc.pdf", base64.b64encode(raw).decode("ascii"),
+                            kind, title, comment)
             for raw, kind, title, comment in ((PACK_PDF, "agreement", "Signed", ""),
                                               (SCHEDULE_PDF, "third_party_consent", "Hosting consent", "ticket 42"),
                                               (NOTES_PDF, "other", "Scope notes", ""))]
