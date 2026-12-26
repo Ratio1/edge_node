@@ -80,6 +80,7 @@ from .services.config import configured_layers, setting_source
 from .services.llm_structured import (
   LlmCallError, build_sized_local_input, estimate_prompt_tokens, local_prompt_context,
 )
+from .services.rulebook_assessment import _PROVIDER_TOKEN_RE
 
 __VER__ = '0.1.0'
 
@@ -94,6 +95,9 @@ CONNECT_TIMEOUT_SECONDS = 10
 # A completion is a few hundred kB at most.
 MAX_REPLY_BYTES = 16 * 1024 * 1024
 HEALTH_TIMEOUT_SECONDS = 5
+# A shorter credential is not hidden in replies: it can be a common word or a field name (`content`), and hiding it
+# would damage normal text. Issued keys are far longer.
+MIN_MASKED_CREDENTIAL_LENGTH = 8
 
 LOCAL_COMPLETION_PATH = "/create_chat_completion"
 LOCAL_API_TOKEN_ENV = "LLM_API_TOKEN"
@@ -321,14 +325,152 @@ def _get_analysis_prompts(scan_type: str) -> dict:
 ANALYSIS_PROMPTS = _NETWORK_PROMPTS
 
 
-# API keys are long unbroken runs of letters and digits. So are some model names (a version hash), so such a value
-# of the model setting is still sent to the provider and only hidden in status, health and failure replies.
-_UNBROKEN_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(?=[A-Za-z]*[0-9])(?=[0-9]*[A-Za-z])[A-Za-z0-9]{20,}")
+# The known credential prefixes. A value found in reply text must have one: scan reports name hardware and software
+# products, whose names can look like a key.
+_PREFIXED_KEY_RE = re.compile("|".join((
+  # In a reply a shorter value is a name, such as `sk-model-7b`; the setting takes no `sk-`
+  r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{12,}",
+  r"(?<![A-Za-z0-9])(?:gsk_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{30,}|AIza[A-Za-z0-9_-]{30,}|glpat-[A-Za-z0-9_-]{16,})",
+  _PROVIDER_TOKEN_RE.pattern,
+)))
+# The forms of an API key. Some model names have one too (a version hash), so such a value of the model setting is
+# still sent to the provider and only hidden in status, health and every reply.
+# simplicity: a key in short groups that is no UUID (`AB12C-3DE4F-...`) is shown; revisit when a provider issues one.
+_KEY_LIKE_RE = re.compile("|".join((
+  # base64 text of 32 characters or more: one part between its separators mixes both cases with a digit inside
+  r"(?<![A-Za-z0-9_+/-])(?=[A-Za-z0-9_+/-]*(?<![A-Za-z0-9])(?=[A-Za-z0-9]{10})(?=[A-Za-z0-9]*[a-z])"
+  r"(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*[0-9][A-Za-z]))[A-Za-z0-9_+/-]{32,}",
+  # a UUID
+  r"(?<![A-Za-z0-9])[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}(?![A-Za-z0-9])",
+  # a long unbroken run of letters and digits
+  r"(?<![A-Za-z0-9])(?=[A-Za-z]*[0-9])(?=[0-9]*[A-Za-z])[A-Za-z0-9]{20,}",
+  # tokens with a known prefix, which can pass the forms above
+  _PREFIXED_KEY_RE.pattern,
+)))
+_HIDDEN_MODEL = "(hidden)"
+_MODEL_NAME_KEYS = ("model", "model_name", "requested_model")
+# A model name in JSON inside a text.
+_QUOTED_MODEL_RE = re.compile(
+  rf'"(?:{"|".join(_MODEL_NAME_KEYS)})' r'\\*"\s*:\s*\\*"'
+  r'((?:[^"\\]|\\+[^"\\])+)', re.IGNORECASE)
+_JSON_STRING = r'"[^"\\]*(?:\\.[^"\\]*)*"'
+_JSON_START = rf'\A\s*(?={_JSON_STRING}\s*\Z)"|[{{\[]'  # a text that is one string, or an object or a list in it
+_JSON_TOKEN_RE = re.compile(rf'({_JSON_STRING})(\s*:)?|[{{}}]')
 
 
-def _shown_model(model: Optional[str]) -> Optional[str]:
-  """The remote model id as it may be shown: a value that can be a pasted key is not."""
-  return "(hidden)" if model and _UNBROKEN_TOKEN_RE.search(model) else model
+def _hide_key_like_models(reply: List[Any]) -> List[str]:
+  """
+  Hide in place the texts under a model name key: at the top of `reply[0]` those that look like a key, deeper those with
+  a prefixed key. Return what was hidden, and the prefixed keys under such a key in JSON inside a text.
+  """
+  hidden = []
+  pending = [(reply, False)]
+  while pending:
+    node, names_model = pending.pop()
+    pattern = _KEY_LIKE_RE if node is reply[0] else _PREFIXED_KEY_RE
+    for key, value in node.items() if isinstance(node, dict) else enumerate(node):
+      is_name = names_model or isinstance(key, str) and key.lower() in _MODEL_NAME_KEYS
+      if isinstance(value, (dict, list)):
+        pending.append((value, is_name))
+      elif is_name and isinstance(value, str) and pattern.search(value):
+        hidden += [value] if node is reply[0] else pattern.findall(value)
+        node[key] = _HIDDEN_MODEL
+      elif isinstance(value, str):
+        hidden += [found for name in _QUOTED_MODEL_RE.findall(value) for found in _PREFIXED_KEY_RE.findall(name)]
+  return hidden
+
+
+def _secret_pattern(secret: str) -> str:
+  """
+  Match `secret` as it is, or with JSON escapes: a text can hold a piece of JSON, such as a report that was cut. JSON in
+  a string doubles each backslash, so up to 16 count as one: 5 levels, and a long run costs little time.
+  """
+  parts = []
+  for part in re.findall(r"\\+|[^\\]", secret):
+    if part[0] == "\\":
+      parts.append(r"(?:\\{%d,%d}|(?:\\{1,16}u005[cC]){%d})" % (len(part), 16 * len(part), len(part)))
+    else:
+      quoted = r"\\{0,16}" if part in '/"' else ""
+      parts.append(rf"(?:{quoted}{re.escape(part)}|\\{{1,16}}u(?i:{ord(part):04x}))")
+  return "".join(parts)
+
+
+def _without_secrets(reply: Any, credential: Optional[str], *models: Optional[str]) -> Any:
+  """
+  The finished `reply` of an endpoint without the credential of the call, without the key-like model names of `models`
+  and of the top of `reply`, and without prefixed keys that it names as a model deeper. Only text and dict keys change,
+  also in JSON inside a text.
+  """
+  # simplicity: only 16 names, and 512 characters and 8 slashes of each, are looked for in other text, as names come
+  # from outside; revisit when a provider has longer names.
+  names = list(dict.fromkeys([*map(str, filter(None, models)), *_hide_key_like_models([reply])]))[:16]
+  secrets = {credential} if credential and len(credential) >= MIN_MASKED_CREDENTIAL_LENGTH else set()
+  for segments in (name[:512].split("/", 8) for name in names):
+    # A router can drop the vendor prefix, and a key can hold a `/`: each segment, and all that follows each `/`.
+    for part in (*segments, *("/".join(segments[index:]) for index in range(len(segments)))):
+      if _KEY_LIKE_RE.search(part):
+        secrets.update((part, *_KEY_LIKE_RE.findall(part)))
+  if not secrets:
+    return reply
+  # The longest first: one can be a part of another.
+  pattern = "|".join(map(_secret_pattern, sorted(secrets, key=len, reverse=True)))
+  # A secret with a bracket could hold the end of a list, so then no JSON is looked for and each match is replaced.
+  finder = re.compile(f"({pattern})" + ("" if re.search(r"[]{}[]", "".join(secrets)) else f"|{_JSON_START}"))
+  read_json = json.JSONDecoder().raw_decode
+
+  def hide_text(text: str) -> str:
+    # simplicity: 64 brackets that begin no JSON, then the rest counts as plain text, where a number is masked too;
+    # revisit when a report has more of them before its JSON.
+    parts, done, start, failed = [], 0, 0, 0
+    while found := finder.search(text, start):
+      begin, start = found.start(), found.end()
+      shown = _HIDDEN_MODEL
+      if not found[1]:
+        if failed == 64:
+          continue
+        try:
+          end = read_json(text, start - 1)[1]
+          shown = hide_json(text[start - 1:end])
+        except (ValueError, RecursionError):
+          failed += 1
+          continue
+        begin, start = start - 1, end
+      parts += text[done:begin], shown
+      done = start
+    return "".join(parts) + text[done:]
+
+  def hide_json(text: str) -> str:
+    """Write again only the strings that hold a secret: numbers, spacing and repeated names stay as they are."""
+    objects = []  # for each open object: the name that each hidden name stands for
+
+    def hide_token(found: re.Match) -> str:
+      token, colon = found.groups(default="")
+      if not token:
+        objects.append({}) if found[0] == "{" else objects.pop()
+        return found[0]
+      value = json.loads(token)
+      shown = hide_text(value)
+      if colon and _HIDDEN_MODEL in shown:
+        while objects[-1].setdefault(shown, value) != value:
+          shown += "*"  # two hidden names: both keep their value
+      return found[0] if shown == value else json.dumps(shown) + colon
+
+    return _JSON_TOKEN_RE.sub(hide_token, text)
+
+  def hide(value: Any) -> Any:
+    if isinstance(value, dict):
+      shown = {}
+      for key, child in value.items():
+        key = hide(key)
+        while key in shown:
+          key += "*"  # two hidden names: both keep their value
+        shown[key] = hide(child)
+      return shown
+    if isinstance(value, list):
+      return [hide(child) for child in value]
+    return hide_text(value) if isinstance(value, str) else value
+
+  return hide(reply)
 
 
 class _ReplyTooLargeError(requests.exceptions.RequestException):
@@ -411,7 +553,8 @@ def _send_model_request(
        (session.get(url, **options) if payload is None else session.post(url, json=payload, **options)) as response:
     body = bytearray()
     try:
-      # `urllib3` from 2.6 decodes no more than the asked size in one read, so the cap holds for any encoding.
+      # `urllib3` decodes no more than the asked size in one read, so the cap holds for any encoding. Before 2.8.1
+      # that broke a gzip reply of several members.
       while chunk := response.raw.read1(65536, decode_content=True):
         body += chunk
         if len(body) > MAX_REPLY_BYTES:
@@ -716,7 +859,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     for key in ("status", "model", "version", "uptime_seconds"):
       value = payload.get(key)
       if isinstance(value, (str, int, float, bool)) or value is None:
-        sanitized[key] = value
+        sanitized[key] = value if key != "model" or isinstance(value, str) else None
     return sanitized
 
   def _local_llm_base_url(self) -> Optional[str]:
@@ -990,14 +1133,17 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         "provider": provider,
       }
 
+    # A name that is not text counts as unset, as in the settings.
+    names = (response.get("model"), response.get("MODEL_NAME"), fallback_model)
+    model = next((name for name in names if name and isinstance(name, str)), None)
     if "choices" in response and isinstance(response.get("choices"), list):
-      normalized = dict(response)
+      normalized = {**response, "model": model}
     else:
       normalized = {
         "id": response.get("id") or response.get("REQUEST_ID"),
         "object": response.get("object", "chat.completion"),
         "created": response.get("created", int(self.time())),
-        "model": response.get("model") or response.get("MODEL_NAME") or fallback_model,
+        "model": model,
         "choices": [
           {
             "index": 0,
@@ -1010,9 +1156,9 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         ],
         "usage": response.get("usage", {}),
       }
+      if response.get("MODEL_NAME") not in (None, model):
+        normalized["MODEL_NAME"] = response["MODEL_NAME"]  # the content can quote it, so the mask must see it
     normalized.setdefault("provider", provider)
-    if not normalized.get("model"):
-      normalized["model"] = response.get("MODEL_NAME") or fallback_model
     return normalized
 
   def _timeout_error(self, detail: str, limit_seconds: Optional[int]) -> Dict:
@@ -1161,7 +1307,8 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       "Content-Type": "application/json",
       "Authorization": f"Bearer {api_key}"
     }
-    self.Pd(f"Calling third-party API: {api_url}")
+    shown_url = _without_secrets(api_url, api_key, payload["model"], self.cfg_remote_llm_model)
+    self.Pd(f"Calling third-party API: {shown_url}")
     status_code, body, error = self._post_model_call("remote", api_url, headers, payload, limit_seconds)
     if error is not None:
       return error
@@ -1204,28 +1351,35 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         "provider": "local",
         "provider_status": status_code,
       }
-    response = self._normalize_chat_response(body, provider="local")
-    if "error" not in response and response.get("model"):
-      self._local_model = response["model"]
-    return response
+    return self._normalize_chat_response(body, provider="local")
+
+  def _credential(self, settings: Dict[str, Any]) -> Optional[str]:
+    """The credential that a call to the active provider sends."""
+    return self._remote_api_key() if settings["provider"] == "remote" else self._local_api_token()
 
   def _call_provider_api(self, payload: Dict, settings: Dict[str, Any]) -> Dict:
     self._request_count += 1
     self._last_request_time = self.time()
-    call = self._call_remote_llm_api if settings["provider"] == "remote" else self._call_local_llm_api
+    is_remote = settings["provider"] == "remote"
+    call = self._call_remote_llm_api if is_remote else self._call_local_llm_api
+    model = payload["model"] if is_remote else payload["metadata"]["requested_model"]
+    # Read now, as the configuration can change while the call runs. An override does not replace the configured name.
+    hidden = (self._credential(settings), model, settings["model"])
     reply = call(payload, settings["timeout_seconds_effective"])
     used = {"provider": settings["provider"], "timeout_seconds": settings["timeout_seconds_effective"]}
     if "error" not in reply:
-      return {**reply, "timeout_seconds": used["timeout_seconds"]}
+      reply = _without_secrets({**reply, "timeout_seconds": used["timeout_seconds"]}, *hidden)
+      if not is_remote and reply["model"]:
+        self._local_model = reply["model"]
+      return reply
     # The configuration can change before the caller reads it, so a failure names what this call used.
-    if payload.get("model"):
-      remote = settings["provider"] == "remote"
-      used["requested_model"] = _shown_model(payload["model"]) if remote else payload["model"]
+    if model:
+      used["requested_model"] = model
     if "upstream_status" in reply:
       used["upstream_status"] = reply["upstream_status"]
     if isinstance(reply["error"], dict):
-      return {**reply, "error": {**reply["error"], **used}}
-    return self._name_the_call(reply, used)
+      return _without_secrets({**reply, "error": {**reply["error"], **used}}, *hidden)
+    return _without_secrets(self._name_the_call(reply, used), *hidden)
 
   @staticmethod
   def _name_the_call(reply: Dict, used: Dict[str, Any]) -> Dict:
@@ -1291,6 +1445,9 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       Health status including API key presence and metrics.
     """
     settings = self._llm_settings()
+    return _without_secrets(self._health(settings), self._credential(settings), settings["model"])
+
+  def _health(self, settings: Dict[str, Any]) -> Dict:
     provider = settings["provider"]
     base = {
       "status": LLM_API_STATUS_OK,
@@ -1303,7 +1460,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         **base,
         "remote_provider": REMOTE_PROVIDER,
         "api_key_configured": self._remote_api_key() is not None,
-        "model": _shown_model(settings["model"]),
+        "model": settings["model"],
         "api_url": self._remote_api_url(),
         "missing_settings": settings["missing_settings"],
       }
@@ -1359,7 +1516,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     """
     settings = self._llm_settings()
     is_remote = settings["provider"] == "remote"
-    return {
+    return _without_secrets({
       "status": LLM_API_STATUS_OK,
       "metrics": {
         "total_requests": self._request_count,
@@ -1372,14 +1529,13 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       },
       "config": {
         **settings,
-        "model": _shown_model(settings["model"]) if is_remote else settings["model"],
         "remote_provider": REMOTE_PROVIDER if is_remote else None,
         "api_url": self._remote_api_url() if is_remote else self._local_llm_base_url(),
         "default_temperature": DEFAULT_TEMPERATURE,
         "default_max_tokens": DEFAULT_MAX_TOKENS,
         "timeout_seconds": settings["timeout_seconds_effective"],
       },
-    }
+    }, self._credential(settings), settings["model"])
 
   @BasePlugin.endpoint(method="POST")
   @_checks_provider_in_extras
@@ -1433,8 +1589,8 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         "status": LLM_API_STATUS_ERROR,
       }
       # No model was called, so no model is named.
-      return self._name_the_call(
-        refused, {"provider": settings["provider"], "timeout_seconds": settings["timeout_seconds_effective"]})
+      used = {"provider": settings["provider"], "timeout_seconds": settings["timeout_seconds_effective"]}
+      return _without_secrets(self._name_the_call(refused, used), self._credential(settings), model, settings["model"])
 
     if settings["provider"] == "remote":
       payload = self._build_remote_request(
@@ -1525,19 +1681,24 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       LLM_ANALYSIS_QUICK_SUMMARY,
     ]
     if analysis_type not in valid_types:
-      return {
+      return _without_secrets({
         "error": "analysis_type_invalid", "analysis_type": analysis_type, "valid_types": valid_types, "detail": f"Invalid analysis_type '{analysis_type}'. Must be one of: {valid_types}",
         "status": LLM_API_STATUS_ERROR,
-      }
+      }, self._credential(settings), model, settings["model"])
 
     # Get system prompt for analysis type (scan-type-aware)
     prompts = _get_analysis_prompts(scan_type or "network")
     system_prompt = prompts.get(analysis_type, prompts[LLM_ANALYSIS_SECURITY_ASSESSMENT])
 
+    # The answer repeats these two fields, and the prompt holds the focus areas.
+    hidden = (self._credential(settings), model, settings["model"])
+    scan_type = _without_secrets(scan_type, *hidden)
+
     # Add focus areas if provided
     secrets = probe_secrets(scan_results)  # the passwords our probes saw accepted, wherever they are repeated
     if focus_areas:
-      focus_areas = [mask_report_credentials(mask_secrets(str(area), secrets)) for area in focus_areas]
+      focus_areas = _without_secrets(
+        [mask_report_credentials(mask_secrets(str(area), secrets)) for area in focus_areas], *hidden)
       focus_str = ", ".join(focus_areas)
       system_prompt += f"\n\nFocus your analysis on these areas: {focus_str}"
 
