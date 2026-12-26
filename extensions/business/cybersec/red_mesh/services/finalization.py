@@ -48,7 +48,9 @@ from .event_hooks import (
 )
 from .llm_structured import FINAL_LLM_CODES
 from .misp_auto_push import enqueue_misp_auto_push, poll_misp_auto_push
-from .reconciliation import build_stop_info, claimed_end, excused_end, missing_reports, pending_uploads
+from .reconciliation import (
+  _REPORT_NOT_STORED, build_stop_info, claimed_end, excused_end, missing_reports, pending_uploads,
+)
 from .rulebook_assessment import ensure_rulebook_assessment
 from .scan_strategy import coerce_scan_type, get_scan_strategy
 from .state_machine import is_intermediate_job_status, is_terminal_job_status, set_job_status
@@ -246,12 +248,21 @@ def _collecting_is_over(owner, job_specs):
           and (job_specs.get("job_status") == JOB_STATUS_STOPPED or known_end(owner, job_specs) is not None))
 
 
+def _keeps_stopped_pass(job_specs):
+  """The stop cut a pass short whose saved reports are kept: a stop by hand, or a node of a continuous job that gave up
+  its upload."""
+  reason = (job_specs.get("stop_info") or {}).get("reason")
+  return reason in HAND_STOP_REASONS or (
+    reason == "worker_error" and job_specs.get("run_mode") == RUN_MODE_CONTINUOUS_MONITORING
+    and any(worker.get("terminal_reason") in _REPORT_NOT_STORED for worker in job_specs["workers"].values()))
+
+
 def _stopped_pass(owner, job_specs):
-  """What is due for the pass during which the job was hard-stopped by hand: `wait` for the reports of its nodes, longer
+  """What is due for the pass that a stop of `_keeps_stopped_pass` cut short: `wait` for the reports of its nodes, longer
   than the grace only while one retries its upload, `build` its pass report, or None (it has one, no report was saved,
   or it was given up)."""
   stop_info = job_specs.get("stop_info") or {}
-  if (job_specs.get("job_status") != JOB_STATUS_STOPPED or stop_info.get("reason") not in HAND_STOP_REASONS
+  if (job_specs.get("job_status") != JOB_STATUS_STOPPED or not _keeps_stopped_pass(job_specs)
       or job_specs.get("job_cid") or stop_info.get("pass_report_unavailable")
       or job_specs.get("next_pass_at")  # stopped between two passes: the last one has ended
       or _current_pass_ref(job_specs) is not None
