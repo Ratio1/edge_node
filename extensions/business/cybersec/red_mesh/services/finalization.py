@@ -231,6 +231,12 @@ def _start_collecting(owner, job_specs, *, restart=False):
   if now - state["since"] >= ENGAGEMENT_END_COLLECT_SECONDS:
     state["tries"] += 1
   job_specs["collecting"] = state
+  # Each try drops a stored end that the row, read now, shows as lifted; a failed read drops nothing. So one failed
+  # read at the bound does not bring the old end back. The first read also replaces the cached answer `known_end` uses.
+  if (job_specs.get("engagement_end") and _all_workers_finished_with_reports(job_specs.get("workers"))
+      and (engagement_stop_state(owner, job_specs, fresh=True) or {"ended": True})["ended"] is None
+      and engagement_in_force(owner, job_specs)):
+    del job_specs["engagement_end"]
 
 
 def _collecting_is_over(owner, job_specs):
