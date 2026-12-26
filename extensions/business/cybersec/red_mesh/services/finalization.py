@@ -556,6 +556,12 @@ def _stopped_and_deleted(job_specs):
              for event in job_specs.get("timeline") or [])
 
 
+def _overtaken(job_specs, stopped_pass):
+  """The answer of a write that a purge (None) or a stop stored meanwhile (the stopped record) refused. The next tick
+  builds the pass of the stopped job."""
+  return job_specs is None or (not stopped_pass and job_specs.get("job_status") == JOB_STATUS_STOPPED)
+
+
 def stopped_pass_waits(owner, job_specs):
   """True while the pass that a stop by hand cut short waits for the reports of its nodes."""
   return _stopped_pass(owner, job_specs) == "wait"
@@ -1333,7 +1339,7 @@ def maybe_finalize_pass(owner):
       if not stopped_pass:  # STOPPED is final: its pass is built without leaving it
         set_job_status(job_specs, JOB_STATUS_COLLECTING)
       job_specs = _write_job_record(owner, job_key, job_specs, context="finalize_collecting")
-      if job_specs is None:  # refused: the job was purged meanwhile
+      if _overtaken(job_specs, stopped_pass):
         continue
 
       # Retain completed/partial reports even when new execution is denied.
@@ -1360,7 +1366,7 @@ def maybe_finalize_pass(owner):
           job_specs["job_status"] = (
             JOB_STATUS_SCHEDULED_FOR_STOP if _stop_scheduled(job_specs, job_status) else JOB_STATUS_RUNNING)
         job_specs = _write_job_record(owner, job_key, job_specs, context="unread_reports")
-        if waiting or job_specs is None:  # None: the job was purged meanwhile
+        if waiting or _overtaken(job_specs, stopped_pass):
           continue
         if not node_reports:
           _end_without_pass_report(owner, job_key, job_specs, workers, cut)
@@ -1644,8 +1650,14 @@ def maybe_finalize_pass(owner):
         _name_missing_reports(job_specs)
       else:
         set_job_status(job_specs, JOB_STATUS_FINALIZING)
+      pass_ref = job_specs["pass_reports"][-1]
       job_specs = _write_job_record(owner, job_key, job_specs, context="finalize_finalizing")
-      if job_specs is None:  # refused: the job was purged meanwhile
+      if job_specs is not None and not job_specs.get("job_cid") and _current_pass_ref(job_specs) is None:
+        # A stop stored meanwhile is final and came back instead: the finished pass goes on that record. A deleted job
+        # gets it too, for its next purge, and nothing else.
+        job_specs.setdefault("pass_reports", []).append(pass_ref)
+        job_specs = _write_job_record(owner, job_key, job_specs, context="finalize_finalizing")
+      if job_specs is None or job_specs.get("job_cid") or _stopped_and_deleted(job_specs):  # None: purged meanwhile
         continue
       job_specs = _ensure_rulebook_assessment_after_pass(owner, job_specs, job_id=job_id, pass_nr=job_pass)
       job_specs = _record_engagement_ledger_after_pass(

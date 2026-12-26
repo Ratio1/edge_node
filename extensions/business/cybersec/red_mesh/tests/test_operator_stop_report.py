@@ -267,6 +267,49 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
                      [(1, None), (2, True)])
     self.assertEqual(owner.job["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": None}])
 
+  def finalized_during(self, context, stop, *, purge_fails=False):
+    """Every report of pass 2 is in; `stop` is stored just before the finalization's write `context`."""
+    owner = self.second_pass()
+    for node in PORTS:
+      owner.publish(node, report_cid=f"report-{node}")
+    write, seen = StoppedOwner._write_job_record, []
+
+    def racing(owner, key, value, **kwargs):
+      if kwargs.get("context") == context and not seen:
+        seen.append(context)
+        stop(owner)
+      return write(owner, key, value, **kwargs)
+
+    if purge_fails:
+      owner.r1fs.delete_file = lambda cid, **kwargs: False
+    with patch.object(StoppedOwner, "_write_job_record", racing):
+      for now in (1000, 1010, 1400):
+        owner.tick(now)
+    self.assertEqual(seen, [context])
+    return owner
+
+  def test_a_stop_stored_while_a_later_pass_is_finalized_keeps_that_pass(self):
+    for context in ("finalize_collecting", "finalize_finalizing"):
+      with self.subTest(context=context):
+        owner = self.finalized_during(context, lambda owner: owner.stop(now=owner.now))
+        self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"]), ("STOPPED", "operator"))
+        self.assertEqual([report["pass_nr"] for report in owner.archive["passes"]], [1, 2])
+        self.assertEqual(set(owner.archive["passes"][1]["worker_reports"]), set(PORTS))
+        self.assertNotIn("missing_reports", owner.archive["stop_info"])
+        self.assertNotIn("collecting", owner.job)
+        self.assertEqual(len(owner.archives), 1)
+
+  def test_a_deletion_stored_while_a_later_pass_is_finalized_brings_nothing_back(self):
+    for context in ("finalize_collecting", "finalize_finalizing"):
+      with self.subTest(context=context):
+        owner = self.finalized_during(
+          context, lambda owner: control.stop_and_delete_job(owner, "job-1"), purge_fails=True)
+        self.assertEqual((owner.job["job_status"], owner.job.get("job_cid"), owner.archives), ("STOPPED", None, []))
+        owner.r1fs.delete_file = lambda cid, **kwargs: bool(owner.r1fs.values.pop(cid, None))
+        self.assertEqual(control.purge_job(owner, "job-1")["status"], "success")
+        self.assertIsNone(owner.job)
+        self.assertEqual([cid for cid, value in owner.r1fs.values.items() if "pass_nr" in value], [])
+
   def test_a_stop_in_a_later_pass_with_no_report_archives_the_earlier_passes(self):
     owner = self.second_pass()
     owner.stop()
