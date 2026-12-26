@@ -913,10 +913,12 @@ class TestLaunchProofGate(unittest.TestCase):
         self.assertEqual(len(stored), 2)  # the credentials and the config that names them
         self.assertEqual(sorted(call.args[0] for call in deleted.call_args_list), stored if refused else [])
         self.assertEqual((result.get("error"), result.get("status_code"), result.get("reason")),
-                         ("attestation_not_recordable", 409, "intent_not_recorded") if refused else (None, None, None))
+                         (None, None, None) if not refused else
+                         ("attestation_not_recordable", 409, "intent_not_recorded") if attesting else
+                         ("job_config_store_failed", None, None))
         self.assertEqual(emitted.called, not refused)
         self.assertEqual([event for event in self._audited(plugin) if event in ("scan_launched", "launch_refused")],
-                         ["launch_refused" if refused else "scan_launched"])
+                         ["scan_launched"] if not refused else ["launch_refused"] if attesting else [])
 
   def _launch_on_a_store(self, emit):
     """Launch through the real guarded record write on a store that reads back; `emit(job_specs, jobs)` stands in

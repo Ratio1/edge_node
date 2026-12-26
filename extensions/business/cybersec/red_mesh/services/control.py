@@ -112,7 +112,8 @@ class AnchorsOwed(Exception):
 
 
 class JobRecordUnread(AnchorsOwed):
-  """The record of a job that was just read or listed reads None: what it owes and names is unknown."""
+  """The record of a job that was just read or listed, or one of its signed rows, reads None: what it owes and names is
+  unknown."""
 
 
 def _failed_reads(owner, hkey, keys):
@@ -142,7 +143,8 @@ def deleting_job_sources(owner, job_id, job_hint=None):
   decisions), so none lands mid-delete. It reads the job record and its signed rows once, then writes every anchor they
   owe; when one cannot be written, or a signed row reads None with no released anchor (`unreleased_none_rows`, tenant
   from the record or else `job_hint`, the force purge's payload), it raises `AnchorsOwed` before the block runs, so
-  nothing is deleted. A review hash that cannot be listed raises `ReviewRowsUnlisted`, also before the block: the
+  nothing is deleted. A signed row whose read failed raises `JobRecordUnread`: it is the only pointer to its PDF. A
+  review hash or row that cannot be read raises `ReviewRowsUnlisted`, also before the block: the
   deletes tombstone rows that can hold a file's only pointer. It yields `(job record or None, settled signed rows)`: collect from these, never from an earlier
   snapshot."""
   from .rulebook_assessment import _submission_lock, list_rulebook_profiles
@@ -167,8 +169,11 @@ def deleting_job_sources(owner, job_id, job_hint=None):
     # simplicity: no record and no hint (data maintenance of a purged job's orphans) skips this check, as before the
     # move here; revisit when a None signed row can outlive its job record without a completed purge.
     tenant_job = job if isinstance(job, dict) else job_hint
-    if isinstance(tenant_job, dict) and unreleased_none_rows(owner, rows, job_id, tenant_job, _erased_signed_keys(owner, job_id)):
+    erased = _erased_signed_keys(owner, job_id)
+    if isinstance(tenant_job, dict) and unreleased_none_rows(owner, rows, job_id, tenant_job, erased):
       raise AnchorsOwed(job_id)
+    if isinstance(tenant_job, dict) and set(_unread_rows(owner, f"{owner.cfg_instance_id}:report_signed", rows, job_id)) - erased:
+      raise JobRecordUnread(job_id)  # the row is the only pointer to its PDF, with or without an anchor
     if not _owed_anchors_written(owner, job_id, job if isinstance(job, dict) else None, signed):
       raise AnchorsOwed(job_id)
     _job_review_rows(owner, job_id)
@@ -198,7 +203,7 @@ def _erased_signed_keys(owner, job_id):
 
 
 class ReviewRowsUnlisted(Exception):
-  """The review hash could not be listed, so nothing proves a job has no decision rows."""
+  """The review hash, or a decision row listed in it, could not be read: nothing proves which files the job has."""
 
 
 def _job_review_rows(owner, job_id):
@@ -210,6 +215,8 @@ def _job_review_rows(owner, job_id):
   except Exception as exc:  # noqa: BLE001 - no read, no delete: the rows stay
     raise ReviewRowsUnlisted(job_id) from exc
   if not isinstance(rows, dict):
+    raise ReviewRowsUnlisted(job_id)
+  if _unread_rows(owner, _job_repo(owner)._report_review_hkey, rows, job_id):  # it may name a reviewed PDF
     raise ReviewRowsUnlisted(job_id)
   found = []
   for key, row in rows.items():
@@ -332,7 +339,7 @@ def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledge
       "cids_deleted": 0,
       "cids_failed": 0,
       "error_code": "purge_artifacts_unreadable",
-      "detail": "The job record could not be read; its files and records were kept for a retry.",
+      "detail": "A signed-report row or the job record could not be read; the job's files and records were kept for a retry.",
     }
   except AnchorsOwed:
     return {
@@ -350,7 +357,7 @@ def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledge
       "cids_deleted": 0,
       "cids_failed": 1,
       "error_code": "purge_artifact_delete_failed",
-      "detail": "Report review rows could not be listed; the job's files and records were kept for a retry.",
+      "detail": "Report review rows could not be read; the job's files and records were kept for a retry.",
     }
 
 

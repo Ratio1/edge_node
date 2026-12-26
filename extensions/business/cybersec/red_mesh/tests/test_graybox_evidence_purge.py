@@ -5,6 +5,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from extensions.business.cybersec.red_mesh.models.report_review import ReportReviewState
 from extensions.business.cybersec.red_mesh.services import control
 from .test_triage_purge import _PurgeOwner, _PurgeRepo
 from .test_triage_store import TENANT_A
@@ -173,11 +174,36 @@ class TestPurgeDeletesReportsNamedOnce(unittest.TestCase):
         self.assertIn(key, self.owner.hashes[hkey])
         self.assert_deleted(control.purge_job(self.owner, "job-1"), "named")
 
+  def test_a_signed_file_or_reviewed_file_whose_row_cannot_be_read_is_kept_and_a_retry_deletes_it(self):
+    signed = {"job_id": "job-1", "cid": "signed", "tenant_id": TENANT_A}
+    decision = ReportReviewState(job_id="job-1", pass_nr=1, state="rejected",
+                                 reviewed_cid="reviewed").to_dict()
+    actions = {"purge": lambda: control.purge_job(self.owner, "job-1")["status"] == "partial",
+               "force purge": lambda: control._force_purge_job(self.owner, "job-1", self.record, []) == (0, 1)}
+    for hkey, key, row, cid in (("inst:report_signed", "job-1:1:1", signed, "signed"),
+                                ("inst:report_review", "job-1:1", decision, "reviewed")):
+      for name, kept in actions.items():
+        with self.subTest(hkey=hkey, action=name):
+          self.owner.deleted.clear()
+          self.owner.hashes["inst"]["job-1"] = self.record
+          self.owner.hashes[hkey] = {key: row}
+          with self.failed_row(hkey, key):
+            self.assertTrue(kept())
+          self.assertEqual(self.owner.deleted, [])
+          self.assertIn("job-1", self.owner.hashes["inst"])
+          self.assertEqual(self.owner.hashes[hkey], {key: row})
+          self.assert_deleted(control.purge_job(self.owner, "job-1"), cid)
+          self.assertEqual(self.owner.hashes[hkey], {})
+
   def test_a_row_deleted_while_the_rows_are_read_does_not_hold_the_purge(self):
     real = self.owner.chainstore_hgetall  # listed, then deleted by its node before it was read
-    with patch.object(self.owner, "chainstore_hgetall", lambda hkey, **kwargs: {
-        **real(hkey=hkey, **kwargs), **({"job-1:node-b": None} if hkey == "inst:live" else {})}):
-      self.assert_deleted(control.purge_job(self.owner, "job-1"), "arch-job-1")
+    for gone, key in (("inst:live", "job-1:node-b"), ("inst:report_signed", "job-1:1:1"), ("inst:report_review", "job-1:1")):
+      with self.subTest(hkey=gone):
+        self.owner.hashes["inst"]["job-1"] = self.record
+        with patch.object(self.owner, "chainstore_hgetall", lambda hkey, **kwargs: {
+            **real(hkey=hkey, **kwargs), **({key: None} if hkey == gone and "job-1" in self.owner.hashes["inst"] else {})}):
+          result = control.purge_job(self.owner, "job-1")
+        self.assert_deleted(result, "arch-job-1")
 
   def purge_with_a_last_read_of_none(self, then):
     """Purge while `then` runs with the last file delete; every read of the record after it answers None."""

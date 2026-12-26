@@ -1589,6 +1589,8 @@ def announce_launch(
   if stored is None or owner._job_record_deleted(job_id) is True:
     for cid in config_cids:
       ArtifactRepository(owner).delete(cid, purge=True)
+    if not attesting:
+      return {"error": "job_config_store_failed", "detail": _ATTESTATION_REFUSALS["intent_not_recorded"]}
     return _attestation_refusal(owner, execution_context, "intent_not_recorded", scan_type, target or target_url)
 
   # After the write, so a refused launch emits no event; the SOC delivery status is then written again.
