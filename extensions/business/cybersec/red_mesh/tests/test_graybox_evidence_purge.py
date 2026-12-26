@@ -1,6 +1,8 @@
 """RM-060 Phase F: a job purge deletes the graybox evidence blobs its worker reports point at."""
+import threading
 import unittest
 from copy import deepcopy
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from extensions.business.cybersec.red_mesh.services import control
@@ -149,6 +151,15 @@ class TestPurgeDeletesReportsNamedOnce(unittest.TestCase):
     self.record["job_status"] = "FAILED"
     self.assert_deleted(control.stop_and_delete_job(self.owner, "job-1"), "arch-job-1")
     self.assertNotIn("job-1", self.owner.hashes["inst"])
+
+  def test_stop_and_delete_of_a_failed_model_test_stops_its_live_thread_even_when_the_purge_is_partial(self):
+    self.record.update(job_status="FAILED", job_type="model_test")
+    stopped = threading.Event()
+    self.owner.model_test_jobs = {"job-1": SimpleNamespace(stop=stopped.set)}
+    with patch.object(_Repo, "delete", lambda repo, cid, **kwargs: False):
+      result = control.stop_and_delete_job(self.owner, "job-1")
+    self.assertEqual(result["status"], "partial", result)
+    self.assertTrue(stopped.is_set())
 
   def test_stop_and_delete_of_an_archived_finalized_job_deletes_its_files_and_no_others(self):
     record = self.owner.add_graybox_job("job-2", TENANT_A, "report", _worker_report("evidence"))

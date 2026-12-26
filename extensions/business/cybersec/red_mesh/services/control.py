@@ -244,16 +244,16 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
   _delete_checkpoints(owner, job_id)
 
   if isinstance(job_specs, dict):
-    status = job_specs.get("job_status")
-    if is_terminal_job_status(status) and not can_transition_job_status(status, JOB_STATUS_STOPPED):  # ended: no stop
-      return purge_job(owner, job_id, ledger=ledger)
     # Contract 4 before the first irreversible act. Everything below -- worker cancellation, the
     # SOC lifecycle event, the record write -- is unrecoverable by the caller.
     if ledger is not None:
       ledger.checkpoint()
     local_model_worker = getattr(owner, "model_test_jobs", {}).get(job_id) if is_model_test_job(job_specs) else None
     if local_model_worker:
-      local_model_worker.stop()
+      local_model_worker.stop()  # an ended job too: a test failed at the hard cap may still run its thread
+    status = job_specs.get("job_status")
+    if is_terminal_job_status(status) and not can_transition_job_status(status, JOB_STATUS_STOPPED):  # ended: no stop
+      return purge_job(owner, job_id, ledger=ledger)
     # Only this node's own entry, and only when no thread of the job runs here (RM-362): a stopped thread stays in
     # `scan_jobs` or `model_test_jobs` until it exits, and its close step confirms the stop. The other workers stop on
     # their next poll and report it themselves.
