@@ -322,7 +322,7 @@ ANALYSIS_PROMPTS = _NETWORK_PROMPTS
 
 
 # API keys are long unbroken runs of letters and digits. So are some model names (a version hash), so such a value
-# of the model setting is still sent to the provider and only hidden in status, health and failure replies.
+# of the model setting is still sent to the provider and only hidden in status, health and every reply.
 _UNBROKEN_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(?=[A-Za-z]*[0-9])(?=[0-9]*[A-Za-z])[A-Za-z0-9]{20,}")
 
 
@@ -1178,7 +1178,9 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     response.setdefault("provider", "remote")
     response.setdefault("remote_provider", REMOTE_PROVIDER)
     # `model` is the upstream's own name, which can be an alias or a dated version of the one sent.
-    response["requested_model"] = payload["model"]
+    response["requested_model"] = _shown_model(payload["model"])
+    if response.get("model"):
+      response["model"] = _shown_model(str(response["model"]))
     return response
 
   def _call_local_llm_api(self, payload: Dict, limit_seconds: int) -> Dict:
