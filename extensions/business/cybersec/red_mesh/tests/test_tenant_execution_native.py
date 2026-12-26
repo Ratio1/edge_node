@@ -554,6 +554,10 @@ def _assembly_harness(tmp_path):
     ))
   exec(compile(ast.fix_missing_locations(ast.Module(body=classes, type_ignores=[])),
                "<actual-native-asset-lifecycle>", "exec"), namespace)
+  # Core 7.7.374 and newer also redacts dAuth values here; older cores have no such module.
+  dauth = FRAMEWORK_ROOT / "config/runtime_dauth_credentials.py"
+  if dauth.exists():
+    namespace["dauth_redaction_values"] = runpy.run_path(str(dauth))["dauth_redaction_values"]
 
   class Harness(namespace["PentesterApi01Plugin"]):
     @property
