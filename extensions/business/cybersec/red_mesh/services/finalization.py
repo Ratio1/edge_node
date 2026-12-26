@@ -247,8 +247,9 @@ def _collecting_is_over(owner, job_specs):
 
 
 def _stopped_pass(owner, job_specs):
-  """What is due for the pass during which the job was hard-stopped by hand: `wait` for the reports of its nodes,
-  `build` its pass report, or None (it has one, no report was saved, or it was given up)."""
+  """What is due for the pass during which the job was hard-stopped by hand: `wait` for the reports of its nodes, longer
+  than the grace only while one retries its upload, `build` its pass report, or None (it has one, no report was saved,
+  or it was given up)."""
   stop_info = job_specs.get("stop_info") or {}
   if (job_specs.get("job_status") != JOB_STATUS_STOPPED or stop_info.get("reason") not in HAND_STOP_REASONS
       or job_specs.get("job_cid") or stop_info.get("pass_report_unavailable")
@@ -268,7 +269,8 @@ def _stopped_pass(owner, job_specs):
   saved = [bool(worker.get("report_cid") or worker.get("result")) for worker in workers]
   # a node that names an error has no report to come; `{"finished": True}` alone does not say so
   settled = all(has or worker.get("terminal_reason") for has, worker in zip(saved, workers))
-  if not settled and age < STOPPED_PASS_GRACE_SECONDS:
+  if not settled and (age < STOPPED_PASS_GRACE_SECONDS
+                      or pending_uploads(owner, job_specs, _job_repo(owner).list_live_progress() or {})):
     return "wait"
   return "build" if any(saved) else None
 
