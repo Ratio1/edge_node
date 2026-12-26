@@ -550,6 +550,49 @@ def _archive_stopped(owner, job_key, job_specs):
     owner._build_job_archive(job_key, job_specs)
 
 
+def _stopped_and_deleted(job_specs):
+  """`stop_and_delete_job` stored the stop; the record that is left waits for another purge."""
+  return any(event.get("type") == "stopped" and event.get("label") == "Job stopped and deleted"
+             for event in job_specs.get("timeline") or [])
+
+
+def stopped_pass_waits(owner, job_specs):
+  """True while the pass that a stop by hand cut short waits for the reports of its nodes."""
+  return _stopped_pass(owner, job_specs) == "wait"
+
+
+def awaits_late_reports(owner, job_specs):
+  """True while the launcher still copies the `:live` rows of a STOPPED job to its record: a node saves its partial
+  report after the stop. An archived or deleted job, one that has every report, and one stopped more than a day ago
+  (or by a version that stored no stop time) are left as they are."""
+  if (job_specs.get("job_status") != JOB_STATUS_STOPPED or job_specs.get("job_type") == "model_test"
+      or job_specs.get("job_cid") or _stopped_and_deleted(job_specs)):
+    return False
+  try:
+    age = owner.time() - datetime.fromisoformat(job_specs["stop_info"]["at"]).timestamp()
+  except (KeyError, TypeError, ValueError):
+    return False
+  workers = job_specs.get("workers")
+  return age < STOPPED_PASS_MAX_AGE_SECONDS and isinstance(workers, dict) and any(
+    isinstance(worker, dict) and not worker.get("canceled") and not worker.get("report_cid")
+    for worker in workers.values())
+
+
+def late_report_rows(owner, job_specs, live_rows):
+  """The `:live` rows to copy to a job: all of them, but for a STOPPED job only those that name a report. A row that
+  names an error instead tells a waiting pass that no report comes; it is copied once, and not after the wait."""
+  if job_specs.get("job_status") != JOB_STATUS_STOPPED:
+    return live_rows
+  waits, rows = stopped_pass_waits(owner, job_specs), {}
+  for node, worker in job_specs["workers"].items():
+    key = f"{job_specs.get('job_id')}:{node}"
+    row = (live_rows or {}).get(key)
+    if isinstance(row, dict) and isinstance(worker, dict) and (
+        row.get("report_cid") or (waits and not worker.get("terminal_reason"))):
+      rows[key] = row
+  return rows
+
+
 def _all_workers_finished_with_reports(workers):
   if not isinstance(workers, dict) or not workers:
     return False
@@ -1228,6 +1271,8 @@ def maybe_finalize_pass(owner):
         continue
     if is_terminal_job_status(job_status) and not stopped_pass:
       (getattr(owner, "_collected_reports", None) or {}).pop(job_id, None)  # stopped while its reports were collected
+      if _stopped_and_deleted(job_specs):
+        continue
       if (job_status == JOB_STATUS_STOPPED and not job_specs.get("job_cid") and not job_specs.get("pass_reports")
           and _name_pass_gaps(job_specs)):  # no archive follows that would name them
         _write_job_record(owner, job_key, job_specs, context="pass_gaps")
