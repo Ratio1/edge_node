@@ -229,7 +229,7 @@ def _signed_reports(owner, tenants, found, live, damaged):
       continue  # purged since the listing
     tenant_id = row.get("tenant_id") if isinstance(row, dict) else None
     entry = (tenant_id if isinstance(tenant_id, str) else None, "signed_report")
-    with _damage(lambda: damaged.add(entry)):
+    with _damage(lambda: damaged.add(entry) or owner.P(f"[ATTESTATION] Damaged signed report row {key}", color='r')):
       if not isinstance(tenant_id, str):
         raise TypeError("no tenant id")
       if tenant_id not in tenants or found(tenant_id, str(key)) is not None:

@@ -195,6 +195,21 @@ class TestPurgeDeletesReportsNamedOnce(unittest.TestCase):
           self.assert_deleted(control.purge_job(self.owner, "job-1"), cid)
           self.assertEqual(self.owner.hashes[hkey], {})
 
+  def test_a_review_row_unreadable_in_the_final_cleanup_leaves_the_purge_partial_and_the_readable_row_is_removed(self):
+    rows = {f"job-1:{nr}": ReportReviewState(job_id="job-1", pass_nr=nr, state="rejected",
+                                             reviewed_cid=f"reviewed-{nr}").to_dict() for nr in (1, 2)}
+    self.owner.hashes["inst:report_review"] = dict(rows)
+    real = self.owner.chainstore_hgetall
+    with patch.object(self.owner, "chainstore_hgetall", lambda hkey, **kwargs: {
+        key: None if (hkey, key) == ("inst:report_review", "job-1:2") and "reviewed-2" in self.owner.deleted else row
+        for key, row in real(hkey=hkey, **kwargs).items()}):  # its read fails once the files are deleted
+      result = control.purge_job(self.owner, "job-1")
+    self.assertEqual((result["status"], result.get("error_code")), ("partial", "purge_artifact_delete_failed"), result)
+    self.assertEqual(self.owner.hashes["inst:report_review"], {"job-1:2": rows["job-1:2"]})
+    self.assertIn("job-1", self.owner.hashes["inst"])
+    self.assert_deleted(control.purge_job(self.owner, "job-1"), "reviewed-1", "reviewed-2")
+    self.assertEqual(self.owner.hashes["inst:report_review"], {})
+
   def test_a_row_deleted_while_the_rows_are_read_does_not_hold_the_purge(self):
     real = self.owner.chainstore_hgetall  # listed, then deleted by its node before it was read
     for gone, key in (("inst:live", "job-1:node-b"), ("inst:report_signed", "job-1:1:1"), ("inst:report_review", "job-1:1")):
@@ -240,6 +255,7 @@ class TestPurgeDeletesReportsNamedOnce(unittest.TestCase):
       result = control.purge_job(self.owner, "job-1", known_job=self.record)
     self.assertEqual((result["status"], result["error_code"]), ("partial", "purge_artifacts_unreadable"), result)
     self.assertIn("job record could not be read", result["detail"])
+    self.assertIn("the job's R1FS files and records were kept", result["detail"])
     self.assertNotIn("nothing deleted", result["detail"])  # a stop-and-delete has removed the local checkpoints by now
 
   def test_a_failed_delete_of_a_pass_gap_report_leaves_the_purge_partial(self):

@@ -203,7 +203,12 @@ def _erased_signed_keys(owner, job_id):
 
 
 class ReviewRowsUnlisted(Exception):
-  """The review hash, or a decision row listed in it, could not be read: nothing proves which files the job has."""
+  """The review hash, or a decision row listed in it, could not be read: nothing proves which files the job has.
+  `readable` holds the rows that could be read."""
+
+  def __init__(self, job_id, readable=()):
+    super().__init__(job_id)
+    self.readable = readable
 
 
 def _job_review_rows(owner, job_id):
@@ -216,8 +221,6 @@ def _job_review_rows(owner, job_id):
     raise ReviewRowsUnlisted(job_id) from exc
   if not isinstance(rows, dict):
     raise ReviewRowsUnlisted(job_id)
-  if _unread_rows(owner, _job_repo(owner)._report_review_hkey, rows, job_id):  # it may name a reviewed PDF
-    raise ReviewRowsUnlisted(job_id)
   found = []
   for key, row in rows.items():
     if str(key).startswith(f"{job_id}:") and isinstance(row, dict):
@@ -225,6 +228,8 @@ def _job_review_rows(owner, job_id):
         found.append(ReportReviewState.from_dict(row))
       except (KeyError, ValueError):
         continue
+  if _unread_rows(owner, _job_repo(owner)._report_review_hkey, rows, job_id):  # it may name a reviewed PDF
+    raise ReviewRowsUnlisted(job_id, found)
   return found
 
 
@@ -339,7 +344,7 @@ def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledge
       "cids_deleted": 0,
       "cids_failed": 0,
       "error_code": "purge_artifacts_unreadable",
-      "detail": "A signed-report row or the job record could not be read; the job's files and records were kept for a retry.",
+      "detail": "A signed-report row or the job record could not be read; the job's R1FS files and records were kept for a retry.",
     }
   except AnchorsOwed:
     return {
@@ -348,7 +353,7 @@ def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledge
       "cids_deleted": 0,
       "cids_failed": 0,
       "error_code": "attestation_failed",
-      "detail": "Owed anchors could not be written; the job's files and records were kept for a retry.",
+      "detail": "Owed anchors could not be written; the job's R1FS files and records were kept for a retry.",
     }
   except ReviewRowsUnlisted:
     return {
@@ -357,7 +362,7 @@ def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledge
       "cids_deleted": 0,
       "cids_failed": 1,
       "error_code": "purge_artifact_delete_failed",
-      "detail": "Report review rows could not be read; the job's files and records were kept for a retry.",
+      "detail": "Report review rows could not be read; the job's R1FS files and records were kept for a retry.",
     }
 
 
@@ -571,7 +576,7 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
       # Contract 7: counts by kind only; the CIDs stay in the log above.
       "unreadable": counts,
       "error_code": "purge_artifacts_unreadable",
-      "detail": "Unreadable artifacts or records; the job's files and records were kept for a retry.",
+      "detail": "Unreadable artifacts or records; the job's R1FS files and records were kept for a retry.",
     }
 
   deleted, failed = 0, 0
@@ -639,11 +644,23 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
   # Host-scoped triage outlives any one job (report-findings.md §Triage): only legacy job-keyed rows go.
   _job_repo(owner).legacy_delete_job_triage(job_id)
   _job_repo(owner).delete_job_rulebook_reviews(job_id)
-  try:  # the review rows read now; a listing that fails leaves them as orphans
+  reviews_unread = False
+  try:
     reviews = _job_review_rows(owner, job_id)
-  except ReviewRowsUnlisted:
-    reviews = []
+  except ReviewRowsUnlisted as exc:
+    reviews, reviews_unread = exc.readable, True
   _job_repo(owner).delete_job_report_review(job_id, [_job_repo(owner).report_review_key(row.job_id, row.pass_nr) for row in reviews])
+  if reviews_unread:  # the job record stays, so the purge is retried and the other rows go with it
+    owner.P(f"Purge incomplete: review rows of {job_id} could not be read. CStore kept.", color='r')
+    return {
+      "status": "partial",
+      "job_id": job_id,
+      "cids_deleted": deleted,
+      "cids_failed": 1,
+      "cids_total": len(cids),
+      "error_code": "purge_artifact_delete_failed",
+      "detail": "Report review rows could not be read. Retry purge later.",
+    }
   rows_state = delete_job_signed_reports(owner, job_id, signed_cids, _record_erased)
   if rows_state != "gone":
     # Never success: the job record stays, so the purge is retried and the rows go with it.
