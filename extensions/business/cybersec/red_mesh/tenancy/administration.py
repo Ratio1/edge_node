@@ -1074,6 +1074,8 @@ class TenantAdministrationService:
     (`ip_changed`); the launcher stops the job. A node with no fresh IP is not drift and does not refuse.
     RM-358: with `new_pass`, a contract outside its term is refused (`contract_not_yet_effective`, `contract_expired`).
     RM-359: with `new_pass`, a replaced engagement is refused (`engagement_replaced`); the launcher stops the job.
+    With `new_pass`, a contract hash that matches no contract of the tenant row is refused (`contract_unmatched`): the
+    tenant row is older than the engagement (a restored backup), and the job holds its next pass until it is back.
     """
     try:
       saved = (binding if isinstance(binding, ExecutionBinding) else ExecutionBinding(binding)).to_dict()
@@ -1097,14 +1099,16 @@ class TenantAdministrationService:
       raise AdministrationDenied(409, "engagement_suspended")
     # RM-249, RM-358: an archived contract, or one outside its term, authorizes no new pass; the running pass is never
     # refused here.
-    contract_id = self._engagement_contract(tenant, row["contract_sha256"])[0] if new_pass else None
-    if contract_id is not None:
+    if new_pass:
+      contract_id = self._engagement_contract(tenant, row["contract_sha256"])[0]
+      if contract_id is None:  # every stored engagement has a hash: the store refuses a row without one
+        raise AdministrationDenied(409, "contract_unmatched")
       if contract_id != _contract_in_force(tenant):
         raise AdministrationDenied(409, "contract_archived")
       outside_term = tenant_contracts.term_refusal(_contract_term(tenant, contract_id), self.clock())
       if outside_term:
         raise AdministrationDenied(409, outside_term)
-    if new_pass:  # owner Q2: a node whose IP left the contract's pack ends the job before its next pass
+      # owner Q2: a node whose IP left the contract's pack ends the job before its next pass
       self._refuse_ip_changed(tenant, row, saved["participant_order"])
     # RM-102: eligibility here includes a draining row (no job check); a stale job view on this
     # backend node must never cut off a job that is actually still running.

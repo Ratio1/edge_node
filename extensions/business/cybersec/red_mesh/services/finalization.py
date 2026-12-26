@@ -1738,7 +1738,9 @@ def maybe_finalize_pass(owner):
         # the first held tick leaves one timeline entry, and the pass starts after the resume.
         # RM-358: a contract whose term has not started holds it the same way, until the start date.
         # RM-367: so does a pass whose anchor cannot be recorded, until the registry address is set.
-        if denial in ("engagement_suspended", "contract_not_yet_effective", ATTESTATION_NOT_RECORDABLE):
+        # So does a tenant row without the engagement's contract, until the newer row is restored.
+        if denial in ("engagement_suspended", "contract_not_yet_effective", "contract_unmatched",
+                      ATTESTATION_NOT_RECORDABLE):
           holds[job_id] = owner.time()
           held = len(job_specs.get("timeline") or [])
           _record_execution_denied(owner, job_specs, operation="new_pass", reason=denial, pass_nr=job_pass)
