@@ -332,7 +332,7 @@ _KEY_LIKE_RE = re.compile("|".join((
   r"(?<![A-Za-z0-9])[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}(?![A-Za-z0-9])",
   # a long unbroken run of letters and digits
   r"(?<![A-Za-z0-9])(?=[A-Za-z]*[0-9])(?=[0-9]*[A-Za-z])[A-Za-z0-9]{20,}",
-  # a common key prefix; a shorter value is a name, such as `sk-model-7b`
+  # a common key prefix. In a reply a shorter value is a name, such as `sk-model-7b`; the setting takes no `sk-`
   r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{12,}",
 )))
 _HIDDEN_MODEL = "(hidden)"

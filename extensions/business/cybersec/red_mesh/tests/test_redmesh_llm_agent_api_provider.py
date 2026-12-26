@@ -559,7 +559,7 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
   def test_a_key_pasted_only_as_the_model_name_is_neither_shown_nor_sent(self):
     appended = "remote-model" + "sk-" + "0123456789abcdef" * 2
     hidden = "remote-model" + "sk-\u200b" + "0123456789abcdef" * 2
-    for pasted in ("sk-invented0123456789", "Bearer sk-invented0123456789", appended, hidden):
+    for pasted in ("sk-1234", "sk-invented0123456789", "Bearer sk-invented0123456789", appended, hidden):
       with self.subTest(pasted=pasted):
         plugin = _make_plugin(card={"LLM_PROVIDER": "remote", "REMOTE_LLM_MODEL": pasted})
         self.assertEqual(plugin._llm_settings()["model"], None)
@@ -956,9 +956,25 @@ class RemoteTargetSettingsTests(unittest.TestCase):
     for pasted in (
       "3f2b8c1d-4e5a-4b6c-8d7e-9f0a1b2c3d4e", "ms-3F2B8C1D-4E5A-4B6C-8D7E-9F0A1B2C3D4E",
       "Ab1xQ_9Zr4TmK7wLp2V-cN8sYd3HfG6jB_e5u", "sk-ab12-cd34-ef56", "0f9a8b7c6d5e4f3a2b1c0d9e.Ab12Cd34",
+      "sk-Ab12Cd34Ef56", "sk-abcdefghijkl", "vendor/sk-proj-Ab12_Cd34", "sk-ant-api03-Ab12-Cd34",
     ):
       with self.subTest(pasted=pasted):
         self.assertEqual(agent_api._shown_model(pasted), "(hidden)")
+
+  def test_a_reply_shows_a_short_sk_model_name_and_hides_a_key(self):
+    for named, expected in (("sk-model-7b", "sk-model-7b"), ("sk-Ab12Cd34Ef56", "(hidden)")):
+      payload = {"model": named, "MODEL_NAME": named, "choices": [{"message": {"content": "analysis"}}]}
+      for local in (True, False):
+        with self.subTest(named=named, local=local), _stub_llm(payload=payload) as server:
+          card = {} if local else {**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url}
+          plugin = _make_plugin(card, inference_env=server.env)
+          result = plugin.chat(messages=MESSAGES)
+
+          self.assertEqual((result["model"], result["MODEL_NAME"]), (expected, expected))
+          if local:
+            self.assertEqual(plugin.status()["config"]["model"], expected)
+          if expected != named:
+            self.assertNotIn(named, str(result) + str(plugin.health()) + str(plugin.status()) + str(plugin.logs))
 
   def test_a_real_model_name_is_shown_and_sent_with_or_without_a_key(self):
     for model in (
@@ -966,7 +982,7 @@ class RemoteTargetSettingsTests(unittest.TestCase):
       "accounts/vendor/models/llama-v3p1-70b-instruct", "eu.vendor.model-3-5-sonnet-20241022-v2:0",
       "ft:gpt-4o-mini-2024-07-18:org-name:run:9AbCdEfG", "internationalization-model",
       "vendor/Meta-Llama-3.1-70B-Instruct-AWQ-INT4", "Llama-4-Maverick-17B-128E-Instruct-FP8",
-      "org/Nous-Hermes-2-Mixtral-8x7B-DPO.Q4_K_M.gguf", "MiniCPM-Llama3-V-2_5-int4", "sk-model-7b",
+      "org/Nous-Hermes-2-Mixtral-8x7B-DPO.Q4_K_M.gguf", "MiniCPM-Llama3-V-2_5-int4",
     ):
       for key in ("", "remote-secret"):
         with self.subTest(model=model, key=key), _stub_llm(status=404) as server:
