@@ -409,6 +409,8 @@ class WorkerProgress:
   model_test_results: dict = None
   model_test_summary: dict = None
   threads: dict = None              # {thread_id: {phase, ports_scanned, ports_total, open_ports_found}}
+  upload_pending_since: float = None  # the node finished its scan and still tries to store the report
+  engagement_halt: str = None       # the engagement end this node saw, on a row without a report
 
   def to_dict(self) -> dict:
     payload = asdict(self)
@@ -471,4 +473,6 @@ class WorkerProgress:
       model_test_results=d.get("model_test_results"),
       model_test_summary=d.get("model_test_summary"),
       threads=d.get("threads"),
+      upload_pending_since=d.get("upload_pending_since"),
+      engagement_halt=d.get("engagement_halt"),
     )

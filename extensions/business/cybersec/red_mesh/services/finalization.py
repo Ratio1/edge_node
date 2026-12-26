@@ -48,7 +48,7 @@ from .event_hooks import (
 )
 from .llm_structured import FINAL_LLM_CODES
 from .misp_auto_push import enqueue_misp_auto_push, poll_misp_auto_push
-from .reconciliation import build_stop_info, excused_end, missing_reports
+from .reconciliation import build_stop_info, claimed_end, excused_end, missing_reports, pending_uploads
 from .rulebook_assessment import ensure_rulebook_assessment
 from .scan_strategy import coerce_scan_type, get_scan_strategy
 from .state_machine import is_intermediate_job_status, is_terminal_job_status, set_job_status
@@ -432,6 +432,8 @@ def _stop_if_engagement_ended(owner, job_specs, *, due):
   if (job_specs.get("run_mode") != RUN_MODE_CONTINUOUS_MONITORING
       and now - entry.setdefault("ended_at", now) < ENGAGEMENT_END_GRACE_SECONDS):
     return False
+  if single_scan and pending_uploads(owner, job_specs, _job_repo(owner).list_live_progress(), now):
+    return False
   if (job_specs.get("run_mode") != RUN_MODE_CONTINUOUS_MONITORING and job_specs.get("job_type") != "model_test"
       and any(worker.get("report_cid") for worker in job_specs["workers"].values())):
     for thread in (getattr(owner, "scan_jobs", None) or {}).get(job_id, {}).values():
@@ -527,6 +529,8 @@ def _stop_settled(owner, job_key, job_specs):
   if job_specs.get("job_status") != JOB_STATUS_STOPPED:
     return True
   live_rows = _job_repo(owner).list_live_progress() or {}
+  if pending_uploads(owner, job_specs, live_rows):
+    return False  # an archive drops the row that will name the report
   state = stop_confirmation(job_specs, live_rows, owner.time())
   if not state["stop_confirmed"] and not state["stop_unconfirmed_nodes"]:
     return False
@@ -1304,7 +1308,7 @@ def maybe_finalize_pass(owner):
         unread = [node for node in left_out if workers[node].get("report_cid")]
         waiting = bool(unread) and now - collecting["since"] < REPORT_READ_RETRY_SECONDS
         halted = (_pass_abort_state({}, node_reports) or {}).get("engagement_halt")
-        cut = cut or known_end(owner, job_specs) or halted or (
+        cut = cut or known_end(owner, job_specs) or claimed_end(owner, job_specs) or halted or (
           REPORT_MISSING if run_mode == RUN_MODE_CONTINUOUS_MONITORING else "worker_error")
         collecting.pop("retry_at", None)
         collecting.update({"retry_at": now + REPORT_READ_RETRY_INTERVAL_SECONDS} if waiting else {"reason": cut})

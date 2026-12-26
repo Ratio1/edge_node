@@ -20,6 +20,12 @@ DEFAULT_DISTRIBUTED_JOB_RECONCILIATION_CONFIG = {
   "LIVE_HSYNC_FALLBACK_DEFAULT_PEERS": True,
 }
 
+# When a node tries again to store a report, in seconds after the first failure. The last try comes after the launcher's
+# wait for an unreadable report (`REPORT_READ_RETRY_SECONDS`), so an outage that one survives does not lose the upload.
+REPORT_UPLOAD_RETRY_AT = (15, 45, 105, 195, 300)
+# How long both sides wait for such a report at most: the last try plus the time it may take. Then it is a failed upload.
+REPORT_UPLOAD_WAIT_SECONDS = 420
+
 
 def _safe_int(value, default):
   try:
@@ -169,6 +175,31 @@ def _stats_inc_once(stats, key, identity):
   _stats_inc(stats, key)
 
 
+def _upload_wait(live, now):
+  """Seconds since a node that finished began to retry its upload; None when it retries none. A clock ahead of this
+  one counts as a wait too, so no value holds the job for ever."""
+  since = _safe_float(live.upload_pending_since)
+  if since is None or now is None or not live.finished or live.report_cid or live.error_class:
+    return None
+  return abs(now - since)
+
+
+def pending_uploads(owner, job_specs, live_payloads, now=None):
+  """The nodes of this pass that still retry their upload. The job takes no final state before they succeed or give
+  up. A node that went silent is not waited for here: the bound for a node that is gone applies."""
+  now = owner.time() if now is None else now
+  silent_after = get_distributed_job_reconciliation_config(owner)["STALE_TIMEOUT"]
+  nodes = []
+  for node, entry in (job_specs.get("workers") or {}).items():
+    live, _ = _matched_live_progress(
+      job_specs.get("job_id"), node, _safe_int(job_specs.get("job_pass", 1), 1),
+      _safe_int((entry or {}).get("assignment_revision", 1), 1), live_payloads)
+    wait = _upload_wait(live, now) if live is not None else None
+    if wait is not None and wait < REPORT_UPLOAD_WAIT_SECONDS and abs(now - _safe_float(live.last_seen_at, 0)) <= silent_after:
+      nodes.append(node)
+  return nodes
+
+
 def missing_reports(job_specs):
   """`[{node, report_cid}]` of the nodes whose report the job ends without: those that saved none (`report_cid` None),
   and those the pass report was built without (`collecting.left_out`)."""
@@ -192,14 +223,29 @@ def excused_end(job_specs):
 _REPORT_NOT_STORED = ("report_storage_failed", "report_unavailable")
 
 
-def _upload_failure_end(owner, job_specs, error_class):
-  """Why the engagement of a single-pass scan ended, when one of its uploads fails; None for any other job or
-  error, for a job that already records why it stopped, and when no end is known."""
+def _upload_failure_end(owner, job_specs, live, error_class):
+  """What to store on the entry of a node whose upload failed on a single-pass scan whose engagement ended: the end
+  this launcher knows, or the one only the node saw. None for any other job or error, for a job that already records
+  why it stopped, and when no end is known."""
   if (error_class not in _REPORT_NOT_STORED or "stop_info" in job_specs or job_specs.get("job_type") == "model_test"
       or job_specs.get("run_mode") == RUN_MODE_CONTINUOUS_MONITORING):
     return None
-  from .engagement_stop import known_end  # it imports this module
-  return known_end(owner, job_specs)
+  from .engagement_stop import ENGAGEMENT_END_REASONS, known_end  # it imports this module
+  ended = known_end(owner, job_specs)
+  if ended:
+    return {"engagement_end": ended}
+  return {"claimed_end": live.engagement_halt} if live.engagement_halt in ENGAGEMENT_END_REASONS else None
+
+
+def claimed_end(owner, job_specs):
+  """The engagement end that only a node without a stored report saw, or None. It decides nothing before the pass is
+  finished, and not even then while this launcher reads the engagement as in force."""
+  claim = next((worker["claimed_end"] for worker in (job_specs.get("workers") or {}).values()
+                if isinstance(worker, dict) and worker.get("claimed_end")), None)
+  if claim is None:
+    return None
+  from .engagement_stop import engagement_in_force  # it imports this module
+  return None if engagement_in_force(owner, job_specs) else claim
 
 
 def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, stats=None):
@@ -238,6 +284,9 @@ def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, 
 
   pass_nr = _safe_int(job_specs.get("job_pass", 1), 1)
   changed_workers = []
+  if now is None:
+    now = _safe_float(owner.time(), None) if callable(getattr(owner, "time", None)) else None
+  uploading = pending_uploads(owner, job_specs, live_payloads, now) if now is not None else []
 
   for worker_addr, worker_entry in workers.items():
     if not isinstance(worker_entry, dict):
@@ -266,17 +315,19 @@ def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, 
     if not live.finished:
       continue
     if not live.report_cid:
-      if not live.error_class:
+      overdue = (_upload_wait(live, now) or 0) >= REPORT_UPLOAD_WAIT_SECONDS
+      error_class = live.error_class or ("report_storage_failed" if overdue else None)
+      if not error_class or uploading:  # an error ends the job: not before the other uploads are settled
         _stats_inc_once(stats, "ignored_no_report_cid", (job_id, worker_addr))
         continue
       worker_entry["finished"] = True
-      worker_entry["terminal_reason"] = live.error_class
-      worker_entry["error_class"] = live.error_class
+      worker_entry["terminal_reason"] = error_class
+      worker_entry["error_class"] = error_class
       worker_entry["result"] = None
-      ended = _upload_failure_end(owner, job_specs, live.error_class)
+      ended = _upload_failure_end(owner, job_specs, live, error_class)
       if ended:
         # not a worker error: the pass keeps what the other nodes saved
-        worker_entry.update(canceled=True, engagement_end=ended)
+        worker_entry.update(canceled=True, **ended)
         changed_workers.append(worker_addr)
         continue
       job_specs["job_status"] = JOB_STATUS_STOPPED
