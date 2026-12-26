@@ -2,6 +2,7 @@ import random
 import re
 import time
 from copy import deepcopy
+from datetime import datetime
 from functools import partial
 
 from ..constants import (
@@ -208,6 +209,12 @@ ENGAGEMENT_END_FINAL_TRIES = 3
 # finalized without it.
 REPORT_READ_RETRY_SECONDS = 240
 REPORT_READ_RETRY_INTERVAL_SECONDS = 30
+# How long the pass of a job an operator hard-stopped waits for the reports of its halted nodes: as long as after an
+# engagement's end. The stop and its confirmation do not wait for it.
+STOPPED_PASS_GRACE_SECONDS = ENGAGEMENT_END_GRACE_SECONDS
+# A job stopped longer ago than this keeps the record it has, so an upgrade does not archive old stopped jobs.
+# simplicity: a launcher that was down for a day after the stop builds no pass; revisit when that happens.
+STOPPED_PASS_MAX_AGE_SECONDS = 86400
 
 
 def _reports_settled(job_specs, workers):
@@ -229,10 +236,36 @@ def _start_collecting(owner, job_specs, *, restart=False):
 
 
 def _collecting_is_over(owner, job_specs):
-  """The bound passed and the engagement has ended. While it is in force a store outage is waited out: its end always
-  comes, so the job ends too."""
+  """The bound passed and the engagement has ended, or an operator stopped the job. While the engagement is in force a
+  store outage is waited out: its end always comes, so the job ends too."""
   return ((job_specs.get("collecting") or {}).get("tries", 0) >= ENGAGEMENT_END_FINAL_TRIES
-          and known_end(owner, job_specs) is not None)
+          and (job_specs.get("job_status") == JOB_STATUS_STOPPED or known_end(owner, job_specs) is not None))
+
+
+def _stopped_pass(owner, job_specs):
+  """What is due for the pass during which an operator hard-stopped the job: `wait` for the reports of its nodes,
+  `build` its pass report, or None (it has one, no report was saved, or it was given up)."""
+  stop_info = job_specs.get("stop_info") or {}
+  if (job_specs.get("job_status") != JOB_STATUS_STOPPED or stop_info.get("reason") != OPERATOR_STOP_REASON
+      or job_specs.get("job_cid") or stop_info.get("pass_report_unavailable")
+      or _current_pass_ref(job_specs) is not None
+      # `stop_and_delete_job` stored the stop and purges the job, or left it for another purge
+      or any(event.get("type") == "stopped" and event.get("label") == "Job stopped and deleted"
+             for event in job_specs.get("timeline") or [])):
+    return None
+  try:
+    age = owner.time() - datetime.fromisoformat(stop_info["at"]).timestamp()
+  except (KeyError, TypeError, ValueError):
+    return None
+  if age >= STOPPED_PASS_MAX_AGE_SECONDS:
+    return None
+  workers = job_specs["workers"].values()
+  saved = [bool(worker.get("report_cid") or worker.get("result")) for worker in workers]
+  # a node that names an error has no report to come; `{"finished": True}` alone does not say so
+  settled = all(has or worker.get("terminal_reason") for has, worker in zip(saved, workers))
+  if not settled and age < STOPPED_PASS_GRACE_SECONDS:
+    return "wait"
+  return "build" if any(saved) else None
 
 
 def _read_reports(owner, job_id, workers):
@@ -256,6 +289,19 @@ def _drop_collecting(job_specs):
   """The pass is finished: what was only kept to build it leaves the record."""
   job_specs.pop("collecting", None)
   job_specs.pop("engagement_end", None)
+
+
+def _name_missing_reports(job_specs):
+  """`stop_info` names the nodes whose report the job ends without, as they are now."""
+  job_specs["stop_info"].pop("missing_reports", None)
+  if missing := missing_reports(job_specs):
+    job_specs["stop_info"]["missing_reports"] = missing
+
+
+def _name_unavailable_pass(job_specs, workers):
+  job_specs["stop_info"]["pass_report_unavailable"] = True
+  job_specs["stop_info"]["partial_reports"] = [
+    {"report_cid": worker["report_cid"]} for worker in workers.values() if worker.get("report_cid")]
 
 
 def _stop_without_pass_report(owner, job_key, job_specs, workers, reason):
@@ -448,6 +494,13 @@ def _unconfirmed_nodes(owner, job_specs):
   on this tick and the list is taken now, without the wait of `_stop_settled`."""
   live_rows = _job_repo(owner).list_live_progress() or {}
   return stop_confirmation(job_specs, live_rows, float("inf"))["stop_unconfirmed_nodes"]
+
+
+def _archive_stopped(owner, job_key, job_specs):
+  """Archive a job that ended STOPPED, once its nodes confirmed. Until then the terminal branch of
+  `maybe_finalize_pass` retries it."""
+  if _stop_settled(owner, job_key, job_specs):
+    owner._build_job_archive(job_key, job_specs)
 
 
 def _all_workers_finished_with_reports(workers):
@@ -836,7 +889,8 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
                  stop_scheduled, report_unreadable=False):
   """The steps after a pass's FINALIZING write and its ledger hook: the run-mode end state (FINALIZED,
   STOPPED, FAILED scan_aborted, or RUNNING with the next pass due), its events and the archive. Shared by
-  the uninterrupted pass and the resume of a pass whose launcher exited after that write (I-268)."""
+  the uninterrupted pass and the resume of a pass whose launcher exited after that write (I-268).
+  The pass of a job that is already STOPPED only completes the record: the stop wrote its reason, events and anchor."""
   job_id = job_specs.get("job_id")
   job_pass = job_specs.get("job_pass", 1)
   run_mode = job_specs.get("run_mode", RUN_MODE_SINGLEPASS)
@@ -847,6 +901,18 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
                   if abort_state and not empty_abort else {})
   halted = (abort_state or {}).get("engagement_halt")
   (getattr(owner, "_collected_reports", None) or {}).pop(job_id, None)
+  if job_specs.get("job_status") == JOB_STATUS_STOPPED:
+    _name_missing_reports(job_specs)
+    _drop_collecting(job_specs)
+    if report_unreadable:
+      _name_unavailable_pass(job_specs, workers)
+    if _write_job_record(owner, job_key, job_specs, context="stopped_pass") is None:
+      return  # purged meanwhile
+    if job_specs.get("pass_reports"):
+      _archive_stopped(owner, job_key, job_specs)
+    if not report_unreadable:
+      enqueue_misp_auto_push(owner, job_specs, job_pass)
+    return
   if empty_abort and job_pass <= 1:
     phase = abort_state["abort_phase"] or "unknown"
     _mark_job_failed(
@@ -883,9 +949,7 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     _drop_collecting(job_specs)
     job_specs["stop_info"]["progress"] = None  # the closed workers read 100%, the run was cut short
     if report_unreadable:
-      job_specs["stop_info"]["pass_report_unavailable"] = True
-      job_specs["stop_info"]["partial_reports"] = [
-        {"report_cid": worker["report_cid"]} for worker in workers.values() if worker.get("report_cid")]
+      _name_unavailable_pass(job_specs, workers)
     set_job_status(job_specs, JOB_STATUS_STOPPED)
     job_specs["stop_info"]["unconfirmed_nodes"] = _unconfirmed_nodes(owner, job_specs)
     engagement_id = (job_specs.get("execution_binding") or {}).get("engagement_id")
@@ -1097,7 +1161,15 @@ def maybe_finalize_pass(owner):
         job_status = automatic_completion["state"]["job_status"]
     elif isinstance(automatic_completion, dict):
       continue
-    if is_terminal_job_status(job_status):
+    stopped_pass = _stopped_pass(owner, job_specs)
+    if stopped_pass == "wait":
+      continue
+    if stopped_pass:
+      if not (job_specs.get("collecting") or {}).get("stopped"):  # the tries before the stop do not count
+        job_specs["collecting"] = {"since": owner.time(), "tries": 0, "stopped": True}
+      if job_specs["collecting"].get("retry_at", float("-inf")) > owner.time():
+        continue
+    if is_terminal_job_status(job_status) and not stopped_pass:
       (getattr(owner, "_collected_reports", None) or {}).pop(job_id, None)  # stopped while its reports were collected
       _record_stop_all_overdue(owner, job_key, job_specs)
       if (not job_specs.get("job_cid") and job_specs.get("pass_reports")
@@ -1106,8 +1178,10 @@ def maybe_finalize_pass(owner):
         owner._build_job_archive(job_id, job_specs)
       continue
     if _collecting_is_over(owner, job_specs):
-      _stop_without_pass_report(owner, job_key, job_specs, workers, known_end(owner, job_specs))
+      _stop_without_pass_report(owner, job_key, job_specs, workers,
+                                OPERATOR_STOP_REASON if stopped_pass else known_end(owner, job_specs))
       continue
+    all_finished = all_finished or bool(stopped_pass)  # the operator's stop gave up on the rest
     if is_intermediate_job_status(job_status) and not resumed_automatic_analysis:
       ref = _current_pass_ref(job_specs)
       if (job_status == JOB_STATUS_FINALIZING and ref is not None and not job_specs.get("job_cid")
@@ -1126,8 +1200,8 @@ def maybe_finalize_pass(owner):
     # RM-165 stop-all (any run mode): read fresh before a pass would finalize, so a pass whose nodes halted before
     # this node's cached read saw why ends STOPPED, not completed. A pass whose workers all finished normally is
     # never halted: it finalizes and keeps its report.
-    finished_clean = (all_finished and next_pass_at is None
-                      and not any(worker.get("canceled") for worker in workers.values()))
+    finished_clean = stopped_pass or (all_finished and next_pass_at is None
+                                      and not any(worker.get("canceled") for worker in workers.values()))
     if not finished_clean and _stop_if_stop_all(owner, job_specs, fresh=all_finished and next_pass_at is None):
       continue
     if (run_mode == RUN_MODE_CONTINUOUS_MONITORING and not (all_finished and next_pass_at is None)
@@ -1150,7 +1224,8 @@ def maybe_finalize_pass(owner):
       )
 
       _start_collecting(owner, job_specs, restart=resumed_automatic_analysis)
-      set_job_status(job_specs, JOB_STATUS_COLLECTING)
+      if not stopped_pass:  # STOPPED is final: its pass is built without leaving it
+        set_job_status(job_specs, JOB_STATUS_COLLECTING)
       job_specs = _write_job_record(owner, job_key, job_specs, context="finalize_collecting")
       if job_specs is None:  # refused: the job was purged meanwhile
         continue
@@ -1160,15 +1235,15 @@ def maybe_finalize_pass(owner):
       node_reports = _read_reports(owner, job_id, workers)
       left_out = [node for node in workers if node not in node_reports]
       job_specs["collecting"].update(left_out=left_out, reason=None)
-      cut = None
-      if left_out and run_mode != RUN_MODE_CONTINUOUS_MONITORING:
+      cut = OPERATOR_STOP_REASON if stopped_pass else None
+      if left_out and (stopped_pass or run_mode != RUN_MODE_CONTINUOUS_MONITORING):
         # A single pass that lacks a node's report never ends as complete: the report may be the one that says the
         # run was cut short.
         collecting, now = job_specs["collecting"], owner.time()
         unread = [node for node in left_out if workers[node].get("report_cid")]
         waiting = bool(unread) and now - collecting["since"] < REPORT_READ_RETRY_SECONDS
         halted = (_pass_abort_state({}, node_reports) or {}).get("engagement_halt")
-        cut = known_end(owner, job_specs) or halted or "worker_error"
+        cut = cut or known_end(owner, job_specs) or halted or "worker_error"
         collecting.pop("retry_at", None)
         collecting.update({"retry_at": now + REPORT_READ_RETRY_INTERVAL_SECONDS} if waiting else {"reason": cut})
         if unread:
@@ -1210,6 +1285,9 @@ def maybe_finalize_pass(owner):
           _record_skipped_ledger_pass(
             owner, job_specs, job_id=job_id, pass_nr=job_pass, date_completed=pass_date_completed)
           owner._collected_reports.pop(job_id, None)
+          if stopped_pass:
+            _stop_without_pass_report(owner, job_key, job_specs, workers, cut)
+            continue
           _mark_job_failed(
             owner, job_key, job_specs, job_id=job_id, pass_nr=job_pass,
             failure_class="report_aggregation_failed",
@@ -1450,7 +1528,10 @@ def maybe_finalize_pass(owner):
           pass_nr=job_pass,
         )
 
-      set_job_status(job_specs, JOB_STATUS_FINALIZING)
+      if stopped_pass:  # with the report, so that a launcher that exits here has nothing left but the archive
+        _name_missing_reports(job_specs)
+      else:
+        set_job_status(job_specs, JOB_STATUS_FINALIZING)
       job_specs = _write_job_record(owner, job_key, job_specs, context="finalize_finalizing")
       if job_specs is None:  # refused: the job was purged meanwhile
         continue
