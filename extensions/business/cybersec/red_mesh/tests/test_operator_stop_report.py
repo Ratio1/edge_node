@@ -467,6 +467,7 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
     """Another node acts once, at `moment` of the archive build. `act` gets the record that a node still held
     which had not seen the launcher's last write."""
     add, store, finish, seen = owner.r1fs.add_json, owner.chainstore_hset, finalization._finish_pass, []
+    clear = owner._clear_live_progress
 
     def once(old):
       if not seen:
@@ -492,7 +493,12 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
       if moment == "before the end":
         once(owner.job)
       return finish(*args, **kwargs)
-    owner.r1fs.add_json, owner.chainstore_hset = saving, storing
+
+    def clearing(*args):
+      clear(*args)
+      if moment == "cleanup started":
+        once(owner.job)
+    owner.r1fs.add_json, owner.chainstore_hset, owner._clear_live_progress = saving, storing, clearing
     with patch.object(finalization, "_finish_pass", finishing):
       yield seen
 
@@ -509,7 +515,7 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
 
   def test_a_job_deleted_while_it_is_archived_leaves_no_archive(self):
     moments = [*product(("before the end", "end stored", "file saved"), ("purge", "partial", "overwrite")),
-               ("file named", "overwrite")]  # a purge that reads the record with the file removes both
+               ("file named", "overwrite")]
     for end, (moment, how) in product(self.ENDS, moments):
       finalized = end == "completed" and moment != "before the end"
       if finalized and how == "partial":
@@ -546,6 +552,70 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
         self.assertIsNone(owner.job)
         self.assertEqual(set(owner.r1fs.values) - before, set())
 
+  def test_a_purge_after_the_archive_is_named_leaves_no_pass_report(self):
+    for end, moment in product(self.ENDS, ("file named", "cleanup started")):
+      with self.subTest(end=end, moment=moment):
+        owner = self.ending(end)
+        before, answers = set(owner.r1fs.values), []
+
+        def purge(old):
+          self.assertTrue(owner.job["job_cid"])
+          answers.append(control.purge_job(owner, "job-1")["status"])
+
+        with self.at_archive_moment(owner, moment, purge):
+          for now in (1010, 1400):
+            owner.tick(now)
+        self.assertEqual((answers, owner.job), (["success"], None))
+        self.assertEqual(set(owner.r1fs.values) - before, set())
+
+  def model_test(self):
+    """A model test whose worker has finished, on its launcher."""
+    owner = StoppedOwner()
+    owner.cfg_model_testing = {"ENABLED": True}
+    owner.job.update(job_type="model_test", scan_type="model_test",
+                     model_test_node_selection={"selected_execution_node": "node-a"},
+                     workers={"node-a": {"finished": True, "report_cid": "model-result"}})
+    owner.r1fs.values["config"].update(job_type="model_test", scan_type="model_test")
+    owner.r1fs.values["model-result"] = {"job_id": "job-1", "status": "completed"}
+    return owner
+
+  def test_a_model_test_deleted_while_it_is_archived_leaves_no_archive(self):
+    for moment, how in product(("file saved", "record checked"), ("purge", "partial", "unread", "unlisted")):
+      with self.subTest(moment=moment, how=how):
+        owner = self.model_test()
+        before, delete, write = set(owner.r1fs.values), owner.r1fs.delete_file, owner._write_job_record
+
+        def unavailable(*args, **kwargs):
+          raise RuntimeError("store unavailable")
+
+        def act(old):
+          if how in ("purge", "partial"):
+            if how == "partial":
+              owner.r1fs.delete_file = lambda cid, **kwargs: False
+            owner.stop_and_delete(DELETION_LABELS[0])
+            owner.r1fs.delete_file = delete
+          else:
+            owner.chainstore_hget = lambda hkey, key: None
+            if how == "unlisted":
+              owner.chainstore_hkeys = unavailable
+
+        def writing(key, value, **kwargs):
+          if moment == "record checked" and kwargs.get("context") == "model_test_archive_prune":
+            act(owner.job)
+          return write(key, value, **kwargs)
+
+        owner._write_job_record = writing
+        with self.at_archive_moment(owner, moment, act):
+          self.assertEqual(plugin_class()._maybe_finalize_finished_model_test_jobs(owner), [])
+        if how in ("unread", "unlisted"):  # no deletion: the file stays
+          self.assertEqual(len(self.archive_files(owner)), 1)
+          continue
+        self.assertEqual(self.archive_files(owner), [])
+        if how == "partial":
+          self.assertEqual(control.purge_job(owner, "job-1")["status"], "success")
+        self.assertIsNone(owner.job)
+        self.assertEqual(set(owner.r1fs.values) - before, set())
+
   def test_a_record_that_cannot_be_read_again_does_not_lose_the_archive(self):
     for end, moment, listed in product(self.ENDS, ("file saved", "file named"), (True, False)):
       with self.subTest(end=end, moment=moment, listed=listed):
@@ -562,6 +632,7 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
         with self.at_archive_moment(owner, moment, outage) as seen:
           owner.tick(1010)
         self.assertEqual((seen, len(self.archive_files(owner))), ([moment], 1))
+        self.assertEqual(len([value for value in owner.r1fs.values.values() if "aggregated_report_cid" in value]), 1)
         del owner.__dict__["chainstore_hget"]
         owner.__dict__.pop("chainstore_hkeys", None)
         owner.tick(1400)
