@@ -204,9 +204,11 @@ ENGAGEMENT_END_COLLECT_SECONDS = 300
 # How many times a pass is still tried after that. Each try is stored before its reads, so a launcher that exits in
 # one gets the next, and a read that always ends the launcher cannot repeat for ever.
 ENGAGEMENT_END_FINAL_TRIES = 3
-# How long, and how often, a saved worker report of a single pass that cannot be read is retried before the pass is
-# finalized without it.
+# How long after the first try, and how often, a saved worker report of a single pass that cannot be read is retried
+# before the pass is finalized without it. Slow reads or a restart can use up that time, so the reads must also have
+# failed this many times.
 REPORT_READ_RETRY_SECONDS = 240
+REPORT_READ_MIN_FAILURES = 2
 REPORT_READ_RETRY_INTERVAL_SECONDS = 30
 
 
@@ -1167,7 +1169,9 @@ def maybe_finalize_pass(owner):
         # run was cut short.
         collecting, now = job_specs["collecting"], owner.time()
         unread = [node for node in left_out if workers[node].get("report_cid")]
-        waiting = bool(unread) and now - collecting["since"] < REPORT_READ_RETRY_SECONDS
+        collecting["failures"] = collecting.get("failures", 0) + bool(unread)
+        waiting = bool(unread) and (now - collecting["since"] < REPORT_READ_RETRY_SECONDS or (
+          collecting["failures"] < REPORT_READ_MIN_FAILURES and collecting["tries"] < ENGAGEMENT_END_FINAL_TRIES))
         halted = (_pass_abort_state({}, node_reports) or {}).get("engagement_halt")
         cut = known_end(owner, job_specs) or halted or "worker_error"
         collecting.pop("retry_at", None)
