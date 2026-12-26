@@ -319,3 +319,63 @@ class TestAFailedReportUploadIsTriedAgain(unittest.TestCase):
     for now in (100, 5000):
       mesh.launcher_tick(now)
     self.assertEqual((mesh.job["job_status"], mesh.job["workers"][ME]["finished"]), ("RUNNING", False))
+
+
+class TestAResultOfADeletedJobIsDropped(unittest.TestCase):
+
+  def delete(self, mesh):
+    mesh.launcher.job = None
+    mesh.live.clear()
+
+  def assert_nothing_left(self, mesh, stored):
+    self.assertEqual((mesh.launcher.job, mesh.live, mesh.node._report_uploads), (None, {}, {}))
+    self.assertEqual(set(mesh.store.values), stored)
+
+  def test_a_pending_retry_is_dropped(self):
+    mesh = Mesh()
+    stored = set(mesh.store.values)
+    mesh.store.down = True
+    mesh.node_tick(100)
+    self.delete(mesh)
+    mesh.store.down = False
+    for now in (101, 115, 400):
+      mesh.node_tick(now)
+    self.assert_nothing_left(mesh, stored)
+    self.assertEqual(mesh.store.uploads, 1)
+
+  def test_an_upload_that_ends_after_the_delete_leaves_no_file(self):
+    mesh = Mesh()
+    stored = set(mesh.store.values)
+    mesh.store.down = True
+    mesh.node_tick(100)
+    mesh.store.down, mesh.store.hold = False, threading.Event()
+    self.addCleanup(mesh.store.hold.set)
+    mesh.node_tick(115, wait=False)
+    self.delete(mesh)
+    mesh.node_tick(120, wait=False)
+    mesh.store.hold.set()
+    mesh.node_tick(125)
+    self.assert_nothing_left(mesh, stored)
+    self.assertEqual(mesh.store.deleted, ["artifact-2"])
+
+  def test_a_thread_that_exits_after_the_delete_uploads_nothing(self):
+    mesh = Mesh()
+    stored = set(mesh.store.values)
+    self.delete(mesh)
+    mesh.node_tick(100)
+    self.assert_nothing_left(mesh, stored)
+    self.assertEqual(mesh.store.uploads, 0)
+
+  def test_a_delete_while_the_reports_are_merged_leaves_no_progress_row(self):
+    mesh = Mesh()
+    stored = set(mesh.store.values)
+    merge = mesh.node._get_aggregated_report
+
+    def merge_then_delete(*args, **kwargs):
+      mesh.launcher.job = None  # its rows were deleted just before this node wrote its last one
+      return merge(*args, **kwargs)
+
+    mesh.node._get_aggregated_report = merge_then_delete
+    mesh.node_tick(100)
+    self.assert_nothing_left(mesh, stored)
+    self.assertEqual(mesh.store.uploads, 0)
