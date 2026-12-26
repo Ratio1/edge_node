@@ -591,6 +591,28 @@ class TestAResultOfADeletedJobIsDropped(unittest.TestCase):
         self.assertEqual((mesh.node.completed_jobs_reports, mesh.node.lst_completed_jobs, mesh.store.deleted),
                          (held, ["job-1"], []))
 
+  def test_jobs_whose_reports_are_held_are_not_read_one_by_one(self):
+    mesh = Mesh()
+    for number in (2, 3):
+      mesh.jobs[f"job-{number}"] = {**deepcopy(mesh.job), "job_id": f"job-{number}"}
+      mesh.scan(f"job-{number}", (80 + number,))
+    mesh.node_tick(100)
+    self.assertEqual(sum(map(bool, mesh.node.completed_jobs_reports.values())), 3)
+    mesh.node.chainstore_hget = MagicMock(side_effect=mesh.node.chainstore_hget)
+    mesh.node.chainstore_hkeys = MagicMock(side_effect=mesh.node.chainstore_hkeys)
+    mesh.plugin._maybe_drop_deleted_reports(mesh.node)
+    self.assertEqual((mesh.node.chainstore_hget.call_count, mesh.node.chainstore_hkeys.call_count), (0, 1))
+
+  def test_a_job_missing_from_one_listing_keeps_its_reports_while_its_record_reads(self):
+    mesh = Mesh()
+    mesh.node_tick(100)
+    for listing in ([], None, OSError("down")):
+      with self.subTest(listing=listing):
+        mesh.node.chainstore_hkeys = MagicMock(side_effect=[listing])
+        mesh.plugin._maybe_drop_deleted_reports(mesh.node)
+        self.assertTrue(mesh.node.completed_jobs_reports["job-1"])
+        self.assertEqual(mesh.store.deleted, [])
+
   def test_a_delete_does_not_touch_another_job(self):
     mesh = Mesh()
     mesh.jobs["job-2"] = {**deepcopy(mesh.job), "job_id": "job-2"}

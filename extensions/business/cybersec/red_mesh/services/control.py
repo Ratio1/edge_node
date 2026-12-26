@@ -253,7 +253,7 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
       local_model_worker.stop()  # an ended job too: a test failed at the hard cap may still run its thread
     status = job_specs.get("job_status")
     if is_terminal_job_status(status) and not can_transition_job_status(status, JOB_STATUS_STOPPED):  # ended: no stop
-      return purge_job(owner, job_id, ledger=ledger)
+      return purge_job(owner, job_id, known_job=job_specs, ledger=ledger)
     # Only this node's own entry, and only when no thread of the job runs here (RM-362): a stopped thread stays in
     # `scan_jobs` or `model_test_jobs` until it exits, and its close step confirms the stop. The other workers stop on
     # their next poll and report it themselves.
@@ -290,18 +290,19 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
   # The snapshot is deliberately NOT forwarded: the record was just rewritten by the stop above, so
   # the admitted copy is stale here and the purge must read the current one. The ledger is
   # forwarded, because what it records survives that re-read.
-  return purge_job(owner, job_id, ledger=ledger)
+  return purge_job(owner, job_id, known_job=job_specs, ledger=ledger)
 
 
-def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledger=None):
+def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledger=None, known_job=None):
   """Purge one job inside `deleting_job_sources` (PURGE-1): no anchor source is written or lost meanwhile.
 
   `checked_job` is the admitted snapshot (RM-026 I1b B9): it admitted the request, but the purge collects from the
   record read under the lock (R5a). `ledger` marks the point past which the deletion is irreversible, so a later
-  failure cannot be reported as "nothing happened".
+  failure cannot be reported as "nothing happened". `known_job` is the record the caller has just read or listed: when
+  it reads None now, the read may have failed, so the purge answers partial and deletes nothing. Never collected from.
   """
   try:
-    with deleting_job_sources(owner, job_id) as (raw, signed_rows):
+    with deleting_job_sources(owner, job_id, known_job) as (raw, signed_rows):
       return _purge_job_locked(owner, job_id, raw, signed_rows, ledger=ledger)
   except AnchorsOwed:
     return {
@@ -1012,7 +1013,7 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
     use_direct_purge = is_terminal_job_status(raw_status)
     try:
       if use_direct_purge:
-        result = purge_job(owner, job_id)
+        result = purge_job(owner, job_id, known_job=raw_payload)
       elif (record := _job_repo(owner).get_job(job_id)) is None:  # it was listed: the read failed, or it just went
         result = {"error_code": "job_running", "detail": "The job record could not be read; the job was not purged."}
       else:  # handed on: a second read could fail and answer "nothing to delete"

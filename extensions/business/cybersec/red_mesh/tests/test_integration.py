@@ -1920,8 +1920,9 @@ class TestPhase14Purge(unittest.TestCase):
 
     # Verify purge was called. The ledger is forwarded so a raise inside the purge cannot report
     # "nothing happened" after the workers were stopped and the SOC was told (RM-026 I1b B9); the
-    # snapshot is deliberately not forwarded, because the stop above just rewrote the record.
-    purge_mock.assert_called_once_with(plugin, "job-1", ledger=None)
+    # snapshot is deliberately not forwarded, because the stop above just rewrote the record; `known_job`
+    # only says that the record exists.
+    purge_mock.assert_called_once_with(plugin, "job-1", known_job=job_specs, ledger=None)
     self.assertEqual(result, purge_result)
 
   def test_stop_and_delete_refuses_a_stored_record_the_normalizer_refuses(self):

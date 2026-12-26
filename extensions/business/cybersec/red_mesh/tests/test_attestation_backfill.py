@@ -425,6 +425,25 @@ class TestPreviewAndRun(_BackfillCase):
       self.assertNotIn(jobs[0], {row["event_key"] for row in self.all_rows().values()})
       self.assertEqual(self.listed(), [])
 
+  def test_a_signed_report_replaced_since_the_plan_is_anchored_with_the_hash_of_the_stored_file(self):
+    key, stored = "job-1:1:1", "6b" * 32
+    with before_anchoring():
+      tenant_id = self.plain_tenant()
+      self.run_backfill()  # the tenant's own events
+      self.signed_row(tenant_id, key)
+      plan = backfill.plan
+
+      def then_replaced(*args):
+        planned = plan(*args)
+        self.signed_row(tenant_id, key, sha256=stored)  # another node filed its own upload as the same revision
+        return planned
+
+      with patch.object(backfill, "plan", then_replaced):
+        self.assertEqual(self.run_backfill(), {"total": 1, "created": 1, "failed": 0, "running": False})
+      row = self.outbox(tenant_id)[key]
+      self.assertEqual((row["hash"], row["content_sha256"]), (stored, stored))
+      self.assertEqual(self.r1fs.bodies[row["cid"]]["payload"]["file_sha256"], stored)
+
   def file_events(self, count):
     """`count` tenants stored before anchoring, one signed contract each; `[(event key, file reference)]` as listed."""
     refs = {}
