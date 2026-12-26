@@ -455,6 +455,29 @@ class TestAContinuousPassThatLacksAReport(unittest.TestCase):
     self.assertEqual(set(self.stored_pass(owner, ref)["worker_reports"]), set(PORTS))
     self.assertNotIn("aborted", self.stored_pass(owner, ref))
 
+  def test_a_launcher_that_restarts_during_the_wait_reads_the_saved_reports_again(self):
+    owner = self.monitor()
+    owner.tick(100)
+    owner._collected_reports = {}
+    owner.reads_fail = set()
+    reads, read = [], owner.r1fs.get_json
+    owner.r1fs.get_json = lambda cid, **kwargs: reads.append(cid) or read(cid, **kwargs)
+    owner.tick(140)
+    self.assertLessEqual({"report-node-a", "report-node-b"}, set(reads))
+    [ref] = owner.job["pass_reports"]
+    self.assertEqual(set(self.stored_pass(owner, ref)["worker_reports"]), set(PORTS))
+    self.assertNotIn("aborted", self.stored_pass(owner, ref))
+
+  def test_a_launcher_that_restarts_on_every_tick_of_the_wait_keeps_the_saved_reports_and_the_limit(self):
+    owner = self.monitor()
+    for now in (100, 200, 339, 400):
+      self.assertEqual(owner.job["pass_reports"], [])
+      owner._collected_reports = {}
+      owner.tick(now)
+    [ref] = owner.job["pass_reports"]
+    self.assertEqual(set(self.stored_pass(owner, ref)["worker_reports"]), {"node-a"})
+    self.assert_next_pass_runs(owner)
+
   def test_a_report_that_stays_unreadable_cuts_the_pass_short_and_the_next_pass_runs(self):
     owner = self.monitor()
     owner.current_allowed = True
