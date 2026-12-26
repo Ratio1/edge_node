@@ -90,10 +90,7 @@ def engagement_stop_state(owner, job_specs, *, fresh=False):
       owner.P(f"[STOP-ALL] Engagement read for job {job_specs.get('job_id')} unavailable: {type(exc).__name__}",
               color='y')
     return entry["state"] if entry is not None else None
-  missing, ended = state["ended"] == "engagement_not_found", confirmed_end(owner, ref, state["ended"])
-  if missing and entry is not None:
-    ended = ended or entry["state"]["ended"]  # a row that is not found now does not undo an end this node saw
-  state = {**state, "ended": ended}
+  state = {**state, "ended": confirmed_end(owner, ref, state["ended"])}
   if entry is not None and entry["state"]["generation"] > state["generation"]:
     # A stale row replicated after a newer one does not undo a halt this node saw.
     state = {**state, "generation": entry["state"]["generation"], "stop_all_at": entry["state"]["stop_all_at"]}
@@ -108,7 +105,7 @@ def keep_end(owner, job_specs, reason):
 
 
 def known_end(owner, job_specs):
-  """Why the engagement of a single-pass scan ended, or None. The stored end comes first, then the recent answer: a
+  """Why the engagement of the job ended, or None. The stored end comes first, then the recent answer: a
   fresh read that fails or misses the row must not hide an end already seen. The caller writes the record."""
   if job_specs.get("engagement_end"):
     return job_specs["engagement_end"]["reason"]

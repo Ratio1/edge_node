@@ -174,10 +174,12 @@ class CStoreJobRunning:
   stop_info: dict = None
   # RM-341: scan-event anchors not yet queued (`attestation_v2.scan_events`); the plugin tick drains them.
   anchor_intents: list = None
-  # A running single-pass scan whose engagement ended: `{reason, at}`, and while a saved report cannot be read
-  # `unread_since`, `tried_at` and `missing_reports`. Gone once the job ends; `stop_info` then names those reports.
-  # A worker excused for that end (its report could not be stored) has the reason on its own entry too.
+  # A running single-pass scan whose engagement ended: `{reason, at}`. Gone once the job ends. A worker excused for
+  # that end (its report could not be stored) has the reason on its own entry too.
   engagement_end: dict = None
+  # The launcher is building the pass report: `{since, tries, retry_at, left_out, reason}` (finalization
+  # `_start_collecting`). Gone once the pass is finished.
+  collecting: dict = None
   execution_binding: ExecutionBinding | None = None
 
   def __post_init__(self):
@@ -242,6 +244,7 @@ class CStoreJobRunning:
       safety_profile=d.get("safety_profile"),
       engagement_stop_generation=d.get("engagement_stop_generation"),
       engagement_end=d.get("engagement_end"),
+      collecting=d.get("collecting"),
       stop_info=d.get("stop_info"),
       anchor_intents=d.get("anchor_intents"),
     )

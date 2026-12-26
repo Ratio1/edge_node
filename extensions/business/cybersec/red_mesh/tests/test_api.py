@@ -2653,7 +2653,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin, job_specs = self._build_finalize_plugin()
 
     report_a = self._sample_node_report(1, 512, [80])
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a})
+    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a, "worker-B": report_a})
     plugin._get_aggregated_report = MagicMock(return_value={
       "open_ports": [80], "service_info": {}, "web_tests_info": {},
       "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1,
@@ -2697,7 +2697,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
       ],
       correlation_findings=[{"title": "corr"}],
     )
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a})
+    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a, "worker-B": report_a})
     def aggregate_after_mutating_raw_reports(*_args, **_kwargs):
       for section_name in ("service_info", "web_tests_info", "graybox_results"):
         for port_entry in report_a[section_name].values():
@@ -2732,7 +2732,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin, job_specs = self._build_finalize_plugin(r1fs_returns={1: "QmAggCID", 2: "QmPassCID"})
 
     report_a = self._sample_node_report(1, 512, [80])
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a})
+    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a, "worker-B": report_a})
     plugin._get_aggregated_report = MagicMock(return_value={
       "open_ports": [80], "service_info": {}, "web_tests_info": {},
       "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1,
@@ -2782,7 +2782,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin, job_specs = self._build_finalize_plugin(run_mode="CONTINUOUS_MONITORING")
 
     report_a = self._sample_node_report(1, 512, [80])
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a})
+    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a, "worker-B": report_a})
     plugin._get_aggregated_report = MagicMock(return_value={
       "open_ports": [80], "service_info": {}, "web_tests_info": {},
       "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1,
@@ -2808,7 +2808,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     )
 
     report_a = self._sample_node_report(1, 512, [80])
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a})
+    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a, "worker-B": report_a})
     plugin._get_aggregated_report = MagicMock(return_value={
       "open_ports": [80], "service_info": {}, "web_tests_info": {},
       "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1,
@@ -2847,7 +2847,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     )
 
     report_a = self._sample_node_report(1, 512, [80])
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a})
+    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a, "worker-B": report_a})
     plugin._get_aggregated_report = MagicMock(return_value={
       "open_ports": [80], "service_info": {}, "web_tests_info": {},
       "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1,
@@ -3014,7 +3014,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin, job_specs = self._build_finalize_plugin(llm_enabled=True)
 
     report_a = self._sample_node_report(1, 512, [80])
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a})
+    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a, "worker-B": report_a})
     plugin._get_aggregated_report = MagicMock(return_value={
       "open_ports": [80], "service_info": {}, "web_tests_info": {},
       "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1,
@@ -3055,7 +3055,8 @@ class TestPhase2PassFinalization(unittest.TestCase):
   def test_unreadable_job_secrets_keep_the_report_and_skip_the_model(self):
     PentesterApi01Plugin = self._get_plugin_class()
     plugin, job_specs = self._build_finalize_plugin(llm_enabled=True)
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": self._sample_node_report(1, 512, [80])})
+    plugin._collect_node_reports = MagicMock(
+      return_value={node: self._sample_node_report(1, 512, [80]) for node in ("worker-A", "worker-B")})
     plugin._get_aggregated_report = MagicMock(return_value={"open_ports": [80], "service_info": {}})
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com", "secret_ref": "QmSecretPath"})
@@ -3079,7 +3080,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin, job_specs = self._build_finalize_plugin(llm_enabled=True)
 
     report_a = self._sample_node_report(1, 512, [80])
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a})
+    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a, "worker-B": report_a})
     plugin._get_aggregated_report = MagicMock(return_value={
       "open_ports": [80], "service_info": {}, "web_tests_info": {},
       "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1,
@@ -3286,7 +3287,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin.chainstore_hget.return_value = job_specs
 
     report_a = self._sample_node_report(1, 512, [80])
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a})
+    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a, "worker-B": report_a})
     plugin._get_aggregated_report = MagicMock(return_value={
       "open_ports": [80], "service_info": {}, "web_tests_info": {},
       "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1,
@@ -3362,7 +3363,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin, job_specs = self._build_finalize_plugin(r1fs_returns={1: None, 2: "QmPassCID"})
 
     report_a = self._sample_node_report(1, 512, [80])
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a})
+    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a, "worker-B": report_a})
     plugin._get_aggregated_report = MagicMock(return_value={
       "open_ports": [80], "service_info": {}, "web_tests_info": {},
       "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1,
@@ -3392,7 +3393,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin, job_specs = self._build_finalize_plugin(r1fs_returns={1: "QmAggCID", 2: None})
 
     report_a = self._sample_node_report(1, 512, [80])
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a})
+    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a, "worker-B": report_a})
     plugin._get_aggregated_report = MagicMock(return_value={
       "open_ports": [80], "service_info": {}, "web_tests_info": {},
       "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1,
@@ -3506,7 +3507,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     self.assertEqual(job_specs["job_status"], "FINALIZED")
     self.assertEqual(len(job_specs["pass_reports"]), 1)
     self.assertEqual(job_specs["pass_reports"][0]["report_cid"], "QmPassRetryCID")
-    self.assertEqual(plugin._collect_node_reports.call_count, 2)
+    self.assertEqual(plugin._collect_node_reports.call_count, 1)  # kept from the first try
     plugin._build_job_archive.assert_called_once_with(job_specs["job_id"], job_specs)
     plugin._log_audit_event.assert_called_once_with(
       "stale_intermediate_finalization_recovery",
@@ -3592,6 +3593,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     self._configure_successful_pass_finalization(plugin, job_specs)
     self._crash_after_finalizing_write(plugin)
     reports = plugin._collect_node_reports.return_value
+    plugin._collected_reports = {}  # the restarted launcher
     plugin._collect_node_reports.return_value = {"worker-A": reports["worker-A"]}
 
     PentesterApi01Plugin._maybe_finalize_pass(plugin)
@@ -3716,7 +3718,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin, job_specs = self._build_finalize_plugin()
 
     report_a = self._sample_node_report(1, 512, [80])
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a})
+    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a, "worker-B": report_a})
     plugin._get_aggregated_report = MagicMock(return_value={
       "open_ports": [80], "service_info": {}, "web_tests_info": {},
       "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1,
@@ -3747,7 +3749,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     job_specs["end_attestation_required"] = True
 
     report_a = self._sample_node_report(1, 512, [80])
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a})
+    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a, "worker-B": report_a})
     plugin._get_aggregated_report = MagicMock(return_value={
       "open_ports": [80], "service_info": {}, "web_tests_info": {},
       "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1,

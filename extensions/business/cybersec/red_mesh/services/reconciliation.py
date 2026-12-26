@@ -169,10 +169,15 @@ def _stats_inc_once(stats, key, identity):
   _stats_inc(stats, key)
 
 
-def end_give_up_info(owner, job_specs, reason):
-  """The `stop_info` that has the pass of an ended engagement built from the saved reports only (finalization
-  `_end_give_up`). `progress` is None because the run was cut short."""
-  return {**build_stop_info(owner, job_specs, reason, "system"), "progress": None, "end_gave_up": True}
+def missing_reports(job_specs):
+  """`[{node, report_cid}]` of the nodes whose report the job ends without: those that saved none (`report_cid` None),
+  and those the pass report was built without (`collecting.left_out`)."""
+  if job_specs.get("job_type") == "model_test":
+    return []
+  left_out = (job_specs.get("collecting") or {}).get("left_out") or []
+  return [{"node": node, "report_cid": worker.get("report_cid")}
+          for node, worker in (job_specs.get("workers") or {}).items() if isinstance(worker, dict)
+          and (node in left_out or not (worker.get("report_cid") or worker.get("result")))]
 
 
 def excused_end(job_specs):
@@ -294,11 +299,12 @@ def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, 
   if not changed_workers:
     return False
 
-  # Once no node is left to wait for and one has no report: the time in the mark starts the bound on collecting the
-  # others. The reason is the stored one, so an engagement read that fails now cannot leave the job open.
-  ended = excused_end(job_specs)
-  if ended and "stop_info" not in job_specs and all(worker.get("finished") for worker in workers.values()):
-    job_specs["stop_info"] = end_give_up_info(owner, job_specs, ended)
+  # A report that arrives after the stop is no longer missing.
+  stop_info = job_specs.get("stop_info")
+  if isinstance(stop_info, dict) and stop_info.get("missing_reports"):
+    stop_info["missing_reports"] = [
+      entry for entry in stop_info["missing_reports"]
+      if entry["node"] not in changed_workers or not workers[entry["node"]].get("report_cid")]
 
   emit = getattr(owner, "_emit_timeline_event", None)
   if callable(emit):
@@ -398,7 +404,7 @@ def build_stop_info(owner, job_specs, reason, actor, *, completed_pass=False, li
   """RM-269 K: `{reason, actor, at, progress}` for a job stopped now; the caller stores it on the job record.
 
   `progress` is the mean of the per-worker progress `get_job_progress` serves (live samples only), taken at
-  stop time; null when no worker has a sample. A stop after a completed pass (`soft_stop`, `max_passes`) is 100.
+  stop time; null when no worker has a sample. `missing_reports` is there when a node's report is missing. A stop after a completed pass (`soft_stop`, `max_passes`) is 100.
   """
   progress = 100.0 if completed_pass else None
   if not completed_pass:
@@ -414,9 +420,11 @@ def build_stop_info(owner, job_specs, reason, actor, *, completed_pass=False, li
       progress = None  # the stop is recorded without a percentage rather than failing the stop
   time_fn = getattr(owner, "time", None)
   now = _safe_float(time_fn(), None) if callable(time_fn) else None
+  missing = missing_reports(job_specs)
   return {
     "reason": reason,
     "actor": actor,
     "at": datetime.fromtimestamp(_time.time() if now is None else now, tz=timezone.utc).isoformat(),
     "progress": progress,
+    **({"missing_reports": missing} if missing else {}),
   }

@@ -136,6 +136,10 @@ class TestAMissingRowIsAnEndOnlyOnceConfirmed(unittest.TestCase):
     self.assertIsNone(self.read(owner, 100))
     self.assertIsNone(self.read(owner, 5000))
 
+  def test_an_end_confirmed_long_ago_does_not_halt_a_job_started_after_the_row_returned(self):
+    owner = self.node()
+    self.assertEqual([self.read(owner, now) for now in (0, 150, 300, 700)], [None, None, "engagement_not_found", None])
+
   def test_a_row_that_reads_as_ended_ends_at_once(self):
     owner = self.node()
     owner.ended = "engagement_revoked"
@@ -472,6 +476,7 @@ class TestAGivenUpNodeNeverLeavesTheJobOpen(unittest.TestCase):
   def assert_stopped_once(self, owner, *, reports):
     self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"],
                       owner.job["stop_info"]["unconfirmed_nodes"]), ("STOPPED", "engagement_revoked", ["node-b"]))
+    self.assertIn({"node": "node-b", "report_cid": None}, owner.job["stop_info"]["missing_reports"])
     self.assertEqual(len(owner.job["pass_reports"]), reports)
     self.tick(owner, owner.now + 60)
     self.assertEqual(len(owner.job["pass_reports"]), reports)
@@ -547,7 +552,7 @@ class TestAGivenUpNodeNeverLeavesTheJobOpen(unittest.TestCase):
     self.tick(owner, 460)
     self.assertEqual((owner.job["job_status"], owner.job["pass_reports"]), ("COLLECTING", []))
     owner.r1fs.values["worker-report"] = saved
-    self.tick(owner, 470)
+    self.tick(owner, 490)
     self.assert_stopped_once(owner, reports=1)
 
 
@@ -738,13 +743,13 @@ class TestAnEndSeenOnceIsKeptOnTheJobRecord(unittest.TestCase):
 
     owner.__class__ = Stored
     self.tick(owner, 100)
-    self.assertEqual(owner.job["engagement_end"], {
-      "reason": "engagement_revoked", "at": 100, "unread_since": 100, "tried_at": 100})
+    self.assertEqual(owner.job["engagement_end"], {"reason": "engagement_revoked", "at": 100})
+    self.assertEqual(owner.job["collecting"], {"since": 100, "tries": 0, "left_out": ["node-b"], "reason": None, "retry_at": 130})
     self.tick(owner, 340)
     self.assert_stopped(owner, missing=[{"node": "node-b", "report_cid": "report-b"}], reports=1)
 
-  def test_a_record_written_before_the_end_was_kept_ends_as_before(self):
-    for ended, status in (("engagement_revoked", "STOPPED"), (None, "FINALIZED")):
+  def test_a_record_without_the_new_fields_ends_and_names_the_report_that_never_read(self):
+    for ended, reason in (("engagement_revoked", "engagement_revoked"), (None, "worker_error")):
       with self.subTest(ended=ended):
         before, _ = self.unreadable_report()
         before.job["job_status"] = "COLLECTING"
@@ -752,7 +757,9 @@ class TestAnEndSeenOnceIsKeptOnTheJobRecord(unittest.TestCase):
         self.assertNotIn("engagement_end", owner.job)
         for now in (100, 340):
           self.tick(owner, now)
-        self.assertEqual((owner.job["job_status"], len(owner.job["pass_reports"])), (status, 1))
+        self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"], len(owner.job["pass_reports"])),
+                         ("STOPPED", reason, 1))
+        self.assertEqual(owner.job["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": "report-b"}])
 
   def test_a_dead_node_and_failed_engagement_reads_do_not_leave_the_job_open(self):
     owner, publish = self.failing_upload("engagement_revoked")
@@ -762,22 +769,72 @@ class TestAnEndSeenOnceIsKeptOnTheJobRecord(unittest.TestCase):
       self.tick(owner, now)
     self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"]), ("STOPPED", "engagement_revoked"))
 
-  def test_a_row_missing_after_the_cache_expired_does_not_hide_the_end(self):
-    for finalizes in (True, False):  # False: only the halt check of this node saw the end
-      with self.subTest(finalizes=finalizes):
-        owner, publish = self.failing_upload("engagement_revoked")
-        owner.reason = None
-        if finalizes:
-          self.tick(owner, 100)
-          owner._engagement_stop_reads = {}
-        else:
-          engagement_stop_state(owner, owner.job)
-        owner.ended = "engagement_not_found"
-        owner.now = 120
-        publish("node-b", error_class="report_storage_failed")
-        publish("node-a", canceled=True, report_cid="worker-report")
-        self.tick(owner, 120)
-        self.assert_stopped(owner, missing=[{"node": "node-b", "report_cid": None}], reports=1)
+  def test_a_row_missing_after_a_restart_does_not_hide_the_end(self):
+    owner, publish = self.failing_upload("engagement_revoked")
+    owner.reason = None
+    self.tick(owner, 100)
+    owner._engagement_stop_reads = {}
+    owner.ended = "engagement_not_found"
+    owner.now = 120
+    publish("node-b", error_class="report_storage_failed")
+    publish("node-a", canceled=True, report_cid="worker-report")
+    self.tick(owner, 120)
+    self.assert_stopped(owner, missing=[{"node": "node-b", "report_cid": None}], reports=1)
+
+  def test_a_report_read_during_the_wait_is_not_lost_by_a_later_failed_read(self):
+    owner, _ = self.unreadable_report()
+    for now in (100, 310):
+      self.tick(owner, now)
+    del owner.r1fs.values["worker-report"]
+    self.tick(owner, 340)
+    self.assert_stopped(owner, missing=[{"node": "node-b", "report_cid": "report-b"}], reports=1)
+
+  def test_a_store_that_fails_for_ever_after_the_reports_read_ends_the_job_and_names_every_node(self):
+    owner, saved = self.unreadable_report()
+    self.tick(owner, 100)
+    owner.r1fs.values["report-b"] = saved
+    owner.r1fs.add_json = lambda *args, **kwargs: None
+    for now in (130, 399, 400, 410, 420):
+      self.tick(owner, now)
+      self.assertEqual(owner.job["job_status"], "COLLECTING")
+    self.tick(owner, 430)
+    self.assert_stopped(owner, reports=0, missing=[{"node": "node-a", "report_cid": "worker-report"},
+                                                   {"node": "node-b", "report_cid": "report-b"}])
+
+  def test_a_store_outage_under_an_engagement_in_force_is_waited_out(self):
+    owner, saved = self.unreadable_report()
+    owner.r1fs.values["report-b"], owner.ended = saved, None
+    store, owner.r1fs.add_json = owner.r1fs.add_json, lambda *args, **kwargs: None
+    for now in (100, 500, 510, 520, 530):
+      self.tick(owner, now)
+    owner.r1fs.add_json = store
+    self.tick(owner, 540)
+    self.assertEqual((owner.job["job_status"], len(owner.job["pass_reports"])), ("FINALIZED", 1))
+    self.assertNotIn("collecting", owner.job)
+
+  def test_every_node_without_a_report_is_named_when_the_job_is_stopped_with_no_report_at_all(self):
+    owner, publish = self.failing_upload("engagement_revoked")
+    self.tick(owner, 100)
+    publish("node-b", error_class="report_storage_failed")  # node-a is dead
+    self.tick(owner, 400)
+    self.assertEqual(owner.job["job_status"], "STOPPED")
+    self.assertEqual(owner.job["stop_info"]["missing_reports"], [{"node": "node-a", "report_cid": None},
+                                                                 {"node": "node-b", "report_cid": None}])
+
+  def test_a_node_marked_finished_with_no_report_and_no_error_is_a_missing_report(self):
+    owner = self.two_nodes(None)
+    owner.job["workers"]["node-b"] = {"finished": True}
+    self.tick(owner, 100)
+    self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"], len(owner.job["pass_reports"])),
+                     ("STOPPED", "worker_error", 1))
+    self.assertEqual(owner.job["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": None}])
+
+  def test_a_report_that_arrives_after_the_stop_is_no_longer_named_as_missing(self):
+    owner, publish = self.failing_upload(None)
+    publish("node-b", error_class="report_storage_failed")
+    self.assertEqual([entry["node"] for entry in owner.job["stop_info"]["missing_reports"]], ["node-a", "node-b"])
+    publish("node-a", canceled=True, report_cid="worker-report")
+    self.assertEqual(owner.job["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": None}])
 
   def test_a_pass_without_the_report_a_node_could_not_store_never_ends_as_complete(self):
     for change in ("the row returns", "an older node rewrites the record"):
@@ -800,7 +857,8 @@ class TestAnEndSeenOnceIsKeptOnTheJobRecord(unittest.TestCase):
             owner.r1fs.add_json = store
           self.tick(owner, 180)
           self.assert_stopped(owner, missing=[{"node": "node-b", "report_cid": None}], reports=1)
-          self.assertEqual(owner.executor.submissions, [])
+          report = owner.r1fs.values[owner.job["pass_reports"][0]["report_cid"]]
+          self.assertEqual((report["aborted"], set(report["worker_reports"])), (True, {"node-a"}))
 
   def test_an_excused_node_does_not_keep_the_job_open_for_a_dead_one_when_the_row_returns(self):
     owner, publish = self.failing_upload("engagement_revoked")
@@ -878,7 +936,7 @@ class TestAnEndSeenOnceIsKeptOnTheJobRecord(unittest.TestCase):
     self.tick(owner, 350)
     self.assert_stopped(owner, missing=[{"node": "node-b", "report_cid": "report-b"}], reports=1)
 
-  def test_a_report_that_fails_again_after_it_was_read_gets_the_whole_wait(self):
+  def test_a_report_that_fails_again_after_it_was_read_is_still_in_the_pass(self):
     owner, saved = self.unreadable_report()
     self.tick(owner, 100)
     owner.r1fs.values["report-b"] = saved
@@ -887,7 +945,9 @@ class TestAnEndSeenOnceIsKeptOnTheJobRecord(unittest.TestCase):
     owner.r1fs.add_json = store
     del owner.r1fs.values["report-b"]
     self.tick(owner, 350)
-    self.assertEqual((owner.job["job_status"], owner.job["pass_reports"]), ("COLLECTING", []))
+    self.assertEqual((owner.job["job_status"], len(owner.job["pass_reports"])), ("FINALIZED", 1))
+    report = owner.r1fs.values[owner.job["pass_reports"][0]["report_cid"]]
+    self.assertEqual(set(report["worker_reports"]), {"node-a", "node-b"})
 
   def test_a_launch_that_failed_after_the_end_stays_a_worker_error(self):
     owner, publish = self.failing_upload("engagement_revoked")
