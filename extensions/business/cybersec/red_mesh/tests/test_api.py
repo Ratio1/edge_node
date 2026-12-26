@@ -2819,8 +2819,24 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {}}, []))
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
-    plugin._build_job_archive = MagicMock()
-    plugin._clear_live_progress = MagicMock()
+    stored = {"QmConfigCID": plugin.r1fs.get_json.return_value | {"execution_binding": job_specs["execution_binding"]}}
+
+    def add_json(data, show_logs=True):
+      stored[f"QmCID{len(stored)}"] = data
+      return f"QmCID{len(stored) - 1}"
+
+    plugin.r1fs.add_json.side_effect = add_json
+    plugin.r1fs.get_json.side_effect = lambda cid, **kwargs: stored.get(cid)
+    records = {("test-instance", "test-job"): job_specs}
+    plugin.chainstore_hget.side_effect = lambda hkey, key: records.get((hkey, key))
+    plugin.chainstore_hset.side_effect = lambda hkey, key, value, **kwargs: records.update({(hkey, key): value}) or True
+    plugin._redact_job_config = PentesterApi01Plugin._redact_job_config
+    plugin._compute_ui_aggregate.return_value.to_dict.return_value = {}
+    plugin._build_job_archive = MagicMock(
+      side_effect=lambda *args: PentesterApi01Plugin._build_job_archive(plugin, *args))
+    # The archive build clears the live rows, and only once the archive is stored: a row may hold a report's only CID.
+    plugin._clear_live_progress = MagicMock(
+      side_effect=lambda *args: self.assertTrue(plugin.chainstore_hget(hkey="test-instance", key="test-job")["job_cid"]))
     plugin._log_audit_event = MagicMock()
 
     PentesterApi01Plugin._maybe_finalize_pass(plugin)
@@ -2828,7 +2844,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     self.assertEqual(job_specs["job_status"], "STOPPED")
     self.assertIsNone(job_specs.get("next_pass_at"))
     plugin._build_job_archive.assert_called_once_with(job_specs["job_id"], job_specs)
-    plugin._clear_live_progress.assert_called_once()
+    plugin._clear_live_progress.assert_called_once_with("test-job", ["worker-A", "worker-B"])
     plugin._log_audit_event.assert_called_once_with("continuous_pass_cap_reached", {
       "job_id": job_specs["job_id"],
       "pass_nr": MAX_CONTINUOUS_PASSES,
