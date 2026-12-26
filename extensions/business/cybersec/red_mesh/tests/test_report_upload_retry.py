@@ -1,6 +1,8 @@
 """A node whose report upload fails keeps the report and tries again; the job waits for it, and always ends."""
+from collections import Counter
 from copy import deepcopy
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock
@@ -24,14 +26,15 @@ def plugin_class():
 
 
 class Store:
-  """The file store of every node; `down` fails each call, `hold` keeps an upload running until it is set."""
+  """The file store of every node; `down` fails each call, `hold` keeps an upload of the first job running until it is
+  set."""
 
   def __init__(self, values):
     self.values, self.down, self.hold, self.uploads, self.deleted = values, False, None, 0, []
 
   def add_json(self, value, **kwargs):
     self.uploads += 1
-    if self.hold is not None and not value.get("scan_metrics"):
+    if self.hold is not None and value.get("start_port") == 444:
       self.hold.wait(10)
     if self.down:
       raise OSError("store down")
@@ -255,23 +258,61 @@ class TestAFailedReportUploadIsTriedAgain(unittest.TestCase):
     self.assertEqual((mesh.job["job_status"], mesh.job["stop_info"]["reason"], mesh.job["stop_info"]["missing_reports"]),
                      ("STOPPED", "worker_unreachable", [{"node": "node-c", "report_cid": None}]))
 
-  def test_another_job_is_closed_while_an_upload_hangs(self):
+  def test_another_job_is_closed_and_confirms_its_stop_while_a_first_upload_hangs(self):
     mesh = Mesh()
-    mesh.store.down = True
-    mesh.node_tick(100)
     mesh.store.hold = threading.Event()
     self.addCleanup(mesh.store.hold.set)
-    mesh.node_tick(115, wait=False)
-    self.assertTrue(mesh.node._report_uploads["job-1"]["thread"].is_alive())
-    hold, mesh.store.hold, mesh.store.down = mesh.store.hold, None, False
-    mesh.jobs["job-2"] = {**deepcopy(mesh.job), "job_id": "job-2"}
+    mesh.jobs["job-2"] = {**deepcopy(mesh.job), "job_id": "job-2", "job_status": "STOPPED",
+                          "stop_info": {"reason": "operator", "at": "1970-01-01T00:01:39+00:00"}}
     mesh.scan("job-2", (80,))
-    mesh.node_tick(120, wait=False)
+    mesh.node_tick(100, wait=False)
+    self.assertNotIn("report_cid", mesh.row)
     self.assertIsNotNone(mesh.live[f"job-2:{ME}"]["report_cid"])
-    self.assertEqual(list(mesh.node._report_uploads), ["job-1"])
-    hold.set()
-    mesh.node_tick(125)
+    self.assertTrue(stop_confirmation(mesh.jobs["job-2"], mesh.live, 101)["stop_confirmed"])
+    mesh.store.hold.set()
+    mesh.node_tick(105)
     self.assertIsNotNone(mesh.row["report_cid"])
+
+  def test_an_upload_that_works_at_once_closes_the_job_in_the_same_tick(self):
+    mesh = Mesh()
+    mesh.node_tick(100, wait=False)
+    self.assertIsNotNone(mesh.row["report_cid"])
+    mesh.launcher_tick(100)
+    self.assertEqual((mesh.job["job_status"], mesh.pass_nodes()), ("FINALIZED", {"node-a", ME}))
+
+  def test_seven_jobs_with_slow_uploads_all_get_their_retries(self):
+    mesh = Mesh()
+    tries, ends = Counter(), {}
+
+    def add_json(report, **kwargs):  # 90 s a call; the first two of each job time out
+      port, end = report["start_port"], mesh.launcher.now + 90
+      tries[port] += 1
+      if threading.current_thread() is threading.main_thread():
+        mesh.launcher.now = end  # a call on the tick holds the tick
+      else:
+        ends[threading.current_thread()] = end
+        while mesh.launcher.now < end:
+          time.sleep(0.001)
+      if tries[port] < 3:
+        raise OSError("timeout")
+      return f"report-{port}"
+
+    mesh.store.add_json = add_json
+    self.addCleanup(setattr, mesh.launcher, "now", 10 ** 6)
+    ports = [444, *range(1, 7)]
+    for port in ports[1:]:
+      mesh.jobs[f"job-{port + 1}"] = {**deepcopy(mesh.job), "job_id": f"job-{port + 1}"}
+      mesh.scan(f"job-{port + 1}", (port,))
+    now = 100
+    while now <= 400:
+      mesh.launcher.now = now
+      for thread, end in list(ends.items()):
+        if end <= now:
+          thread.join(10)
+      mesh.node_tick(now, wait=False)
+      now = max(now, mesh.launcher.now) + 5
+    self.assertEqual(tries, Counter({port: 3 for port in ports}))
+    self.assertEqual({row.get("report_cid") for row in mesh.live.values()}, {f"report-{port}" for port in ports})
 
   def test_an_upload_that_hangs_past_the_bound_is_given_up_and_published_if_it_ends_after_all(self):
     mesh = Mesh()
@@ -342,6 +383,19 @@ class TestAResultOfADeletedJobIsDropped(unittest.TestCase):
       mesh.node_tick(now)
     self.assert_nothing_left(mesh, stored)
     self.assertEqual(mesh.store.uploads, 1)
+
+  def test_a_first_upload_that_ends_after_the_delete_leaves_no_file(self):
+    mesh = Mesh()
+    stored = set(mesh.store.values)
+    mesh.store.hold = threading.Event()
+    self.addCleanup(mesh.store.hold.set)
+    mesh.node_tick(100, wait=False)
+    self.delete(mesh)
+    mesh.node_tick(105, wait=False)
+    mesh.store.hold.set()
+    mesh.node_tick(110)
+    self.assert_nothing_left(mesh, stored)
+    self.assertEqual(mesh.store.deleted, ["artifact-1"])
 
   def test_an_upload_that_ends_after_the_delete_leaves_no_file(self):
     mesh = Mesh()

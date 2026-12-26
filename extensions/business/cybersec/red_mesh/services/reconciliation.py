@@ -20,8 +20,9 @@ DEFAULT_DISTRIBUTED_JOB_RECONCILIATION_CONFIG = {
   "LIVE_HSYNC_FALLBACK_DEFAULT_PEERS": True,
 }
 
-# When a node tries again to store a report, in seconds after the first failure. The last try comes after the launcher's
-# wait for an unreadable report (`REPORT_READ_RETRY_SECONDS`), so an outage that one survives does not lose the upload.
+# When a node tries again to store a report, in seconds after its first try began; a try that takes longer delays the
+# next one. The last try comes after the launcher's wait for an unreadable report (`REPORT_READ_RETRY_SECONDS`), so an
+# outage that one survives does not lose the upload.
 REPORT_UPLOAD_RETRY_AT = (15, 45, 105, 195, 300)
 # How long both sides wait for such a report at most: the last try plus the time it may take. Then it is a failed upload.
 REPORT_UPLOAD_WAIT_SECONDS = 420
