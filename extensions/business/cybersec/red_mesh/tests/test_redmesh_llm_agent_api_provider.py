@@ -1075,6 +1075,24 @@ class RemoteTargetSettingsTests(unittest.TestCase):
     self.assertEqual((result["choices"][0]["message"]["content"], analysis["content"]), ("I am (hidden)",) * 2)
     self.assertEqual(result["model"], "local-model")
 
+  def test_every_model_name_field_of_a_chat_reply_hides_a_key_like_name(self):
+    named, asked = "0f9a8b7c6d5e4f3a2b1c0d9e", "9e8d7c6b5a4f3e2d1c0b9a8f"
+    text = f"{named} scanned a ProLiantDL380Gen10Plus for {asked}"
+    for remote, field in ((True, "model"), (True, "MODEL_NAME"), (False, "model"), (False, "MODEL_NAME")):
+      payload = {field: named, "choices": [{"message": {"content": text}}]}
+      for status in (200, 503):
+        with self.subTest(remote=remote, field=field, status=status), _stub_llm(status, payload) as server:
+          card = {**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url} if remote else {}
+          result = _make_plugin(card, inference_env=server.env).chat(messages=MESSAGES, model=asked)
+
+          if status == 503:
+            self.assertEqual(result["result"]["requested_model"], "(hidden)")
+            continue
+          self.assertEqual(result[field], "(hidden)")
+          self.assertEqual(result.get("requested_model", "(hidden)"), "(hidden)")
+          self.assertEqual(
+            result["choices"][0]["message"]["content"], "(hidden) scanned a ProLiantDL380Gen10Plus for (hidden)")
+
   def test_a_model_name_with_a_key_after_an_alias_is_hidden_as_a_whole(self):
     pasted = "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
     for alias in ("alias/", "a" * 600 + "/"):
@@ -1243,12 +1261,12 @@ class RemoteTargetSettingsTests(unittest.TestCase):
       ("glpat-AbCdEf-GhIjKl_Mn", "(hidden)"), ("ghp_Ab12Cd34Ef56Gh78Ij90", "(hidden)"),
     ):
       text = f'{json.dumps({"model": name})} and {name}'
-      reply = {"model": name, "choices": [{"message": {"content": text}}]}
+      reply = {"metadata": {"model": name}, "choices": [{"message": {"content": text}}]}
       with self.subTest(name=name), _stub_llm(payload=reply) as server:
         result = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url}).chat(messages=MESSAGES)
 
         self.assertEqual(
-          (result["model"], result["choices"][0]["message"]["content"]),
+          (result["metadata"]["model"], result["choices"][0]["message"]["content"]),
           (expected, f'{json.dumps({"model": expected})} and {expected}'))
 
   def test_a_request_field_or_address_with_a_secret_is_not_shown_by_a_scan_analysis(self):
@@ -1362,10 +1380,10 @@ class RemoteTargetSettingsTests(unittest.TestCase):
       "glpat-AbCdEf-GhIjKl_Mn",
     ):
       with self.subTest(pasted=pasted):
-        self.assertEqual(agent_api._shown_model(pasted), "(hidden)")
+        self.assertEqual(agent_api._without_secrets(pasted, None, pasted), "(hidden)")
     for named in ("hf_tiny-llm-7b", "org/AIza-7b-chat", "glpat-llm-7b-chat", "hf.co/org/Model-7B-GGUF"):
       with self.subTest(named=named):
-        self.assertEqual(agent_api._shown_model(named), named)
+        self.assertEqual(agent_api._without_secrets(named, None, named), named)
 
   def test_a_reply_shows_a_short_sk_model_name_and_hides_a_key(self):
     for named, expected in (("sk-model-7b", "sk-model-7b"), ("sk-Ab12Cd34Ef56", "(hidden)")):

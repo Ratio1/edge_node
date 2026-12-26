@@ -358,26 +358,22 @@ _JSON_START = rf'\A\s*(?={_JSON_STRING}\s*\Z)"|[{{\[]'  # a text that is one str
 _JSON_TOKEN_RE = re.compile(rf'({_JSON_STRING})(\s*:)?|[{{}}]')
 
 
-def _shown_model(model: str) -> str:
-  """The model id as it may be shown: a value that can be a pasted key is hidden."""
-  return _HIDDEN_MODEL if _KEY_LIKE_RE.search(model) else model
-
-
-def _hide_key_like_models(reply: Any) -> List[str]:
+def _hide_key_like_models(reply: List[Any]) -> List[str]:
   """
-  Hide in place every text with a prefixed key under a model name key, at any depth. Return those keys, and the ones
-  under such a key in JSON inside a text.
+  Hide in place the texts under a model name key: at the top of `reply[0]` those that look like a key, deeper those with
+  a prefixed key. Return what was hidden, and the prefixed keys under such a key in JSON inside a text.
   """
   hidden = []
   pending = [(reply, False)]
   while pending:
     node, names_model = pending.pop()
+    pattern = _KEY_LIKE_RE if node is reply[0] else _PREFIXED_KEY_RE
     for key, value in node.items() if isinstance(node, dict) else enumerate(node):
       is_name = names_model or isinstance(key, str) and key.lower() in _MODEL_NAME_KEYS
       if isinstance(value, (dict, list)):
         pending.append((value, is_name))
-      elif is_name and isinstance(value, str) and _PREFIXED_KEY_RE.search(value):
-        hidden += _PREFIXED_KEY_RE.findall(value)
+      elif is_name and isinstance(value, str) and pattern.search(value):
+        hidden += [value] if node is reply[0] else pattern.findall(value)
         node[key] = _HIDDEN_MODEL
       elif isinstance(value, str):
         hidden += [found for name in _QUOTED_MODEL_RE.findall(value) for found in _PREFIXED_KEY_RE.findall(name)]
@@ -401,8 +397,9 @@ def _secret_pattern(secret: str) -> str:
 
 def _without_secrets(reply: Any, credential: Optional[str], *models: Optional[str]) -> Any:
   """
-  The finished `reply` of an endpoint without the credential of the call, without key-like model names among `models`
-  (configured or asked for), and without prefixed keys that `reply` names as a model. Only text and dict keys change, also in JSON inside a text.
+  The finished `reply` of an endpoint without the credential of the call, without the key-like model names of `models`
+  and of the top of `reply`, and without prefixed keys that it names as a model deeper. Only text and dict keys change,
+  also in JSON inside a text.
   """
   # simplicity: only 16 names, and 512 characters and 8 slashes of each, are looked for in other text, as names come
   # from outside; revisit when a provider has longer names.
