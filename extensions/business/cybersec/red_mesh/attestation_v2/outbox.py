@@ -440,7 +440,8 @@ def _advance(store, sink, row, lookups=None, listed=None):
   record hash (rows written before the file-hash ruling), unless its old hash is already on chain; a file hash that is
   not 64 lowercase hex fails the row (`InvalidFileHash`). A file row whose bytes another listed row sent first
   (`listed`) is anchored by that record: `duplicate` is set and the tx hash is that row's. `anchored_at` is the
-  chain's time of the record that holds the hash (a duplicate's may precede its item).
+  chain's time of the record that holds the hash (a duplicate's may precede its item), never this node's clock: a
+  confirmed row whose time is not read yet stays sent, marked `on_chain`, asks again every drain and is never requeued.
   """
   before = dict(row)
 
@@ -495,11 +496,16 @@ def _advance(store, sink, row, lookups=None, listed=None):
   if row["status"] == SENT:
     try:
       if sink.confirm(row["hash"]):
-        row["anchored_at"] = sink.attested_at(row["hash"]) or int(time.time())
-        row["status"], row["last_error"] = ANCHORED, None
-        if "stored_at" in row and row["anchored_at"] - row["stored_at"] > LATE_SECONDS:
-          row[ANCHORED_LATER] = True
-      elif time.time() - (row.get("sent_at") or 0) >= REQUEUE_SECONDS and not sink.landed(row["hash"]):
+        row["on_chain"] = True  # set before the time is read: that read may fail or come from a server that is behind
+        attested_at = sink.attested_at(row["hash"])
+        if attested_at:
+          row["anchored_at"] = attested_at
+          row["status"], row["last_error"] = ANCHORED, None
+          del row["on_chain"]
+          if "stored_at" in row and attested_at - row["stored_at"] > LATE_SECONDS:
+            row[ANCHORED_LATER] = True
+      elif (not row.get("on_chain") and time.time() - (row.get("sent_at") or 0) >= REQUEUE_SECONDS
+            and not sink.landed(row["hash"])):
         row["status"], row["last_error"] = QUEUED, "Unconfirmed"
         row["attempts"] += 1
     except Exception as exc:

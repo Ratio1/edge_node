@@ -306,6 +306,41 @@ class TestOutbox(unittest.TestCase):
     drain(self.owner, sink)
     self.assertEqual(self.rows()["t1\x1fk"]["status"], "sent")
 
+  def test_a_confirmed_row_whose_chain_time_is_unread_waits_for_it_and_is_never_queued_again(self):
+    class OutOfStep(FakeAnchorSink):
+      """`confirm` reads a server that holds the record; the time is then asked of one that does not have it yet."""
+      time_read = staticmethod(lambda: 0)
+
+      def attested_at(self, hash_hex):
+        return self.time_read()
+
+    def refused():
+      raise SinkTransientError("HTTPError")
+
+    attested = int(time.time()) - 90 * 24 * 3600  # an earlier record of the same hash: far from this node's clock
+    for index, unread in enumerate((lambda: 0, refused)):
+      with self.subTest(index=index):
+        key, sink = f"k{index}", OutOfStep()
+        event(self.owner, event_key=key)
+        drain(self.owner, sink)
+        sink.mine()
+        sink.time_read = unread
+        drain(self.owner, sink)
+        row = self.rows()[f"t1\x1f{key}"]
+        self.assertEqual((row["status"], row.get("anchored_at")), ("sent", None))
+
+        # past the requeue wait every read is answered by the server that is behind
+        self.rows()[f"t1\x1f{key}"] = {**row, "sent_at": row["sent_at"] - outbox.REQUEUE_SECONDS}
+        sink.confirm = sink.landed = lambda hash_hex: False
+        drain(self.owner, sink)
+        self.assertEqual((self.rows()[f"t1\x1f{key}"]["status"], len(sink.sends)), ("sent", 1))
+
+        del sink.confirm, sink.landed
+        sink.time_read = lambda: attested
+        drain(self.owner, sink)
+        row = self.rows()[f"t1\x1f{key}"]
+        self.assertEqual((row["status"], row["anchored_at"], row["last_error"]), ("anchored", attested, None))
+
   def test_a_drain_stops_at_the_row_where_keep_going_turns_false(self):
     event(self.owner, tenant_id="t1")
     event(self.owner, tenant_id="t2")

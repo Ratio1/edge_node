@@ -1,5 +1,6 @@
 """Where an anchor goes: the interface, a fake for tests, and the errors a sink raises. The real sender is
 `registry.RegistrySink` (RM-345)."""
+import time
 
 
 class SinkTransientError(RuntimeError):
@@ -70,3 +71,6 @@ class FakeAnchorSink(AnchorSink):
 
   def confirm(self, hash_hex):
     return hash_hex in self.chain
+
+  def attested_at(self, hash_hex):
+    return int(time.time()) if hash_hex in self.chain else 0
