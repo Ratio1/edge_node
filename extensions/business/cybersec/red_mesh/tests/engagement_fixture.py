@@ -24,6 +24,13 @@ def legacy_engagement(service, actor, tenant_id, request_id, display_name, valid
           "data": service._engagement_row(service.store.get("engagement", tenant_id, engagement_id), tenant)}
 
 
+def legacy_document(plugin, actor, tenant_id, filename, content_b64, kind, title, comment=""):
+  """The reference of a file stored by the engagement upload, which is refused since only a draft makes an engagement."""
+  from extensions.business.cybersec.red_mesh.services.engagement_documents import store_engagement_document
+  return store_engagement_document(plugin._document_store(), filename=filename, content_b64=content_b64, kind=kind,
+                                   title=title, comment=comment, tenant_id=tenant_id, uploaded_by=actor["account_id"])["ref"]
+
+
 def legacy_plugin_engagement(plugin, actor, tenant_id, request_id, display_name, valid_from, valid_until, context,
                              assets, document_refs=None, **fields):
   """`legacy_engagement` with its uploaded files bound and its anchors written, as it stands on a live deployment."""

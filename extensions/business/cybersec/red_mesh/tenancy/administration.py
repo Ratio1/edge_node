@@ -1458,14 +1458,6 @@ class TenantAdministrationService:
         block["supersedes"], block["superseded_by"], contract_id != in_force))
     return entries
 
-  @_endpoint
-  def authorize_engagement_create(self, actor, tenant_id):
-    """The plugin stores an uploaded document outside this lock, and only after this check."""
-    tenant, account = self._authorized_tenant(actor, tenant_id, "engagements:create")
-    if tenant.get("contract") is None:
-      raise AdministrationDenied(400, "contract_required")
-    return {"accountId": account.account_id}
-
   @staticmethod
   def _engagement_request(display_name, valid_from, valid_until, context, assets,
                           documents, supersedes, roe=None):

@@ -256,7 +256,7 @@ class TestTenantEngagementLaunch(unittest.TestCase):
     self.assertIsNone(self.service.engagement_end_reason(self.tenant, engagement_id))
 
   def test_an_engagement_of_another_tenant_is_not_found(self):
-    other = self.new_tenant("other", contract=True)
+    other = self.new_tenant("other")
     self.request = str(uuid4())
     foreign = legacy_engagement(self.service, **self.fields(tenant_id=other))
     self.assertTrue(foreign["success"], foreign)

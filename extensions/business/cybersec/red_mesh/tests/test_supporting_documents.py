@@ -15,7 +15,7 @@ from extensions.business.cybersec.red_mesh.tenancy.engagements import engagement
 from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
 
 from .asset_fixture import pick
-from .engagement_fixture import legacy_plugin_engagement
+from .engagement_fixture import legacy_document, legacy_plugin_engagement
 from .test_amendment_activation import _AmendmentCase
 from .test_engagement_drafts import COMPLETE, NOTES_PDF, PACK_PDF, SCHEDULE_PDF
 from .test_tenant_contracts import SHARED_C
@@ -147,8 +147,7 @@ class TestDraftAdditions(_SupportingCase):
   def old_engagement_tenant(self):
     """A tenant with one engagement holding a signed agreement, a consent and an other document."""
     tenant_id, _ = self.scenario()
-    refs = [ok(self, self.plugin.upload_engagement_document(
-              self.actor, tenant_id, "doc.pdf", b64(raw), kind, title, ""))["ref"]
+    refs = [legacy_document(self.plugin, self.actor, tenant_id, "doc.pdf", b64(raw), kind, title)
             for raw, kind, title in ((PACK_PDF, "agreement", "Signed"), (SCHEDULE_PDF, "third_party_consent", "Consent"),
                                      (NOTES_PDF, "other", "Notes"))]
     old_id = ok(self, legacy_plugin_engagement(

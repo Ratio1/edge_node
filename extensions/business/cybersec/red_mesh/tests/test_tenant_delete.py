@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from .signed_pdf_fixture import signed_variant
 from .asset_fixture import pick, register_asset
-from .engagement_fixture import legacy_plugin_engagement
+from .engagement_fixture import legacy_document, legacy_plugin_engagement
 from .test_tenant_administration import FakeAdministrationStore
 from .contract_fixture import install_contract
 
@@ -53,10 +53,7 @@ class TestTenantDelete(unittest.TestCase):
     self.events.clear()
 
   def upload(self, title, kind="agreement", raw=PDF):
-    uploaded = self.plugin.upload_engagement_document(self.actor, self.tenant, "doc.pdf",
-                                                      base64.b64encode(raw).decode("ascii"), kind, title)
-    self.assertTrue(uploaded["success"], uploaded)
-    return uploaded["data"]["ref"]
+    return legacy_document(self.plugin, self.actor, self.tenant, "doc.pdf", base64.b64encode(raw).decode("ascii"), kind, title)
 
   def remove_members(self):
     self.storage.account("initial", memberships=[])

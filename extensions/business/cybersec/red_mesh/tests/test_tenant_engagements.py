@@ -36,14 +36,14 @@ class TestTenantEngagements(unittest.TestCase):
     self.service = TenantAdministrationService(CstoreAuthAccountReader(self.owner), self.store,
       tenant_node_jobs_reader=lambda tenant_id, node_address: False)
     self.actor = {"account_id": "creator"}
-    self.tenant = self.new_tenant("tenant", contract=True)
+    self.tenant = self.new_tenant("tenant")
     self.request = str(uuid4())
     # RM-125 phase 2b: an engagement picks registered assets of its tenant.
     self.net, self.web, self.model = (register_asset(self.service, self.actor, self.tenant, target, name)
                                       for target, name in ((NETWORK, "Edge gateway"), (WEBAPP, "Customer portal"),
                                                            (MODEL, "Support bot")))
 
-  def new_tenant(self, domain, contract):
+  def new_tenant(self, domain):
     request, admin = str(uuid4()), "initial" if domain == "tenant" else "initial-" + domain
     self.owner.account(admin)
     prepared = self.service.prepare_tenant(self.actor, request, domain.title(), domain, admin, **contract_terms())
@@ -51,11 +51,6 @@ class TestTenantEngagements(unittest.TestCase):
     tenant = prepared["data"]["tenantId"]
     self.owner.grant(admin, tenant)
     self.assertTrue(self.service.activate_tenant(self.actor, request)["success"])
-    if not contract:
-      # A tenant created before contracts were required: its record and receipt carry no terms.
-      for row in self.owner.data.values():
-        if isinstance(row, dict) and row.get("tenant_id") == tenant:
-          row.pop("legal", None), row.pop("contract", None)
     return tenant
 
   def default_assets(self, tenant_id):
@@ -140,10 +135,6 @@ class TestTenantEngagements(unittest.TestCase):
       self.assertNotIn('"store"', text)
       self.assertNotIn("r1fs", text)
 
-  def test_a_tenant_without_a_contract_takes_no_engagement_document(self):
-    legacy = self.new_tenant("legacy", contract=False)
-    self.refused(self.service.authorize_engagement_create(self.actor, legacy), 400, "contract_required")
-
   def test_each_asset_carries_its_scope_and_the_engagement_hashes_as_v5(self):
     # RM-251, RM-277: the default is "all"; a restricted scope is stored sorted and merged, per asset.
     default = self.create()["data"]
@@ -189,7 +180,7 @@ class TestTenantEngagements(unittest.TestCase):
     self.owner.account("scoped-pentester", memberships=[{"role": "super_pentester", "tenant_id": self.tenant}])
     self.owner.account("pentester", memberships=[{"role": "tenant_pentester", "tenant_id": self.tenant}])
     self.owner.account("viewer", memberships=[{"role": "tenant_user", "tenant_id": self.tenant}])
-    other = self.new_tenant("other", contract=True)
+    other = self.new_tenant("other")
     self.owner.account("elsewhere", memberships=[{"role": "super_pentester", "tenant_id": other}])
     # Owner, 2026-09-28: only a Super-Tenant Admin manages engagements; a Super-Pentester reads
     # their documents (Q5) but neither creates nor revokes.

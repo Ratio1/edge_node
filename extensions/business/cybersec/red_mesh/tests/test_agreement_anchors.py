@@ -41,6 +41,7 @@ from extensions.business.cybersec.red_mesh.repositories.cstore import Attestatio
 from extensions.business.cybersec.red_mesh.services.tenant_contract import document_signer
 
 from .asset_fixture import pick
+from .engagement_fixture import legacy_document
 from .signed_pdf_fixture import signed_variant
 from .test_engagement_drafts import SCHEDULE_PDF
 from .test_supporting_documents import PNG_A, PNG_B, PNG_C, _SupportingCase, b64
@@ -115,9 +116,8 @@ class _AnchorCase(_SupportingCase):
     return node
 
   def upload_document(self, tenant_id, kind, title, raw=PNG_A):
-    uploaded = self.plugin.upload_engagement_document(self.actor, tenant_id, "file.pdf" if raw.startswith(b"%PDF") else "file.png",
-                                                      b64(raw), kind, title, "")
-    return ok(self, uploaded)["ref"]
+    return legacy_document(self.plugin, self.actor, tenant_id, "file.pdf" if raw.startswith(b"%PDF") else "file.png",
+                           b64(raw), kind, title)
 
   def engagement_with(self, tenant_id, *documents, request_id=None):
     refs = [self.upload_document(tenant_id, *document) for document in documents]
@@ -302,8 +302,6 @@ class TestActivationAnchors(_AnchorCase):
     puts = len(self.documents.puts)
     for title in ("Engagement pack", " Generated engagement pack (unsigned) "):
       for raw, kind in ((signed_variant("letter"), "agreement"), (PNG_A, "other")):
-        refused(self, self.plugin.upload_engagement_document(
-          self.actor, tenant_id, "file.pdf" if kind == "agreement" else "file.png", b64(raw), kind, title, ""), 400, "document_invalid")
         refused(self, self.add_to_draft(open_draft, raw, kind, title), 400, "document_invalid")
         refused(self, self.add(tenant_id, engagement_id, raw, kind=kind, title=title), 400, "document_invalid")
     self.assertEqual(len(self.documents.puts), puts)  # nothing was stored

@@ -14,7 +14,7 @@ from .signed_pdf_fixture import signed_variant
 from .asset_fixture import pick, register_asset
 from .test_tenant_administration import FakeAdministrationStore
 from .contract_fixture import install_attestation, install_contract
-from .engagement_fixture import legacy_plugin_engagement
+from .engagement_fixture import legacy_document, legacy_plugin_engagement
 
 PDF = signed_variant("fixture signed authorization")
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
@@ -62,13 +62,9 @@ class TestTenantEngagementPlugin(unittest.TestCase):
     model = create_model("EngagementRequest", **fields)
     return endpoint(**model.model_validate_json(json.dumps(body)).model_dump())
 
-  def upload(self, raw=PDF, filename="permission.pdf", actor=None, kind="agreement", title="Permission letter",
-             comment=""):
-    uploaded = self.call_json("upload_engagement_document", actor=actor or self.actor, tenant_id=self.tenant,
-                              filename=filename, content_b64=base64.b64encode(raw).decode("ascii"),
-                              kind=kind, title=title, comment=comment)
-    self.assertTrue(uploaded["success"], uploaded)
-    return uploaded["data"]["ref"]
+  def upload(self, raw=PDF, filename="permission.pdf", kind="agreement", title="Permission letter", comment=""):
+    return legacy_document(self.plugin, self.actor, self.tenant, filename, base64.b64encode(raw).decode("ascii"),
+                           kind, title, comment)
 
   def stored(self, uploaded_by="creator", tenant_id=None):
     """An envelope written directly, for owners the endpoint would never stamp."""
@@ -139,20 +135,27 @@ class TestTenantEngagementPlugin(unittest.TestCase):
                                   engagement_id=engagement["engagementId"], reason="x"), 403, "forbidden")
     self.assertEqual(len([ref for ref in self.documents.envelopes if ref != "doc-fixture"]), 2)
 
-  def test_upload_works_with_pentesting_off_and_refuses_bad_files_and_labels(self):
-    self.assertTrue(self.plugin.update_tenant_allow_pentester(self.actor, self.tenant, False)["success"])
-    self.upload()
+  def test_an_upload_outside_a_draft_is_refused_with_the_draft_path_and_stores_nothing(self):
+    puts, writes = len(self.documents.puts), len(self.storage.writes)
+    for kind, raw, filename in (("agreement", PDF, "a.pdf"), ("other", PNG, "a.png")):
+      with self.subTest(kind=kind):
+        self.refused(self.call_json("upload_engagement_document", actor=self.actor, tenant_id=self.tenant,
+                                    filename=filename, content_b64=base64.b64encode(raw).decode("ascii"),
+                                    kind=kind, title="RoE"), 400, "engagement_via_draft")
+    self.assertEqual((len(self.documents.puts), len(self.storage.writes)), (puts, writes))
+
+  def test_a_bad_file_or_label_is_refused_before_it_is_stored(self):
     content = base64.b64encode(PDF).decode("ascii")
-    self.refused(self.call_json("upload_engagement_document", actor=self.actor, tenant_id=self.tenant,
-                                filename="a.txt", content_b64=base64.b64encode(b"plain").decode("ascii"),
-                                kind="agreement", title="RoE"),
-                 400, "document_type_not_pdf")
+    store = lambda filename, content_b64, **labels: contract_result(lambda: self.store_engagement_document(
+      self.documents, filename=filename, content_b64=content_b64, tenant_id=self.tenant, uploaded_by="creator",
+      **{"kind": None, "title": None, **labels}))
     before = len(self.documents.puts)
+    self.refused(store("a.txt", base64.b64encode(b"plain").decode("ascii"), kind="agreement", title="RoE"),
+                 400, "document_type_not_pdf")
     for labels in ({"kind": "roe", "title": "RoE"}, {"kind": "agreement", "title": ""},
                    {"kind": "agreement"}, {"kind": "other", "title": "Note", "comment": "x" * 2001}):
       with self.subTest(labels=labels):
-        self.refused(self.call_json("upload_engagement_document", actor=self.actor, tenant_id=self.tenant,
-                                    filename="a.pdf", content_b64=content, **labels), 400, "document_invalid")
+        self.refused(store("a.pdf", content, **labels), 400, "document_invalid")
     self.assertEqual(len(self.documents.puts), before)
 
   def test_documents_must_be_this_tenants_this_creators_and_intact(self):
@@ -205,16 +208,6 @@ class TestTenantEngagementPlugin(unittest.TestCase):
     self.refused(self.call_json("create_engagement", actor={"account_id": "viewer"}, **request), 403, "forbidden")
     self.refused(self.call_json("create_engagement", actor={"account_id": "stranger"}, **request), 404, "not_found")
     self.assertEqual((len(self.storage.writes), reads, self.events), (writes, [], []))
-
-  def test_a_tenant_without_a_contract_uploads_nothing(self):
-    for key, row in self.storage.data.items():
-      if isinstance(row, dict) and row.get("tenant_id") == self.tenant and row.get("kind") in ("tenant", "receipt"):
-        row.pop("legal", None), row.pop("contract", None)
-    before = len(self.documents.puts)
-    self.refused(self.call_json("upload_engagement_document", actor=self.actor, tenant_id=self.tenant,
-                                filename="a.pdf", content_b64=base64.b64encode(PDF).decode("ascii"),
-                                kind="agreement", title="RoE"), 400, "contract_required")
-    self.assertEqual(len(self.documents.puts), before)
 
   def test_the_signer_recorded_at_upload_is_read_back_from_the_bound_agreement(self):
     # RM-338: an agreement is a signed PDF; its signer survives the binding and a reload.
