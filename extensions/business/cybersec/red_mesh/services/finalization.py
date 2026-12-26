@@ -1018,7 +1018,8 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     return
 
   if run_mode == RUN_MODE_SINGLEPASS or stop_scheduled or job_pass >= MAX_CONTINUOUS_PASSES:
-    if not any(event["meta"].get("pass_nr") == job_pass for event in _pass_gaps(job_specs)):
+    if (pass_window_report_refs.get("pass_report_cid")
+        and not any(event["meta"].get("pass_nr") == job_pass for event in _pass_gaps(job_specs))):
       record_completed(owner, job_specs, pass_nr=job_pass, report_cid=pass_window_report_refs["pass_report_cid"])  # RM-341: last pass; intent only, the tick anchors it
     elif not stop_scheduled:  # a pass that lacks a report never ends the job as complete; a soft stop anchored itself
       record_stopped(owner, job_specs, stop_type="HARD", pass_nr=job_pass)
@@ -1596,6 +1597,25 @@ def maybe_finalize_pass(owner):
         pass_window_report_refs=pass_window_report_refs, stop_scheduled=stop_scheduled,
       )
 
+    elif run_mode == RUN_MODE_CONTINUOUS_MONITORING and all_finished and _stop_scheduled(job_specs, job_status):
+      # A soft stop between two passes, held or not, has no pass to wait for: the stored one was the last. Its report
+      # says whether it aborted; `empty` is False because an empty abort was announced when the pass ended.
+      ref = _current_pass_ref(job_specs)
+      report = artifacts.get_pass_report(ref.get("report_cid")) if ref is not None else None
+      readable = isinstance(report, dict)
+      abort_state = {
+        "aborted": True, "empty": False, "abort_reason": report.get("abort_reason") or "",
+        "abort_phase": report.get("abort_phase") or "",
+        "abort_reason_class": report.get("abort_reason_class") or "unknown",
+      } if readable and report.get("aborted") else None
+      (getattr(owner, "_pass_holds", None) or {}).pop(job_id, None)
+      job_specs["next_pass_at"] = None
+      _finish_pass(
+        owner, job_key, job_specs, workers=workers, job_config={}, abort_state=abort_state,
+        pass_date_started=None, pass_date_completed=owner.time(), pass_window_egress_ips=[],
+        pass_window_report_refs={"pass_report_cid": ref.get("report_cid")} if ref is not None else {},
+        stop_scheduled=True, report_unreadable=not readable)
+
     elif run_mode == RUN_MODE_CONTINUOUS_MONITORING and all_finished and next_pass_at and owner.time() >= next_pass_at:
       job_config = owner._get_job_config(job_specs, resolve_secrets=False)
       # RM-248: a pass held for a suspension is re-checked at most once a minute, like a running pass.
@@ -1614,24 +1634,6 @@ def maybe_finalize_pass(owner):
         # RM-358: a contract whose term has not started holds it the same way, until the start date.
         # RM-367: so does a pass whose anchor cannot be recorded, until the registry address is set.
         if denial in ("engagement_suspended", "contract_not_yet_effective", ATTESTATION_NOT_RECORDABLE):
-          ref = _current_pass_ref(job_specs)
-          if _stop_scheduled(job_specs, job_status) and ref is not None:
-            # A soft stop has no pass to wait for here: the stored one was the last. Its report says whether it
-            # aborted; `empty` is False because an empty abort was announced when the pass ended.
-            report = artifacts.get_pass_report(ref.get("report_cid"))
-            readable = isinstance(report, dict)
-            abort_state = {
-              "aborted": True, "empty": False, "abort_reason": report.get("abort_reason") or "",
-              "abort_phase": report.get("abort_phase") or "",
-              "abort_reason_class": report.get("abort_reason_class") or "unknown",
-            } if readable and report.get("aborted") else None
-            job_specs["next_pass_at"] = None
-            _finish_pass(
-              owner, job_key, job_specs, workers=workers, job_config=job_config, abort_state=abort_state,
-              pass_date_started=None, pass_date_completed=owner.time(), pass_window_egress_ips=[],
-              pass_window_report_refs={"pass_report_cid": ref.get("report_cid")}, stop_scheduled=True,
-              report_unreadable=not readable)
-            continue
           holds[job_id] = owner.time()
           held = len(job_specs.get("timeline") or [])
           _record_execution_denied(owner, job_specs, operation="new_pass", reason=denial, pass_nr=job_pass)

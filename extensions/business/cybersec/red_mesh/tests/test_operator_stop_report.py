@@ -419,6 +419,20 @@ class TestAContinuousPassThatLacksAReport(unittest.TestCase):
     owner.tick(400)
     self.assertEqual(owner.archive["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": "report-node-b"}])
 
+  def test_a_soft_stop_between_two_passes_ends_the_job_at_once(self):
+    for unreadable in ((), ("report-node-a", "report-node-b")):  # after a whole pass, and after a skipped one
+      with self.subTest(unreadable=unreadable):
+        owner = self.monitor(unreadable=unreadable)
+        owner.tick(100)
+        if unreadable:
+          owner.tick(400)
+        owner.now = owner.job["next_pass_at"] - 50
+        control.stop_monitoring(owner, "job-1", "SOFT")
+        owner.tick(owner.now + 1)
+        self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"]), ("STOPPED", "soft_stop"))
+        self.assertEqual(owner.job["stop_info"]["progress"], None if unreadable else 100.0)
+        self.assertEqual("job_cid" in owner.job, not unreadable)  # no archive without a pass
+
   def test_a_job_stopped_in_a_later_pass_still_names_the_report_an_earlier_pass_lacks(self):
     owner = self.monitor()
     self.collect(owner)
