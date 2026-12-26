@@ -5,21 +5,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from .conftest import mock_plugin_modules
-from .test_engagement_end_stop import EngagementOwner
+from .test_engagement_end_stop import EngagementOwner, loop_tick, plugin_class
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.services import control, finalization
 from extensions.business.cybersec.red_mesh.services.engagement_stop import STOP_ALL_REASON, stop_confirmation
 from extensions.business.cybersec.red_mesh.services.query import get_job_report
-from extensions.business.cybersec.red_mesh.services.reconciliation import reconcile_workers_from_live
 
 PORTS = {"node-a": 443, "node-b": 444}
-
-
-def plugin_class():
-  mock_plugin_modules()
-  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
-  return PentesterApi01Plugin
 
 
 class StoppedOwner(EngagementOwner):
@@ -100,10 +92,10 @@ class StoppedOwner(EngagementOwner):
     return finalization.stop_for_stop_all(self, deepcopy(self.job), {"generation": 1, "stop_all_at": at})
 
   def publish(self, node, **row):
-    """The node's closing `:live` row, as the launcher sees it."""
-    self.live[f"job-1:{node}"] = {"job_id": "job-1", "worker_addr": node, "pass_nr": self.job["job_pass"],
-                                  "finished": True, **row}
-    reconcile_workers_from_live(self, "job-1")
+    """The node's closing `:live` row, as the launcher sees it. Only the loop copies it to the record."""
+    self.live[f"job-1:{node}"] = {
+      "job_id": "job-1", "worker_addr": node, "pass_nr": self.job["job_pass"], "finished": True,
+      "assignment_revision_seen": self.job["workers"][node].get("assignment_revision", 1), **row}
 
   def save(self, node):
     self.publish(node, canceled=True, report_cid=f"report-{node}")
@@ -111,7 +103,7 @@ class StoppedOwner(EngagementOwner):
   def tick(self, now):
     self.now = now
     with patch.object(finalization, "record_stopped", side_effect=lambda *_, **event: self.anchored.append(event)):
-      finalization.maybe_finalize_pass(self)
+      loop_tick(self)
 
   def confirmation(self):
     return stop_confirmation(self.job, self.live, self.now)["stop_confirmed"]
@@ -147,6 +139,33 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
     self.assert_one_cut_short_pass(owner, ["node-a", "node-b"])
     self.assertNotIn("missing_reports", owner.job["stop_info"])
     self.assertEqual(owner.job["stop_info"]["unconfirmed_nodes"], [])
+
+  def test_the_copy_works_without_the_periodic_fetch(self):
+    owner = StoppedOwner()
+    owner.cfg_distributed_job_reconciliation = {"LIVE_HSYNC_ENABLED": False}
+    owner.stop()
+    owner.save("node-a")
+    owner.save("node-b")
+    owner.tick(1010)
+    self.assert_one_cut_short_pass(owner, ["node-a", "node-b"])
+    self.assertEqual(owner.fetches, [])
+
+  def test_a_silent_node_is_asked_for_its_row_only_during_the_wait(self):
+    owner = StoppedOwner()
+    owner.stop()
+    for now in (1010, 1110, 1300, 1400, 2000):
+      owner.tick(now)
+    self.assertEqual(owner.fetches, [(now, node) for now in (1010, 1110) for node in PORTS])
+
+  def test_a_node_that_names_an_error_does_not_rewrite_the_record_on_every_tick(self):
+    owner = StoppedOwner()
+    owner.stop()
+    owner.publish("node-b", error_class="report_storage_failed")
+    owner.tick(1010)
+    revision = owner.job["job_revision"]
+    for now in (1011, 1012, 1400):
+      owner.tick(now)
+    self.assertLessEqual(owner.job["job_revision"], revision + 1)  # the end of the wait names the nodes once
 
   def test_a_silent_node_is_waited_for_and_then_named(self):
     owner = StoppedOwner()
@@ -226,7 +245,8 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
     self.assertTrue(owner.job["stop_info"]["pass_report_unavailable"])
     self.assertNotIn("collecting", owner.job)
 
-  def test_a_stop_in_a_later_pass_keeps_the_earlier_passes_and_adds_the_cut_short_one_once(self):
+  def second_pass(self):
+    """A continuous job with one stored pass whose second pass runs."""
     owner = StoppedOwner(continuous=True)
     for node in PORTS:
       owner.r1fs.values[f"report-{node}"].pop("engagement_halt")
@@ -236,6 +256,10 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
     owner.tick(200)
     self.assertEqual((owner.job["job_pass"], len(owner.job["pass_reports"])), (2, 1))
     owner.scan_jobs = {"job-1": {"w": SimpleNamespace(state={"done": False}, stop=lambda: None)}}
+    return owner
+
+  def test_a_stop_in_a_later_pass_keeps_the_earlier_passes_and_adds_the_cut_short_one_once(self):
+    owner = self.second_pass()
     owner.stop()
     owner.save("node-a")
     owner.tick(1300)
@@ -243,15 +267,51 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
                      [(1, None), (2, True)])
     self.assertEqual(owner.job["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": None}])
 
-  def test_a_stop_in_a_later_pass_with_no_report_archives_the_earlier_passes(self):
-    owner = StoppedOwner(continuous=True)
+  def finalized_during(self, context, stop, *, purge_fails=False):
+    """Every report of pass 2 is in; `stop` is stored just before the finalization's write `context`."""
+    owner = self.second_pass()
     for node in PORTS:
-      owner.r1fs.values[f"report-{node}"].pop("engagement_halt")
-      owner.save(node)
-    owner.current_allowed = False
-    owner.tick(100)
-    owner.tick(200)
-    owner.scan_jobs = {"job-1": {"w": SimpleNamespace(state={"done": False}, stop=lambda: None)}}
+      owner.publish(node, report_cid=f"report-{node}")
+    write, seen = StoppedOwner._write_job_record, []
+
+    def racing(owner, key, value, **kwargs):
+      if kwargs.get("context") == context and not seen:
+        seen.append(context)
+        stop(owner)
+      return write(owner, key, value, **kwargs)
+
+    if purge_fails:
+      owner.r1fs.delete_file = lambda cid, **kwargs: False
+    with patch.object(StoppedOwner, "_write_job_record", racing):
+      for now in (1000, 1010, 1400):
+        owner.tick(now)
+    self.assertEqual(seen, [context])
+    return owner
+
+  def test_a_stop_stored_while_a_later_pass_is_finalized_keeps_that_pass(self):
+    for context in ("finalize_collecting", "finalize_finalizing"):
+      with self.subTest(context=context):
+        owner = self.finalized_during(context, lambda owner: owner.stop(now=owner.now))
+        self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"]), ("STOPPED", "operator"))
+        self.assertEqual([report["pass_nr"] for report in owner.archive["passes"]], [1, 2])
+        self.assertEqual(set(owner.archive["passes"][1]["worker_reports"]), set(PORTS))
+        self.assertNotIn("missing_reports", owner.archive["stop_info"])
+        self.assertNotIn("collecting", owner.job)
+        self.assertEqual(len(owner.archives), 1)
+
+  def test_a_deletion_stored_while_a_later_pass_is_finalized_brings_nothing_back(self):
+    for context in ("finalize_collecting", "finalize_finalizing"):
+      with self.subTest(context=context):
+        owner = self.finalized_during(
+          context, lambda owner: control.stop_and_delete_job(owner, "job-1"), purge_fails=True)
+        self.assertEqual((owner.job["job_status"], owner.job.get("job_cid"), owner.archives), ("STOPPED", None, []))
+        owner.r1fs.delete_file = lambda cid, **kwargs: bool(owner.r1fs.values.pop(cid, None))
+        self.assertEqual(control.purge_job(owner, "job-1")["status"], "success")
+        self.assertIsNone(owner.job)
+        self.assertEqual([cid for cid, value in owner.r1fs.values.items() if "pass_nr" in value], [])
+
+  def test_a_stop_in_a_later_pass_with_no_report_archives_the_earlier_passes(self):
+    owner = self.second_pass()
     owner.stop()
     owner.tick(1300)
     self.assertEqual([report["pass_nr"] for report in owner.archive["passes"]], [1])
@@ -310,6 +370,18 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
     owner.tick(1310)
     self.assertEqual(owner.job["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": None}])
 
+  def test_an_archived_job_is_left_as_it_is_by_a_late_row(self):
+    owner = StoppedOwner()
+    owner.stop()
+    owner.save("node-a")
+    owner.tick(1300)
+    before = deepcopy(owner.job)
+    self.assertIn("job_cid", before)
+    owner.live["job-1:node-b"] = {"job_id": "job-1", "worker_addr": "node-b", "pass_nr": 1, "finished": True,
+                                  "canceled": True, "report_cid": "report-node-b"}
+    owner.tick(1310)
+    self.assertEqual((owner.job, len(owner.archives)), (before, 1))
+
   def test_a_job_stopped_long_ago_is_left_as_it_is(self):
     owner = StoppedOwner()
     owner.stop()
@@ -318,19 +390,30 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
     owner.tick(1000 + 86400)
     self.assertEqual(owner.job, before)
 
-  def test_stop_and_delete_leaves_no_new_archive(self):
-    owner = StoppedOwner()
-    owner.now = 1000
+  def assert_deleted_for_good(self, owner):
     owner.r1fs.delete_file = lambda cid, **kwargs: False  # the purge cannot finish: the record is kept for a retry
     self.assertEqual(control.stop_and_delete_job(owner, "job-1")["status"], "partial")
     owner.save("node-b")
-    writes = len(owner.r1fs.writes)
-    for now in (1010, 1300):
+    kept, writes = deepcopy(owner.job), len(owner.r1fs.writes)
+    for now in (owner.now + 10, owner.now + 300):
       owner.tick(now)
-    self.assertEqual((owner.archives, len(owner.r1fs.writes)), ([], writes))
+    self.assertEqual((owner.job, owner.archives, len(owner.r1fs.writes)), (kept, [], writes))
     owner.r1fs.delete_file = lambda cid, **kwargs: True
+    late = deepcopy(owner.live)
     self.assertEqual(control.purge_job(owner, "job-1")["status"], "success")
-    self.assertIsNone(owner.job)
+    owner.live.update(late)  # a node that is late writes its row again
+    owner.tick(owner.now + 10)
+    self.assertEqual((owner.job, owner.archives, len(owner.r1fs.writes)), (None, [], writes))
+
+  def test_stop_and_delete_in_the_first_pass_brings_nothing_back(self):
+    owner = StoppedOwner()
+    owner.now = 1000
+    self.assert_deleted_for_good(owner)
+
+  def test_stop_and_delete_in_a_later_pass_brings_nothing_back(self):
+    owner = self.second_pass()
+    owner.now = 1000
+    self.assert_deleted_for_good(owner)
 
 
 class TestAStopAllKeepsThePartialReport(unittest.TestCase):
@@ -505,6 +588,7 @@ class TestAContinuousPassThatLacksAReport(unittest.TestCase):
 
   def test_a_node_only_marked_finished_cuts_the_pass_short_without_a_wait(self):
     owner = self.monitor(unreadable=())
+    del owner.live["job-1:node-b"]
     owner.job["workers"]["node-b"] = {"finished": True}
     owner.tick(100)
     [ref] = owner.job["pass_reports"]
@@ -583,6 +667,7 @@ class TestAContinuousPassThatLacksAReport(unittest.TestCase):
 
   def test_a_late_report_of_a_pass_that_ended_without_it_is_named_once(self):
     owner = self.monitor(unreadable=())
+    del owner.live["job-1:node-b"]
     owner.job["workers"]["node-b"] = {"finished": True}
     owner.tick(100)
     owner.save("node-b")

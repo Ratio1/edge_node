@@ -26,6 +26,27 @@ from .test_tenant_execution_finalization import FinalizationOwner, execution_bin
 
 INSIDE = datetime(2026, 10, 15, tzinfo=timezone.utc)
 ENGAGEMENT_ID = execution_binding()["engagement_id"]
+PLUGIN = "extensions.business.cybersec.red_mesh.pentester_api_01"
+
+
+def plugin_class():
+  mock_plugin_modules()
+  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+  return PentesterApi01Plugin
+
+
+def loop_tick(owner):
+  """One `process()` of the plugin on an `EngagementOwner`. The launcher's steps are real and in their real order (the
+  copy of the live rows, the re-announcement, the finalization); the other duties of the loop are stubbed out."""
+  def nothing(*args, **kwargs):
+    return None
+
+  cls = plugin_class()
+  steps = ("_discard_drained_manual_analysis", "_maybe_retire_tenant_integration_records", "_maybe_cleanup_checkpoints")
+  calls = ("halt_local_engagement_jobs", "release_deleted_files", "scan_event_sweep", "signed_sweep", "anchor_sender_tick")
+  with patch.multiple(cls, **dict.fromkeys(steps, nothing)), patch.multiple(PLUGIN, **dict.fromkeys(calls, nothing)), \
+       patch(PLUGIN + ".super", lambda *args: SimpleNamespace(process=nothing), create=True):
+    cls.process(owner)
 
 
 class TestEngagementEndReason(unittest.TestCase):
@@ -148,6 +169,18 @@ class TestAMissingRowIsAnEndOnlyOnceConfirmed(unittest.TestCase):
 
 
 class EngagementOwner(FinalizationOwner):
+  # What `loop_tick` needs.
+  _PentesterApi01Plugin__warmupstart = 0
+  _PentesterApi01Plugin__warmup_done = True
+  cfg_warmup_delay = 0
+  cfg_check_jobs_each = 0
+  _last_worker_reconcile_check = float("-inf")
+  _last_live_hsync_at = float("-inf")
+  _maybe_publish_node_ip = _maybe_launch_jobs = _maybe_launch_model_test_jobs = FinalizationOwner.P
+  _publish_live_progress = _maybe_stop_canceled_jobs = _maybe_close_jobs = FinalizationOwner.P
+  _maybe_close_model_test_jobs = _maybe_finalize_finished_model_test_jobs = FinalizationOwner.P
+  _maybe_fail_stale_model_test_jobs = FinalizationOwner.P
+
   def __init__(self, *, continuous=True, reason=None):
     super().__init__(continuous=continuous)
     self.scan_jobs = {}
@@ -155,6 +188,8 @@ class EngagementOwner(FinalizationOwner):
     self.reason = reason
     self.reason_checks = []
     self.audit = []
+    self.fetches = []
+    self._report_uploads = {}
 
   def time(self):
     return self.now
@@ -166,6 +201,21 @@ class EngagementOwner(FinalizationOwner):
     binding = job_specs.get("execution_binding")
     self.reason_checks.append(binding.get("engagement_id") if isinstance(binding, dict) else None)
     return self.reason
+
+  def is_plugin_ready(self):
+    return True
+
+  def chainstore_hsync(self, *, extra_peers=(), **kwargs):
+    self.fetches.append((self.now, *extra_peers))
+
+  def _maybe_hsync_live_progress(self):
+    return plugin_class()._maybe_hsync_live_progress(self)
+
+  def _maybe_reannounce_worker_assignments(self):
+    return plugin_class()._maybe_reannounce_worker_assignments(self)
+
+  def _maybe_finalize_pass(self):
+    return plugin_class()._maybe_finalize_pass(self)
 
   def running_pass(self):
     self.job["workers"]["node-a"] = {"finished": False, "start_port": 443, "end_port": 443}
@@ -574,10 +624,10 @@ class TestAReportThatFailsAfterTheEndKeepsTheOthers(unittest.TestCase):
 
   def tick(self, owner, now):
     owner.now = now
-    maybe_finalize_pass(owner)
+    loop_tick(owner)
 
   def failing_upload(self, ended):
-    """node-b cannot store its report. `publish` writes a node's final `:live` row and reconciles it."""
+    """node-b cannot store its report. `publish` writes a node's final `:live` row; only the loop copies it."""
     owner = self.two_nodes(ended, finished=False)
     owner.job["workers"]["node-a"] = {"finished": False, "start_port": 443, "end_port": 443}
     live = {}
@@ -587,8 +637,9 @@ class TestAReportThatFailsAfterTheEndKeepsTheOthers(unittest.TestCase):
     owner._get_job_state_repository = lambda: repo
 
     def publish(node, **row):
-      live[f"job-1:{node}"] = {"job_id": "job-1", "worker_addr": node, "pass_nr": 1, "finished": True, **row}
-      reconcile_workers_from_live(owner, "job-1")
+      live[f"job-1:{node}"] = {
+        "job_id": "job-1", "worker_addr": node, "pass_nr": 1, "finished": True,
+        "assignment_revision_seen": owner.job["workers"][node].get("assignment_revision", 1), **row}
 
     return owner, publish
 
@@ -617,6 +668,7 @@ class TestAReportThatFailsAfterTheEndKeepsTheOthers(unittest.TestCase):
   def test_an_engagement_read_that_fails_at_the_last_row_does_not_leave_the_job_open(self):
     owner, publish = self.failing_upload("engagement_revoked")
     publish("node-b", error_class="report_storage_failed")
+    self.tick(owner, 90)
     owner.ended, owner.reason = "unreadable", None
     owner._engagement_stop_reads = {}  # a restarted launcher has no earlier answer either
     publish("node-a", canceled=True, report_cid="worker-report")
@@ -649,6 +701,7 @@ class TestAReportThatFailsAfterTheEndKeepsTheOthers(unittest.TestCase):
   def test_a_failed_upload_under_an_engagement_in_force_stays_a_worker_error(self):
     owner, publish = self.failing_upload(None)
     publish("node-b", error_class="report_storage_failed")
+    self.tick(owner, 100)
     self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"]), ("STOPPED", "worker_error"))
 
   def unreadable_report(self):
@@ -763,6 +816,7 @@ class TestAnEndSeenOnceIsKeptOnTheJobRecord(unittest.TestCase):
   def test_a_dead_node_and_failed_engagement_reads_do_not_leave_the_job_open(self):
     owner, publish = self.failing_upload("engagement_revoked")
     publish("node-b", error_class="report_storage_failed")  # node-a is dead: no row, ever
+    self.tick(owner, 90)
     owner.ended, owner.reason = "unreadable", None
     for now in (100, 400):
       self.tick(owner, now)
@@ -831,8 +885,10 @@ class TestAnEndSeenOnceIsKeptOnTheJobRecord(unittest.TestCase):
   def test_a_report_that_arrives_after_the_stop_is_no_longer_named_as_missing(self):
     owner, publish = self.failing_upload(None)
     publish("node-b", error_class="report_storage_failed")
+    self.tick(owner, 100)
     self.assertEqual([entry["node"] for entry in owner.job["stop_info"]["missing_reports"]], ["node-a", "node-b"])
     publish("node-a", canceled=True, report_cid="worker-report")
+    self.tick(owner, 110)
     self.assertEqual(owner.job["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": None}])
 
   def test_a_pass_without_the_report_a_node_could_not_store_never_ends_as_complete(self):
@@ -842,6 +898,7 @@ class TestAnEndSeenOnceIsKeptOnTheJobRecord(unittest.TestCase):
           owner, publish = self.failing_upload("engagement_revoked")
           self.tick(owner, 100)
           publish("node-b", error_class="report_storage_failed")
+          self.tick(owner, 110)
           owner.ended = owner.reason = None
           if change == "an older node rewrites the record":
             del owner.job["engagement_end"]
@@ -951,6 +1008,7 @@ class TestAnEndSeenOnceIsKeptOnTheJobRecord(unittest.TestCase):
   def test_a_launch_that_failed_after_the_end_stays_a_worker_error(self):
     owner, publish = self.failing_upload("engagement_revoked")
     publish("node-b", error_class="launch_failed")
+    self.tick(owner, 100)
     self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"]), ("STOPPED", "worker_error"))
 
 

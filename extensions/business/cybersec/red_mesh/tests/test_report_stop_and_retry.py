@@ -3,7 +3,6 @@
 Both nodes run the plugin's own loop (`process`); only the scan thread, the clock and the stores are fake."""
 from contextlib import ExitStack
 from copy import deepcopy
-from functools import wraps
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -14,22 +13,6 @@ from .test_operator_stop_report import PORTS, StoppedOwner, plugin_class
 
 A, B = PORTS
 PLUGIN = "extensions.business.cybersec.red_mesh.pentester_api_01"
-
-
-def with_live_rows_of_stopped_jobs(test):
-  """Stands in for a missing step of the plugin loop: it does not copy the live rows of a STOPPED job to its record yet,
-  so a report saved after the stop stays out of the pass. Remove this decorator and its uses once the loop does it; the
-  tests without it do not depend on that step."""
-  def listed(plugin):
-    jobs = plugin_class()._get_job_state_repository(plugin).list_jobs()
-    return [(key, job) for key, job in jobs.items() if not job.get("job_cid") and job.get("launcher") == plugin.ee_addr
-            and job["job_status"] not in ("FINALIZED", "FAILED")]
-
-  @wraps(test)
-  def run(self):
-    with patch.object(plugin_class(), "_list_live_hsync_candidate_jobs", listed):
-      test(self)
-  return run
 
 
 class NodeStore:
@@ -67,10 +50,11 @@ class Scan:
 
 
 def new_node(name, shared=None, *, continuous=False):
-  """A plugin whose store, clock, records and archives are those of `StoppedOwner`."""
+  """A plugin whose store, clock, records and archives are those of `StoppedOwner`; the loop steps that one stubs with `P`
+  stay the plugin's own."""
   owner = StoppedOwner(continuous=continuous)
   fakes = {key: value for cls in reversed(StoppedOwner.__mro__[:3]) for key, value in vars(cls).items()
-           if not key.startswith("__")}
+           if not key.startswith("__") and (key == "P" or value is not StoppedOwner.P)}
   node = type("Node", (plugin_class(),), fakes)()
   vars(node).update(vars(owner))
   node.ee_addr = node.ee_id = name
@@ -162,7 +146,6 @@ class TestAnOperatorStopDuringAPendingRetry(unittest.TestCase):
     self.assertTrue(pair.launcher.confirmation())
     self.assertEqual((pair.job.get("job_cid"), list(pair.other._report_uploads)), (None, ["job-1"]))
 
-  @with_live_rows_of_stopped_jobs
   def test_a_last_try_that_succeeds_past_the_grace_keeps_the_report(self):
     pair = self.stopped()
     pair.run(1010, 1300)
@@ -172,7 +155,6 @@ class TestAnOperatorStopDuringAPendingRetry(unittest.TestCase):
     self.assertEqual(set(pair.launcher.archive["passes"][0]["worker_reports"]), {A, B})
     self.assertEqual((self.missing(pair), len(pair.launcher.archives)), ([], 1))
 
-  @with_live_rows_of_stopped_jobs
   def test_a_node_that_gives_up_is_named_and_the_job_is_archived(self):
     pair = self.stopped()
     pair.run(1010, 1320)
@@ -180,7 +162,6 @@ class TestAnOperatorStopDuringAPendingRetry(unittest.TestCase):
     self.assertEqual((self.missing(pair), len(pair.launcher.archives)), ([B], 1))
     self.assertEqual(pair.launcher.archive["stop_info"]["unconfirmed_nodes"], [])
 
-  @with_live_rows_of_stopped_jobs
   def test_a_node_that_dies_during_its_retry_does_not_hold_the_job(self):
     pair = self.stopped()
     pair.run(1010, 1290)
@@ -188,7 +169,6 @@ class TestAnOperatorStopDuringAPendingRetry(unittest.TestCase):
     self.assertEqual(set(pair.launcher.archive["passes"][0]["worker_reports"]), {A})
     self.assertEqual(self.missing(pair), [B])
 
-  @with_live_rows_of_stopped_jobs
   def test_a_retry_that_succeeds_after_the_pass_was_stored_leaves_the_node_named(self):
     pair = Pair(self)
     pair.other.r1fs.down = pair.launcher.no_archive = True
@@ -256,7 +236,6 @@ class TestAContinuousPassWithAPendingUpload(unittest.TestCase):
     pair.run(1305, 1320)
     self.assert_stopped_with_a_cut_short_pass(pair)
 
-  @with_live_rows_of_stopped_jobs
   def test_a_retry_that_gives_up_waits_for_the_partial_report_of_a_node_that_still_scans(self):
     pair = Pair(self, continuous=True)
     pair.other.r1fs.down = pair.other.scan_jobs["job-1"]["w"].done = True
