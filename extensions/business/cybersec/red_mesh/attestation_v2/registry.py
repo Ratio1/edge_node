@@ -172,14 +172,17 @@ class RegistrySink(AnchorSink):
   def landed(self, hash_hex):
     return self.attested_at(hash_hex) != 0
 
-  def find_tx(self, hash_hex):
-    """The hash of the tx that attested `hash_hex`, from its `Attested` log, or None. `attestedAt` is the block time,
+  def find_tx(self, hash_hex, registry=None):
+    """The hash of the tx that attested `hash_hex` in `registry` (None: this sink's), from its `Attested` log, or
+    None; also None when this chain has no contract at `registry`. `attestedAt` is the block time,
     so a few steps of the average block time reach that block; one log query, filtered by the record hash, covers
     `LOG_WINDOW` blocks each side of it. Bounded calls on a rate-limited RPC; errors reach the caller."""
-    attested_at = self.attested_at(hash_hex)
+    registry, eth = registry or self._address, self._w3.eth
+    if registry != self._address and not eth.get_code(registry):
+      return None
+    attested_at = self.attested_at(hash_hex, registry=registry)
     if not attested_at:
       return None
-    eth = self._w3.eth
     head = eth.get_block("latest")
     number, stamp = head["number"], head["timestamp"]
     probe = eth.get_block(max(0, number - 1000))
@@ -190,7 +193,7 @@ class RegistrySink(AnchorSink):
         break
       number = min(head["number"], max(0, number - step))
       stamp = eth.get_block(number)["timestamp"]
-    logs = eth.get_logs({"address": self._address, "topics": [ATTESTED_TOPIC, "0x" + hash_hex],
+    logs = eth.get_logs({"address": registry, "topics": [ATTESTED_TOPIC, "0x" + hash_hex],
                          "fromBlock": max(0, number - LOG_WINDOW), "toBlock": min(head["number"], number + LOG_WINDOW)})
     return _hex(logs[0]["transactionHash"]) if logs else None
 

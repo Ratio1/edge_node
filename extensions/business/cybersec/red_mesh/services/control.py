@@ -2,7 +2,6 @@ import json
 from contextlib import ExitStack, contextmanager
 
 from ..constants import (
-  JOB_STATUS_FINALIZED,
   JOB_STATUS_RUNNING,
   JOB_STATUS_SCHEDULED_FOR_STOP,
   JOB_STATUS_STOPPED,
@@ -26,7 +25,7 @@ from .secrets import collect_secret_refs_from_job_config
 from .reconciliation import build_stop_info
 from .report_upload import (_anchor_row, delete_job_signed_reports, forget_confirmed_hashes, report_rows_readable,
                             signed_report_cids, unlisted_signed_rows, unreleased_none_rows)
-from .state_machine import JOB_STATUS_TRANSITIONS, is_terminal_job_status, set_job_status
+from .state_machine import JOB_STATUS_TRANSITIONS, can_transition_job_status, is_terminal_job_status, set_job_status
 
 
 def _job_repo(owner):
@@ -245,7 +244,8 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
   _delete_checkpoints(owner, job_id)
 
   if isinstance(job_specs, dict):
-    if job_specs.get("job_status") == JOB_STATUS_FINALIZED:  # nothing to stop, and FINALIZED takes no other status
+    status = job_specs.get("job_status")
+    if is_terminal_job_status(status) and not can_transition_job_status(status, JOB_STATUS_STOPPED):  # ended: no stop
       return purge_job(owner, job_id, ledger=ledger)
     # Contract 4 before the first irreversible act. Everything below -- worker cancellation, the
     # SOC lifecycle event, the record write -- is unrecoverable by the caller.

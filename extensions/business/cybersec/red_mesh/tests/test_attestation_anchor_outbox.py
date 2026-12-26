@@ -386,6 +386,27 @@ class TestOutbox(unittest.TestCase):
     row = self.rows()["t1\x1fk"]
     self.assertEqual((row["status"], row.get("anchored_at"), moved.sends), ("anchored", attested, []))
 
+  def test_the_tx_hash_comes_from_the_registry_the_date_came_from_after_a_registry_change(self):
+    from unittest.mock import patch
+    for old_tx in ("0x" + "0a" * 32, None):
+      self.setUp()
+      event(self.owner)
+      drain(self.owner, self.sink)
+      self.sink.mine()
+      self.rows()["t1\x1fk"]["tx_hash"] = None  # the answer of the send was lost
+      old = self.sink.registry_address
+      moved = FakeAnchorSink()  # the new registry holds the same hash, sent by another transaction
+      moved.registry_address = "another"
+      txs = {old: old_tx, "another": "0x" + "0b" * 32}
+      moved.find_tx = lambda hash_hex, registry=None: txs[registry or moved.registry_address]
+      self.sink.find_tx = moved.find_tx
+      self.sink.attested_at = lambda hash_hex, registry=None: 1
+      with patch.object(outbox, "TX_LOOKUPS_PER_DRAIN", 0):
+        drain(self.owner, self.sink)  # confirmed and dated by the old registry, tx hash not looked up yet
+      drain(self.owner, moved)
+      row = self.rows()["t1\x1fk"]
+      self.assertEqual((row["status"], row["tx_hash"], moved.sends), ("anchored", old_tx, []))
+
   def test_a_deployment_without_an_attestation_key_writes_nothing(self):
     owner = FakeOwner(key="  ")
     self.assertIsNone(event(owner))
@@ -511,7 +532,7 @@ class TestOutbox(unittest.TestCase):
           raise SinkTransientError("HTTPError")
         return tx_hash
 
-      def find_tx(self, hash_hex):
+      def find_tx(self, hash_hex, registry=None):
         self.lookups.append(hash_hex)
         if len(self.lookups) == 1:
           raise SinkTransientError("HTTPError")
@@ -543,7 +564,7 @@ class TestOutbox(unittest.TestCase):
     class RateLimited(FakeAnchorSink):
       calls = 0
 
-      def find_tx(self, hash_hex):
+      def find_tx(self, hash_hex, registry=None):
         self.calls += 1
         raise SinkTransientError("HTTPError")
 
@@ -663,7 +684,7 @@ class TestOutbox(unittest.TestCase):
       drain(self.owner, self.sink)
       if not first_tx_known:
         self.rows()["t1\x1fc1"]["tx_hash"] = None
-      self.sink.find_tx = lambda hash_hex: "0x" + "ee" * 32
+      self.sink.find_tx = lambda hash_hex, registry=None: "0x" + "ee" * 32
       event(self.owner, event_key="c2", event_type="completed", payload={**payload, "pass": 2})
       self.rows()["t1\x1fc2"]["tx_hash"] = "0x" + "dd" * 32  # its own send, dropped and requeued
       first = dict(self.rows()["t1\x1fc1"])

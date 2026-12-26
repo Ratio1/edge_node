@@ -360,6 +360,13 @@ class TestPreviewAndRun(_BackfillCase):
         self.assertEqual(self.run_backfill(), {"total": 5, "created": 1, "failed": 0, "skipped": 4, "running": False})
       self.assertEqual(self.listed(), [key for key, _ in events[:4]])
 
+  def test_the_relay_link_is_asked_of_the_ipfs_repository_r1fs_uses(self):
+    self.plugin.r1fs.ipfs_relay = "/ip4/192.0.2.1/tcp/4001" + RELAY
+    self.plugin.r1fs.ipfs_home = "/data/custom-ipfs"
+    with patch.object(data_maintenance, "_ipfs", return_value="/ip4/198.51.100.7/tcp/4001" + RELAY) as ipfs:
+      self.assertTrue(backfill._storage_answers(self.plugin))
+    ipfs.assert_called_once_with(["swarm", "peers"], "/data/custom-ipfs")
+
   def test_an_outage_of_the_document_storage_stops_the_run(self):
     with before_anchoring():
       keys = [key for key, _ in self.file_events(5)]

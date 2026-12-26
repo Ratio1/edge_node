@@ -446,8 +446,9 @@ def _advance(store, sink, row, lookups=None, listed=None):
   not 64 lowercase hex fails the row (`InvalidFileHash`). A file row whose bytes another listed row sent first
   (`listed`) is anchored by that record: `duplicate` is set and the tx hash is that row's. `anchored_at` is the
   chain's time of the record that holds the hash (a duplicate's may precede its item), never this node's clock: a
-  confirmed row whose time is not read yet stays sent, marked `on_chain` with the registry that holds its record, asks
-  that registry again every drain and is never requeued.
+  confirmed row is marked `on_chain` with the registry that holds its record: its time and its tx hash are read from
+  that registry only. While the time is not read yet the row stays sent, asks again every drain, and is never
+  requeued.
   simplicity: after a chain change the old registry cannot be read, so such a row stays sent; revisit if a deployment
   changes chain with rows waiting.
   """
@@ -510,7 +511,6 @@ def _advance(store, sink, row, lookups=None, listed=None):
         if attested_at:
           row["anchored_at"] = attested_at
           row["status"], row["last_error"] = ANCHORED, None
-          del row["on_chain"]
           if "stored_at" in row and attested_at - row["stored_at"] > LATE_SECONDS:
             row[ANCHORED_LATER] = True
       elif time.time() - (row.get("sent_at") or 0) >= REQUEUE_SECONDS and not sink.landed(row["hash"]):
@@ -522,7 +522,7 @@ def _advance(store, sink, row, lookups=None, listed=None):
     if lookups is not None:
       lookups[0] -= 1
     try:
-      row["tx_hash"] = sink.find_tx(row["hash"])
+      row["tx_hash"] = sink.find_tx(row["hash"], registry=row.get("on_chain"))  # the registry that dated the row
       row["tx_lookups"] = row.get("tx_lookups", 0) + 1  # an answered lookup only: a rate limit costs none
     except Exception:  # rate limit or RPC error: the next drain tries again
       pass

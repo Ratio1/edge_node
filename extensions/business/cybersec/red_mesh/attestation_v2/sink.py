@@ -40,8 +40,9 @@ class AnchorSink:
     unknown."""
     return 0
 
-  def find_tx(self, hash_hex):
-    """The tx hash that put `hash_hex` on chain, for a row that reached it by `SinkDuplicate`; None when unknown."""
+  def find_tx(self, hash_hex, registry=None):
+    """The tx hash that put `hash_hex` on chain in `registry` (None: this sink's own), for a row that reached it
+    by `SinkDuplicate`; None when unknown."""
     return None
 
 

@@ -42,7 +42,7 @@ def _storage_answers(owner):
   if not found:
     return False  # nothing to check against
   try:
-    peers = _ipfs(["swarm", "peers"], None)
+    peers = _ipfs(["swarm", "peers"], getattr(owner.r1fs, "ipfs_home", None))  # R1FS's repository, not the default
   except MaintenanceError:
     return False
   return any(line.strip().endswith("/p2p/" + relay) for line in peers.splitlines())  # a direct link ends with the id

@@ -54,6 +54,7 @@ class FakeChain:
     self.attested, self.reads, self.sent, self.nonce_blocks = {}, [], [], []
     self.estimate_error, self.send_error, self.pending = None, None, 7
     self.head, self.logs, self.log_queries = 50_000, [], []  # five blocks a second, as Base Sepolia
+    self.code = set()  # addresses of other contracts this chain holds
     outer = self
 
     class Functions:
@@ -94,6 +95,9 @@ class FakeChain:
       def get_block(self, number):
         number = outer.head if number == "latest" else number
         return {"number": number, "timestamp": 1_797_000_000 + number // 5}
+
+      def get_code(self, address):
+        return b"\x60" if address in outer.code else b""
 
       def get_logs(self, query):
         outer.log_queries.append(query)
@@ -221,6 +225,15 @@ class TestRegistrySink(unittest.TestCase):
     self.assertLessEqual(query["toBlock"] - query["fromBlock"], 2 * LOG_WINDOW)
     self.assertIsNone(self.sink.find_tx("00" * 32))  # never attested: no log query at all
     self.assertEqual(len(self.chain.log_queries), 1)
+
+  def test_the_tx_of_another_registry_is_looked_up_in_its_log_and_is_none_where_it_has_no_code(self):
+    other = "0x" + "12" * 20
+    self.chain.attested[HASH] = {"latest": 1_797_000_000}
+    self.assertIsNone(self.sink.find_tx(HASH, registry=other))  # the fake has no contract there
+    self.assertEqual(self.chain.log_queries, [])
+    self.chain.code.add(other)
+    self.sink.find_tx(HASH, registry=other)
+    self.assertEqual([query["address"] for query in self.chain.log_queries], [other])
 
   def test_confirm_counts_only_an_attestation_in_a_safe_block(self):
     self.chain.attested[HASH] = {"latest": 1797804653}
