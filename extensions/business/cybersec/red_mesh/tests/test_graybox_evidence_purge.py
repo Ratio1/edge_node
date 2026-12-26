@@ -151,6 +151,71 @@ class TestPurgeDeletesReportsNamedOnce(unittest.TestCase):
                       self.owner.hashes["inst"].update({job_id: deepcopy(specs)}) or True):
       self.assert_a_bulk_purge_keeps_the_job_then_deletes(2, "report", "evidence")
 
+  def failed_row(self, hkey, key):
+    """The row stays listed and reads None."""
+    real = self.owner.chainstore_hgetall
+    return patch.object(self.owner, "chainstore_hgetall", lambda hkey, _bad=(hkey, key), **kwargs: {
+      field: None if (hkey, field) == _bad else row for field, row in real(hkey=hkey, **kwargs).items()})
+
+  def test_a_row_that_names_a_file_and_cannot_be_read_keeps_the_job_and_a_retry_deletes_the_file(self):
+    self.owner.archives["named"] = _worker_report()
+    for hkey, key, row in (("inst:live", "job-1:node-b", {"report_cid": "named"}),
+                           ("inst:rulebook_review:submissions", "job-1:nis2", {"submissions": [{"cid": "named"}]})):
+      with self.subTest(hkey=hkey):
+        self.owner.deleted.clear()
+        self.owner.hashes["inst"]["job-1"] = self.record
+        self.owner.hashes[hkey] = {key: row}
+        with self.failed_row(hkey, key):
+          result = control.purge_job(self.owner, "job-1")
+        self.assertEqual((result["status"], result.get("error_code"), self.owner.deleted),
+                         ("partial", "purge_artifacts_unreadable", []), result)
+        self.assertIn("job-1", self.owner.hashes["inst"])
+        self.assertIn(key, self.owner.hashes[hkey])
+        self.assert_deleted(control.purge_job(self.owner, "job-1"), "named")
+
+  def test_a_row_deleted_while_the_rows_are_read_does_not_hold_the_purge(self):
+    real = self.owner.chainstore_hgetall  # listed, then deleted by its node before it was read
+    with patch.object(self.owner, "chainstore_hgetall", lambda hkey, **kwargs: {
+        **real(hkey=hkey, **kwargs), **({"job-1:node-b": None} if hkey == "inst:live" else {})}):
+      self.assert_deleted(control.purge_job(self.owner, "job-1"), "arch-job-1")
+
+  def purge_with_a_last_read_of_none(self, then):
+    """Purge while `then` runs with the last file delete; every read of the record after it answers None."""
+    real, late = self.owner.chainstore_hget, []
+
+    def delete(repo, cid, **kwargs):
+      if not late:
+        late.append(cid)
+        then()
+      repo.owner.deleted.append(cid)
+      return True
+
+    def read(hkey, key, **kwargs):
+      return None if late and (hkey, key) == ("inst", "job-1") else real(hkey=hkey, key=key, **kwargs)
+
+    with patch.object(_Repo, "delete", delete), patch.object(self.owner, "chainstore_hget", read):
+      return control.purge_job(self.owner, "job-1")
+
+  def test_an_archive_written_during_the_purge_is_kept_findable_when_the_last_record_read_fails(self):
+    del self.record["job_cid"]  # stopped, not archived yet
+    self.record["stop_info"] = {"partial_reports": [{"report_cid": "partial"}]}
+    self.owner.archives.update({"partial": _worker_report(), "late-archive": {"passes": []}})
+    result = self.purge_with_a_last_read_of_none(lambda: self.owner.hashes["inst"].update(
+      {"job-1": {**self.record, "job_cid": "late-archive", "job_revision": 1}}))
+    self.assertEqual(result["status"], "partial", result)
+    self.assertIn("job-1", self.owner.hashes["inst"])
+    self.assert_deleted(control.purge_job(self.owner, "job-1"), "late-archive")
+
+  def test_a_record_deleted_by_another_node_during_the_purge_does_not_hold_it(self):
+    self.assert_deleted(self.purge_with_a_last_read_of_none(lambda: self.owner.hashes["inst"].pop("job-1")), "arch-job-1")
+
+  def test_a_record_that_cannot_be_read_is_named_as_such_and_the_answer_claims_no_more_than_was_kept(self):
+    with self.one_failed_read(1):
+      result = control.purge_job(self.owner, "job-1", known_job=self.record)
+    self.assertEqual((result["status"], result["error_code"]), ("partial", "purge_artifacts_unreadable"), result)
+    self.assertIn("job record could not be read", result["detail"])
+    self.assertNotIn("nothing deleted", result["detail"])  # a stop-and-delete has removed the local checkpoints by now
+
   def test_a_failed_delete_of_a_pass_gap_report_leaves_the_purge_partial(self):
     self.owner.archives["gap"] = _worker_report()
     self.record["timeline"] = [_gap("gap")]

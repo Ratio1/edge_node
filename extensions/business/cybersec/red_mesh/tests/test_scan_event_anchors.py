@@ -896,10 +896,11 @@ class TestLaunchProofGate(unittest.TestCase):
 
   def test_an_unconfirmed_record_write_refuses_the_launch_only_when_the_record_is_provably_absent(self):
     plugin_cls = test_api.TestPhase2PassFinalization()._get_plugin_class()
-    for case, landed, keys, refused in (("present", True, ["job-gate"], False), ("absent", False, [], True),
-                                        ("listing fails", False, RuntimeError("store down"), False)):
-      with self.subTest(case):
-        plugin, stored, jobs = self._plugin(), [], {}
+    cases = (("present", True, ["job-gate"], False), ("absent", False, [], True),
+             ("listing fails", False, RuntimeError("store down"), False))
+    for attesting, (case, landed, keys, refused) in ((on, case) for on in (True, False) for case in cases):
+      with self.subTest(case, attesting=attesting):
+        plugin, stored, jobs = self._plugin(**({} if attesting else {"PRIVATE_KEY": "", "REGISTRY_ADDRESS": ""})), [], {}
         plugin.r1fs.add_json.side_effect = lambda *args, **kwargs: stored.append(f"QmCID{len(stored)}") or stored[-1]
         plugin.chainstore_hset.side_effect = lambda hkey, key, value: landed and jobs.update({key: value}) or False
         plugin.chainstore_hget.side_effect = lambda hkey, key: deepcopy(jobs.get(key))

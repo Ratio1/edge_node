@@ -111,6 +111,27 @@ class AnchorsOwed(Exception):
   """PURGE-1: an anchor the job owes could not be written, so none of its sources may be deleted."""
 
 
+class JobRecordUnread(AnchorsOwed):
+  """The record of a job that was just read or listed reads None: what it owes and names is unknown."""
+
+
+def _failed_reads(owner, hkey, keys):
+  """Which of these fields that read None are still listed: their read failed, since the store drops a deleted field
+  from the listing. All of them when the listing fails."""
+  if not keys:
+    return []
+  try:
+    listed = owner.chainstore_hkeys(hkey=hkey)
+    return [key for key in keys if key in listed]
+  except Exception:  # noqa: BLE001 - in doubt the row is there
+    return list(keys)
+
+
+def _unread_rows(owner, hkey, rows, job_id):
+  """The job's rows of a listed hash whose read failed: they may name files."""
+  return _failed_reads(owner, hkey, [key for key, row in rows.items() if row is None and str(key).startswith(f"{job_id}:")])
+
+
 @contextmanager
 def deleting_job_sources(owner, job_id, job_hint=None):
   """PURGE-1 choke point (R5a): every deletion of a job's rows and files (its record, the anchor sources, report review
@@ -135,7 +156,7 @@ def deleting_job_sources(owner, job_id, job_hint=None):
     if job is None and isinstance(job_hint, dict):
       # A listed job whose record reads None here: a failed getter or a gone record, unknown. Settling without the
       # record would skip its scan intents, so nothing is deleted (R5a).
-      raise AnchorsOwed(job_id)
+      raise JobRecordUnread(job_id)
     try:
       rows = owner.chainstore_hgetall(hkey=f"{owner.cfg_instance_id}:report_signed")
     except Exception as exc:  # noqa: BLE001 - no read, no settle: the sources stay
@@ -304,6 +325,15 @@ def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledge
   try:
     with deleting_job_sources(owner, job_id, known_job) as (raw, signed_rows):
       return _purge_job_locked(owner, job_id, raw, signed_rows, ledger=ledger)
+  except JobRecordUnread:
+    return {
+      "status": "partial",
+      "job_id": job_id,
+      "cids_deleted": 0,
+      "cids_failed": 0,
+      "error_code": "purge_artifacts_unreadable",
+      "detail": "The job record could not be read; its files and records were kept for a retry.",
+    }
   except AnchorsOwed:
     return {
       "status": "partial",
@@ -311,7 +341,7 @@ def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledge
       "cids_deleted": 0,
       "cids_failed": 0,
       "error_code": "attestation_failed",
-      "detail": "Owed anchors could not be written; nothing deleted, CStore kept for retry.",
+      "detail": "Owed anchors could not be written; the job's files and records were kept for a retry.",
     }
   except ReviewRowsUnlisted:
     return {
@@ -320,7 +350,7 @@ def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledge
       "cids_deleted": 0,
       "cids_failed": 1,
       "error_code": "purge_artifact_delete_failed",
-      "detail": "Report review rows could not be listed; nothing deleted, CStore kept for retry.",
+      "detail": "Report review rows could not be listed; the job's files and records were kept for a retry.",
     }
 
 
@@ -389,7 +419,9 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
     evidence_cids.update(_graybox_evidence_cids(artifacts, w.get("report_cid"), unreadable_reports))
   # A hard-stopped job is never written with its workers' reports: only their live rows, deleted below, name them.
   live_rows = _job_repo(owner).list_live_progress()
-  for key, row in (live_rows.items() if isinstance(live_rows, dict) else ()):
+  live_rows = live_rows if isinstance(live_rows, dict) else {}
+  unreadable += [("live_row", key) for key in _unread_rows(owner, f"{owner.cfg_instance_id}:live", live_rows, job_id)]
+  for key, row in live_rows.items():
     if str(key).startswith(f"{job_id}:") and isinstance(row, dict):
       _track(row.get("report_cid"), f"live[{key}].report_cid")
       evidence_cids.update(_graybox_evidence_cids(artifacts, row.get("report_cid"), unreadable_reports))
@@ -419,6 +451,7 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
   all_submission_rows = owner.chainstore_hgetall(hkey=submission_hkey) or {}
   formal_submission_cids = set()
   if isinstance(all_submission_rows, dict):
+    unreadable += [("submission_row", key) for key in _unread_rows(owner, submission_hkey, all_submission_rows, job_id)]
     for key, registry in all_submission_rows.items():
       if not isinstance(key, str) or not key.startswith(submission_key_prefix) or not isinstance(registry, dict):
         continue
@@ -531,7 +564,7 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
       # Contract 7: counts by kind only; the CIDs stay in the log above.
       "unreadable": counts,
       "error_code": "purge_artifacts_unreadable",
-      "detail": "Unreadable artifacts; nothing deleted, CStore kept for retry.",
+      "detail": "Unreadable artifacts or records; the job's files and records were kept for a retry.",
     }
 
   deleted, failed = 0, 0
@@ -621,10 +654,14 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
     if rows_state == "unobservable":
       partial["tombstone_peer_unconfirmed"] = True
     return partial
-  # A record written since it was read (the launcher's archive) can name files this purge never saw: keep it.
+  # A record written since it was read (the launcher's archive), or one that cannot be read now, can name files this
+  # purge never saw: keep it.
   current = _job_repo(owner).get_job(job_id)
-  changed = isinstance(current, dict) and any(
-    (current.get(key) or 0) != (raw.get(key) or 0) for key in ("job_revision", "job_cid"))
+  if current is None:
+    changed = bool(_failed_reads(owner, owner.cfg_instance_id, [job_id]))
+  else:
+    changed = isinstance(current, dict) and any(
+      (current.get(key) or 0) != (raw.get(key) or 0) for key in ("job_revision", "job_cid"))
   if changed or _delete_job_record(owner, job_id) is not True:
     # The job survives its tombstoned signed rows: `erased` stays, so the retry counts them released.
     owner.P(f"Purge incomplete: job record of {job_id} not confirmed deleted. Progress kept.", color='r')

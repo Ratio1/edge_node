@@ -10,24 +10,43 @@ simplicity: an item stored while the deployment had no key is also written by th
 set. They mark it by its age only (`LATE_SECONDS`), so one they anchor sooner is unmarked, and it is no longer listed
 here. No store records when a key was set; revisit if one does.
 """
+from contextlib import contextmanager
 from datetime import timezone
 
 from ..repositories import JobStateRepository
 from ..tenancy import account_profile
-from ..tenancy.ports import TenantStoreError, TenantStoreUnavailable
+from ..tenancy.ports import DocumentStoreError, TenantStoreError, TenantStoreUnavailable
 from .body import _utc, agreement_events, build_payload, file_sha256, link_hash
-from .outbox import (ANCHORED, FAILED, QUEUED, SENT, _HASH_HEX, _confirmed, _is_row, _needs_file_hash, account_erased,
-                     anchor_event, is_owed, row_file_sha256)
+from .outbox import (ANCHORED, FAILED, QUEUED, SENT, _HASH_HEX, ItemReplaced, _confirmed, _is_row, _needs_file_hash,
+                     account_erased, anchor_event, is_owed, row_file_sha256)
 
 _KINDS = ("activated", "uploaded")  # documents and their activations
 # R1FS answers None for a lost file and for most outages alike: after this many different unreadable files in a row the
 # storage is checked (`_storage_answers`), and the run stops unless it answers.
 UNREADABLE_FILES_CHECK = 3
-_DAMAGED_ROW = (TenantStoreError, AttributeError, KeyError, TypeError, ValueError)  # what using a damaged row raises
+_STORE_DOWN = (TenantStoreUnavailable, DocumentStoreError)
+_DAMAGED_ROW = (TenantStoreError, AttributeError, KeyError, OverflowError, TypeError, ValueError)  # using one raises
 
 
 class _UnreadableFile(Exception):
   """The signed file of one event cannot be read: the run skips that event."""
+
+
+@contextmanager
+def _damage(report):
+  """Around the use of stored rows, at the plan and at each write: damage in a row, or a row gone since it was listed,
+  calls `report` and goes on, so it holds back its tenant or account only. A store that is down passes through."""
+  try:
+    yield
+  except _STORE_DOWN:
+    raise
+  except _DAMAGED_ROW:
+    report()
+
+
+def _named(entries):
+  return [{"tenant_id": tenant_id, "record_kind": kind}
+          for tenant_id, kind in sorted(entries, key=lambda entry: (entry[0] or "", entry[1]))]
 
 
 def _unconfirmed(owner):
@@ -62,13 +81,24 @@ def _body_hash_anchor(row, sha256):
           and not _needs_file_hash(row))  # a row never broadcast takes the file hash when it is sent
 
 
-def _event(at, tenant_id, key, category, kind, item_type, subject_id, write, sha256=None, **about):
+def _sha256(value):
+  if not _HASH_HEX.fullmatch(value):
+    raise ValueError("file SHA-256 is not 64 lowercase hex")
+  return value
+
+
+def _event(rows, at, tenant_id, key, category, kind, item_type, subject_id, write, sha256=None, **about):
+  """`rows`: `(holder, entries)`, the tenant or account that damage found at the write holds back, and its names in
+  `unreadable_tenants`."""
+  if sha256 is not None:
+    _sha256(sha256)
   moment = _utc(at).astimezone(timezone.utc)
   line = {"eventKey": key, "category": category, "kind": kind, "itemType": item_type, "subjectId": subject_id,
           "occurredAt": moment.strftime("%Y-%m-%dT%H:%M:%SZ"), **({"fileSha256": sha256} if sha256 else {}),
           **{name: value for name, value in about.items() if value is not None}}
   # `order` is the one the sender sends in (`outbox.drain`): whole seconds, as a row stores them
-  return {"order": (moment.replace(microsecond=0), tenant_id, key), "field": (tenant_id, key), "line": line, "sha256": sha256, "write": write}
+  return {"order": (moment.replace(microsecond=0), tenant_id, key), "field": (tenant_id, key), "line": line,
+          "sha256": sha256, "write": write, "rows": rows}
 
 
 def plan(owner, service, certificate_tenant):
@@ -76,7 +106,8 @@ def plan(owner, service, certificate_tenant):
   transactions they need (identical file bytes are attested once). Writes nothing; raises when a store cannot be read.
   `service` reads with the lenient store. A tenant with a row that cannot be read is left out whole; an account profile
   that cannot be read leaves out the certificates of its account only, which belong to no tenant. `unreadable` names
-  both as `{tenant_id, record_kind}`, `tenant_id` null for an account without a tenant."""
+  both as `{tenant_id, record_kind}`, `tenant_id` null for an account without a tenant and for a signed report whose
+  tenant is not known. An entry can stand for several rows: it is one per tenant and kind."""
   from ..services.tenant_contract import ContractRefused, document_signer  # late: the services package imports this one
   store = JobStateRepository(owner)
   rows = store.list_all_attest()
@@ -94,7 +125,9 @@ def plan(owner, service, certificate_tenant):
 
   def live(tenant_id):  # asked again before each write: a delete may have begun since the plan
     tenant = service.store.get("tenant", tenant_id)
-    return isinstance(tenant, dict) and not isinstance(tenant.get("deleting"), dict)
+    if tenant is None:
+      raise TenantStoreError("Tenant row not found")  # gone, or its read failed
+    return not isinstance(tenant.get("deleting"), dict)
 
   documents, unreadable = [], set()  # `unreadable`: the files that could not be read since the last one that could
 
@@ -136,20 +169,16 @@ def plan(owner, service, certificate_tenant):
         if found(tenant_id, key) is not None:
           continue
       events.append(_event(
-        event["at"], tenant_id, key, "agreement", event["event_type"], event["item_type"], event["subject_id"],
+        (tenant_id, {(tenant_id, "tenant")}), event["at"], tenant_id, key, "agreement", event["event_type"], event["item_type"], event["subject_id"],
         agreement_writer(tenant_id, event, key), sha256, tenantId=tenant_id, tenantName=tenant.get("display_name"),
         parentId=event["spec"].get("parent_id"), name=ref.get("title") or ref.get("filename"),
         secondAnchor=True if second else None))
 
   for tenant_id, tenant in tenants.items():
-    try:
+    with _damage(lambda: damaged.add((tenant_id, "tenant"))):
       add_agreements(tenant_id, tenant)
-    except TenantStoreUnavailable:
-      raise
-    except _DAMAGED_ROW:
-      damaged.add((tenant_id, "tenant"))
   events += _signed_reports(owner, tenants, found, live, damaged)
-  damaged |= {(ids[0], kind) for kind, ids in service.store.refused}
+  damaged |= {(ids[0] if isinstance(ids[0], str) else None, kind) for kind, ids in service.store.refused}
   skipped = {tenant_id for tenant_id, _ in damaged}
   events = [event for event in events if event["field"][0] not in skipped]
   events += _certificates(owner, service, certificate_tenant, found, profiles)
@@ -160,45 +189,57 @@ def plan(owner, service, certificate_tenant):
   sent = {row["hash"] for row in sending} | {row_file_sha256(row) for row in sending if _needs_file_hash(row)}
   files = {event["sha256"] for event in events if event["sha256"]}
   transactions = len(files - sent) + sum(1 for event in events if not event["sha256"])
-  left_out = [{"tenant_id": tenant_id, "record_kind": kind}
-              for tenant_id, kind in sorted(damaged | profiles, key=lambda entry: (entry[0] or "", entry[1]))]
-  return {"events": events, "transactions": transactions, "unreadable": left_out}
+  return {"events": events, "transactions": transactions, "unreadable": _named(damaged | profiles)}
 
 
 def _signed_reports(owner, tenants, found, live, damaged):
   from ..services.report_upload import _hkeys  # late: the services package imports this one
   hkey = _hkeys(owner)[1]
 
+  def anchor_of(row, key, tenant_id):  # the same event `services.report_upload` anchors; raises on a damaged row
+    return dict(
+      tenant_id=tenant_id, subject_id=key, event_key=key, category="signed_report", event_type="uploaded",
+      item_type="assessment_report", occurred_at=row["uploaded_at"],
+      payload={"job_id": row["job_id"], "pass_nr": row["pass_nr"], "file_sha256": _sha256(row["sha256"]),
+               "signer": [{"fingerprint": signer.get("fingerprint")} for signer in row.get("signers") or ()],
+               "link_hash": link_hash(tenant_id, row["job_id"], str(row["pass_nr"]))},
+      display={"pass": row["pass_nr"], "revision": row["revision"]})
+
   def writer(key, tenant_id):
+    def stored():
+      return owner.chainstore_hget(hkey=hkey, key=key)
+
     def write():
       if live(tenant_id):
-        row = owner.chainstore_hget(hkey=hkey, key=key)  # not the planned one: its file may have been replaced since
+        row = stored()  # not the planned one: its file may have been replaced since
         if not isinstance(row, dict):
           if key not in owner.chainstore_hkeys(hkey=hkey):
-            return None  # purged since the plan; a row whose read failed is still listed and stops the run
-          raise RuntimeError("Signed report row cannot be read")
-        # the same event `services.report_upload` anchors; its sweep records the row's `anchor_state`
-        return anchor_event(
-          owner, tenant_id=tenant_id, subject_id=key, event_key=key, category="signed_report",
-          event_type="uploaded", item_type="assessment_report", occurred_at=row["uploaded_at"],
-          payload={"job_id": row["job_id"], "pass_nr": row["pass_nr"], "file_sha256": row["sha256"],
-                   "signer": [{"fingerprint": signer.get("fingerprint")} for signer in row.get("signers") or ()],
-                   "link_hash": link_hash(tenant_id, row["job_id"], str(row["pass_nr"]))},
-          display={"pass": row["pass_nr"], "revision": row["revision"]}, later=True)
+            return None  # purged since the plan
+          raise TenantStoreError("Signed report row cannot be read")
+        try:  # its sweep (`services.report_upload`) records the row's `anchor_state`
+          return anchor_event(owner, **anchor_of(row, key, tenant_id), later=True,
+                              unchanged=lambda: (stored() or {}).get("sha256") == row["sha256"])
+        except ItemReplaced:
+          return None  # still listed: the next run takes the new file
     return write
 
   events = []
   for key, row in (owner.chainstore_hgetall(hkey=hkey) or {}).items():
-    if not isinstance(row, dict) or row.get("tenant_id") not in tenants or found(row["tenant_id"], str(key)) is not None:
-      continue
-    try:
+    if row is None and key not in owner.chainstore_hkeys(hkey=hkey):
+      continue  # purged since the listing
+    tenant_id = row.get("tenant_id") if isinstance(row, dict) else None
+    entry = (tenant_id if isinstance(tenant_id, str) else None, "signed_report")
+    with _damage(lambda: damaged.add(entry)):
+      if not isinstance(tenant_id, str):
+        raise TypeError("no tenant id")
+      if tenant_id not in tenants or found(tenant_id, str(key)) is not None:
+        continue
+      anchor_of(row, str(key), tenant_id)
       events.append(_event(
-        row["uploaded_at"], row["tenant_id"], str(key), "signed_report", "uploaded", "assessment_report", str(key),
-        writer(str(key), row["tenant_id"]), row["sha256"], tenantId=row["tenant_id"],
-        tenantName=tenants[row["tenant_id"]].get("display_name"), jobId=row["job_id"], revision=row["revision"],
+        (tenant_id, {entry}), row["uploaded_at"], tenant_id, str(key), "signed_report", "uploaded", "assessment_report",
+        str(key), writer(str(key), tenant_id), row["sha256"], tenantId=tenant_id,
+        tenantName=tenants[tenant_id].get("display_name"), jobId=row["job_id"], revision=row["revision"],
         name=row.get("filename"), **{"pass": row["pass_nr"]}))
-    except _DAMAGED_ROW:
-      damaged.add((row["tenant_id"], "signed_report"))
   return events
 
 
@@ -214,18 +255,10 @@ def _certificates(owner, service, tenant_id, found, damaged):
           return store.get_attest(tenant_id, facts["document_id"])
     return write
 
-  events = []
-  for account in service.accounts.list_accounts():
-    if account.state == "deleting":
-      continue
-    try:
-      row = service.store.get(account_profile.KIND, account.account_id)
-    except TenantStoreUnavailable:
-      raise
-    except TenantStoreError:
-      tenants = {membership.tenant_id for membership in account.tenant_memberships} or {None}
-      damaged |= {(tenant, account_profile.KIND) for tenant in tenants}
-      continue
+  def certificates_of(account, entries):
+    row, events = service.store.get(account_profile.KIND, account.account_id), []
+    if row is None and service.store.unread(account_profile.KIND, account.account_id):
+      raise TenantStoreError("Account profile row cannot be read")
     profile = account_profile.row_for(row, account.created_at)
     for qualification in (profile or {}).get("qualifications", []):
       certificate = qualification.get("certificate")
@@ -240,9 +273,19 @@ def _certificates(owner, service, tenant_id, found, damaged):
       facts = {"qualification_id": qualification["qualification_id"],
                **{name: certificate[name] for name in ("document_id", "sha256", "uploaded_at")}}
       events.append(_event(
-        certificate["uploaded_at"], tenant_id, key, "qualification", "uploaded", "qualification_certificate", key,
-        writer(account.account_id, facts), certificate["sha256"], accountId=account.account_id,
-        name=certificate.get("filename")))
+        (("account", account.account_id), entries), certificate["uploaded_at"], tenant_id, key, "qualification",
+        "uploaded", "qualification_certificate", key, writer(account.account_id, facts), certificate["sha256"],
+        accountId=account.account_id, name=certificate.get("filename")))
+    return events
+
+  events = []
+  for account in service.accounts.list_accounts():
+    if account.state == "deleting":
+      continue
+    entries = {(membership.tenant_id, account_profile.KIND) for membership in account.tenant_memberships}
+    entries = entries or {(None, account_profile.KIND)}
+    with _damage(lambda: damaged.update(entries)):
+      events += certificates_of(account, entries)
   return events
 
 
@@ -250,16 +293,27 @@ def run(owner, plan, counts):
   """Write the planned rows in order, counting into `counts` as it goes. The first write that fails stops the run
   (`stoppedOnFailure`), so no later event is sent before it; it and the rest are left for the next run. An event whose
   signed file cannot be read is counted in `skipped` (absent when none) and the run goes on: it has no row, so it stays
-  listed. When the storage itself does not answer (`signer_of`), that is a failure. `created` leaves out a row another
-  writer made since the plan."""
-  store, unconfirmed = JobStateRepository(owner), _unconfirmed(owner)
+  listed. When the storage itself does not answer (`signer_of`), that is a failure. A row damaged since the plan holds
+  back the later events of its tenant or account and is added to `unreadable_tenants`, under the kind of the event that
+  met it; the run goes on. `created` leaves out a row another writer made since the plan."""
+  store, unconfirmed, held = JobStateRepository(owner), _unconfirmed(owner), set()
+
+  def hold(holder, entries):
+    held.add(holder)
+    known = {(entry["tenant_id"], entry["record_kind"]) for entry in counts.get("unreadable_tenants", ())}
+    counts["unreadable_tenants"] = _named(known | entries)
+    owner._log_audit_event("attestation_backfill_unreadable", {"unreadable_tenants": _named(entries)})
+
   for event in plan["events"]:
     field = event["field"]
+    if event["rows"][0] in held:
+      continue
     try:
-      there = _is_row(store.get_attest(*field)) and field not in unconfirmed
-      if event["write"]() is not None and not there:
-        counts["created"] += 1
-      unconfirmed.discard(field)
+      with _damage(lambda: hold(*event["rows"])):
+        there = _is_row(store.get_attest(*field)) and field not in unconfirmed
+        if event["write"]() is not None and not there:
+          counts["created"] += 1
+        unconfirmed.discard(field)
     except _UnreadableFile:
       counts["skipped"] = counts.get("skipped", 0) + 1
       owner._log_audit_event("attestation_backfill_skipped", {"event_key": field[1], "error": "unreadable_file"})

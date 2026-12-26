@@ -1155,7 +1155,7 @@ def _roe_unavailable(owner, execution_context, effective, scan_type, target):
 _ATTESTATION_REFUSALS = {
   "registry_missing": "Attestation is on and no registry address is configured, so the launch could never be "
                       "anchored.",
-  "intent_not_recorded": "Attestation is on and the launch anchor could not be recorded.",
+  "intent_not_recorded": "The launch could not be recorded, so nothing was started.",
 }
 
 
@@ -1583,10 +1583,10 @@ def announce_launch(
       for cid in config_cids:
         ArtifactRepository(owner).delete(cid, purge=True)
     raise
-  # A refused write stored no intent: nothing was launched. CStore stores a write here before it sends it, and
+  # A refused write stored no job: nothing was launched. CStore stores a write here before it sends it, and
   # answers False both when it stored nothing and when no peer confirmed in time: only a record the listing does not
   # show is refused. In doubt (the listing fails) the launch stands, since the nodes may run it.
-  if attesting and (stored is None or owner._job_record_deleted(job_id) is True):
+  if stored is None or owner._job_record_deleted(job_id) is True:
     for cid in config_cids:
       ArtifactRepository(owner).delete(cid, purge=True)
     return _attestation_refusal(owner, execution_context, "intent_not_recorded", scan_type, target or target_url)

@@ -119,6 +119,14 @@ class TestPurgeAdmission(PurgeAdmissionCase):
       self.call("purge_all_redmesh_data")
     self.assertEqual(purge.call_args.kwargs["tenant_id"], self.tenant_id)
 
+  def test_a_purge_hands_on_the_admitted_record_so_a_later_failed_read_is_not_job_not_found(self):
+    self.as_role("super_tenant_admin")
+    import sys
+    module = sys.modules[self.Plugin.__module__]
+    with patch.object(module, "purge_job", return_value={"status": "success"}) as purge:
+      self.call("purge_job")
+    self.assertEqual(purge.call_args.kwargs["known_job"]["job_id"], "job-1")
+
   def test_every_other_tenant_role_is_refused(self):
     for role in ("super_pentester", "tenant_admin", "tenant_pentester", "tenant_user"):
       for name in NAMES:

@@ -236,7 +236,10 @@ def stop_confirmation(job_specs, live_rows, now):
 
 
 def stop_all_due(job_specs, state):
-  return state is not None and state["generation"] > (job_specs.get("engagement_stop_generation") or 0)
+  """A stop-all newer than the generation the job was launched under; one stored with a wrong type counts as 0, so
+  every stop-all covers that job."""
+  launched = job_specs.get("engagement_stop_generation")
+  return state is not None and state["generation"] > (launched if type(launched) is int else 0)
 
 
 def halt_reason(job_specs, state):

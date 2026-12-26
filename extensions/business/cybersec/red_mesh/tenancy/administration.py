@@ -18,7 +18,7 @@ from .identity import IdentityStoreError, TenantMembership, canonical_account_id
 from .policy import (PLATFORM_ROLES, TENANT_LOCAL_ROLES, TenantPolicyContext, authorize_tenant_operation, resolve_tenant_roles,
                      resolve_operation_roles, valid_account_scope)
 from .execution import CurrentExecutionFacts, ExecutionBinding, ResolvedExecutionContext
-from .ports import TenantStoreError, TenantStoreUnavailable
+from .ports import TenantStoreError
 from .nodes import NODE_ASSIGNMENT_MODES, node_assignment_mode, valid_node_address
 from .deployment_nodes import global_ip, ip_reason, named_entry, node_readiness
 from .assets import canonical_digest, normalize_name, valid_digest
@@ -1167,7 +1167,7 @@ class TenantAdministrationService:
     RM-335 R5d: a tenant marked `deleting` is listed, so its delete can settle; a missing row raises, never empty facts."""
     tenant = self.store.get("tenant", tenant_id)
     if not isinstance(tenant, dict):
-      raise TenantStoreUnavailable("Tenant row not found")  # a failed read answers None too
+      raise TenantStoreError("Tenant row not found")
     facts = {"tenantId": tenant_id, "contracts": [], "engagements": [], "supporting": []}
     listed = tenant.get("active") is True or isinstance(tenant.get("deleting"), dict)
     if not listed or tenant.get("contract") is None:

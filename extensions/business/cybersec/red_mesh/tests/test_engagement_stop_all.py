@@ -489,6 +489,16 @@ class TestServingNode(unittest.TestCase):
         self.assertEqual((owner.audit[-1][0], owner.audit[-1][1]["job_count"]), ("engagement_stop_all", 2))
       jobs.append(dict(owner.job, job_id="job-3", engagement_stop_generation=1))  # launched after a resume
 
+  def test_a_job_whose_stored_generation_has_a_wrong_type_is_listed_audited_and_stopped(self):
+    for generation in ("1", [1], {}, True):
+      with self.subTest(generation=generation):
+        owner = self.owner()
+        owner.job["engagement_stop_generation"] = generation
+        answer = serve_stop_all(owner, self.stop_all_data(owner))
+        self.assertEqual([job["jobId"] for job in answer["jobs"]], ["job-1", "job-2"])
+        self.assertIn("engagement_stop_all", [event for event, _ in owner.audit])
+        self.assertEqual(owner.job["job_status"], "STOPPED")
+
 
 class TestStopAllEndpoint(unittest.TestCase):
   """The real plugin endpoint: signature, the row write, the answer shape and one audit per stop-all."""
