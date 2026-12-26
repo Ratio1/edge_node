@@ -1915,8 +1915,8 @@ class TestPhase14Purge(unittest.TestCase):
     self.assertEqual(len(hset_calls), 2)  # the stop, then the SOC delivery status of the stop event
     saved_specs = hset_calls[0].kwargs["value"]
     self.assertEqual(saved_specs["job_status"], "STOPPED")
-    self.assertTrue(saved_specs["workers"]["node-A"]["finished"])
-    self.assertTrue(saved_specs["workers"]["node-A"]["canceled"])
+    # No thread of the job runs here, so the stop is confirmed; `canceled` with no report would read as unconfirmed.
+    self.assertEqual(saved_specs["workers"]["node-A"], {"finished": True})
 
     # Verify purge was called. The ledger is forwarded so a raise inside the purge cannot report
     # "nothing happened" after the workers were stopped and the SOC was told (RM-026 I1b B9); the

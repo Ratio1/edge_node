@@ -20,7 +20,7 @@ from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy import tenancy_namespace
 from ..tenancy.effects import EffectState
 from . import checkpoint
-from .engagement_stop import cut_short
+from .engagement_stop import OPERATOR_STOP_REASON, cut_short
 from .event_hooks import emit_lifecycle_event
 from .secrets import collect_secret_refs_from_job_config
 from .reconciliation import build_stop_info
@@ -232,9 +232,7 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
     owner.P(f"Stopping and deleting job {job_id}.")
     for local_worker_id, job in local_workers.items():
       owner.P(f"Stopping job {job_id} on local worker {local_worker_id}.")
-      job.stop()
-    owner.P(f"Job {job_id} stopped.")
-  owner.scan_jobs.pop(job_id, None)
+      cut_short(job, OPERATOR_STOP_REASON)
   _delete_checkpoints(owner, job_id)
 
   if isinstance(job_specs, dict):
@@ -242,25 +240,25 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
     # SOC lifecycle event, the record write -- is unrecoverable by the caller.
     if ledger is not None:
       ledger.checkpoint()
-    if is_model_test_job(job_specs):
-      local_model_worker = getattr(owner, "model_test_jobs", {}).get(job_id)
-      if local_model_worker:
-        local_model_worker.stop()
-        getattr(owner, "model_test_jobs", {}).pop(job_id, None)
-    # Only this node's own entry: the other workers stop on their next poll and report it themselves.
+    local_model_worker = getattr(owner, "model_test_jobs", {}).get(job_id) if is_model_test_job(job_specs) else None
+    if local_model_worker:
+      local_model_worker.stop()
+    # Only this node's own entry, and only when no thread of the job runs here (RM-362): a stopped thread stays in
+    # `scan_jobs` or `model_test_jobs` until it exits, and its close step confirms the stop. The other workers stop on
+    # their next poll and report it themselves.
     worker_entry = (job_specs.get("workers") or {}).get(owner.ee_addr)
-    if worker_entry is not None and not worker_entry.get("finished"):
+    if worker_entry is not None and not worker_entry.get("finished") and not (local_workers or local_model_worker):
       worker_entry["finished"] = True
-      worker_entry["canceled"] = True
-      worker_entry["cancel_requested"] = True
       if is_model_test_job(job_specs):
+        worker_entry["canceled"] = True
+        worker_entry["cancel_requested"] = True
         worker_entry["error_class"] = MODEL_TEST_ERROR_CANCELED_BY_USER
     job_specs["stop_info"] = build_stop_info(owner, job_specs, "operator", "user")
     stopping = job_specs.get("job_status") not in (JOB_STATUS_STOPPED, JOB_STATUS_FINALIZED)
     set_job_status(job_specs, JOB_STATUS_STOPPED)
     if stopping:  # PURGE-1: a transition to STOPPED is owed a HARD anchor; the purge below writes it before deleting the job
       record_stopped(owner, job_specs, stop_type="HARD", pass_nr=job_specs.get("job_pass", 1))
-    owner._emit_timeline_event(job_specs, "stopped", "Job stopped and deleted", actor_type="user")
+    owner._emit_timeline_event(job_specs, "stopped", "Stop and delete requested", actor_type="user")
     if not _store_stop(owner, job_id, job_specs, "stop_and_delete", announce=True):
       return _stop_not_stored()
     # The stop is stored (other nodes' workers follow on their next poll) and the SOC has been told.
@@ -1440,7 +1438,7 @@ def _stop_monitoring_locked(owner, job_id: str, stop_type: str = "SOFT", *, chec
 
       job_specs["stop_info"] = build_stop_info(owner, job_specs, *(stop_info or ("operator", "user")))
       set_job_status(job_specs, JOB_STATUS_STOPPED)
-      owner._emit_timeline_event(job_specs, "stopped", "Job stopped", actor_type="system" if system_meta else "user",
+      owner._emit_timeline_event(job_specs, "stopped", "Stop requested", actor_type="system" if system_meta else "user",
                                  meta=system_meta)
     owner.P(f"Hard stop for job {job_id} after {passes_completed} passes")
   else:

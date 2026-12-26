@@ -1259,6 +1259,17 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
     self.assertEqual(initial_progress["model_test_summary"]["overall_status"], "queued")
     self.assertEqual(initial_progress["model_test_results"]["cases"], [])
 
+  def test_a_raising_record_write_removes_the_config_and_credentials_only_when_no_record_landed(self):
+    for deleted in (True, False):
+      with self.subTest(deleted=deleted):
+        owner = _owner(cfg_model_testing={"ENABLED": True}, _job_record_deleted=MagicMock(return_value=deleted),
+                       chainstore_hset=MagicMock(side_effect=OSError("write failed")))
+        owner.r1fs.add_json.side_effect = ["QmSecretCID", "QmConfigCID"]
+        with patch.object(ArtifactRepository, "delete") as removed, self.assertRaisesRegex(OSError, "write failed"):
+          launch_model_test(owner, **_valid_launch_kwargs(), execution_context=_context())
+        self.assertEqual(sorted(call.args[0] for call in removed.call_args_list),
+                         ["QmConfigCID", "QmSecretCID"] if deleted else [])
+
   def test_launch_resolves_llm_evaluator_preset_secret_from_env(self):
     owner = _owner(
       cfg_model_testing={

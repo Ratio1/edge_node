@@ -1570,15 +1570,23 @@ def announce_launch(
   if "anchor_intents" in intent_record:
     job_specs["anchor_intents"] = intent_record["anchor_intents"]
 
+  config_cids = [job_config_cid, *collect_secret_refs_from_job_config(persisted_config)]
   write_job_record = getattr(type(owner), "_write_job_record", None)
-  if callable(write_job_record):
-    stored = write_job_record(owner, job_id, job_specs, context="launch_test")
-  else:
-    stored = _job_repo(owner).put_job(job_id, job_specs)
+  try:
+    if callable(write_job_record):
+      stored = write_job_record(owner, job_id, job_specs, context="launch_test")
+    else:
+      stored = _job_repo(owner).put_job(job_id, job_specs)
+  except Exception:
+    # The write may have landed before it raised: the files go only when the store's listing shows no record.
+    if owner._job_record_deleted(job_id) is True:
+      for cid in config_cids:
+        ArtifactRepository(owner).delete(cid, purge=True)
+    raise
   if stored is None and attesting:  # RM-367: a refused write stored no intent: nothing was launched
     # simplicity: an unconfirmed `chainstore_hset` is not visible here (`put_job` drops the answer) and may have
     # landed, so it is not refused; revisit when the job repository answers it.
-    for cid in [job_config_cid, *collect_secret_refs_from_job_config(persisted_config)]:
+    for cid in config_cids:
       ArtifactRepository(owner).delete(cid, purge=True)
     return _attestation_refusal(owner, execution_context, "intent_not_recorded", scan_type, target or target_url)
 
