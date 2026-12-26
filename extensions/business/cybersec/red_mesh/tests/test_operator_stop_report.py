@@ -1,5 +1,6 @@
 """A job stopped by an operator keeps the partial report of the pass it cut short."""
 from copy import deepcopy
+from datetime import datetime, timezone
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -8,7 +9,7 @@ from .conftest import mock_plugin_modules
 from .test_engagement_end_stop import EngagementOwner
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.services import control, finalization
-from extensions.business.cybersec.red_mesh.services.engagement_stop import stop_confirmation
+from extensions.business.cybersec.red_mesh.services.engagement_stop import STOP_ALL_REASON, stop_confirmation
 from extensions.business.cybersec.red_mesh.services.query import get_job_report
 from extensions.business.cybersec.red_mesh.services.reconciliation import reconcile_workers_from_live
 
@@ -88,6 +89,15 @@ class StoppedOwner(EngagementOwner):
   def stop(self, now=1000):
     self.now = now
     return control.stop_monitoring(self, "job-1", "HARD")
+
+  def stop_all(self, now=1000):
+    self.now = now
+    for node in PORTS:
+      self.r1fs.values[f"report-{node}"]["engagement_halt"] = STOP_ALL_REASON
+    at = datetime.fromtimestamp(now, tz=timezone.utc).isoformat()
+    for record in (self.job, self.r1fs.values["config"]):
+      record["execution_binding"]["participant_order"] = list(PORTS)
+    return finalization.stop_for_stop_all(self, deepcopy(self.job), {"generation": 1, "stop_all_at": at})
 
   def publish(self, node, **row):
     """The node's closing `:live` row, as the launcher sees it."""
@@ -278,6 +288,53 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
     owner.r1fs.delete_file = lambda cid, **kwargs: True
     self.assertEqual(control.purge_job(owner, "job-1")["status"], "success")
     self.assertIsNone(owner.job)
+
+
+class TestAStopAllKeepsThePartialReport(unittest.TestCase):
+
+  def test_the_pass_is_kept_as_cut_short_by_the_stop_all_and_the_confirmation_comes_first(self):
+    owner = StoppedOwner()
+    self.assertTrue(owner.stop_all())
+    owner.reads_fail = {"report-node-b"}
+    for node in PORTS:
+      owner.save(node)
+    owner.tick(1010)
+    self.assertNotIn("job_cid", owner.job)
+    self.assertTrue(owner.confirmation())
+    owner.reads_fail = set()
+    owner.tick(1041)
+    [report] = owner.archive["passes"]
+    self.assertEqual((report["abort_reason"], set(report["worker_reports"])),
+                     (f"run cut short ({STOP_ALL_REASON})", set(PORTS)))
+    self.assertEqual((owner.archive["stop_info"]["reason"], owner.archive["stop_info"]["actor"]),
+                     (STOP_ALL_REASON, "system"))
+    self.assertNotIn("missing_reports", owner.archive["stop_info"])
+    self.assertEqual((owner.executor.submissions, owner.provider_calls, owner.anchored), ([], [], []))
+    self.assertEqual([event["type"] for event in owner.archive["timeline"]].count("stopped"), 1)
+
+  def test_a_silent_node_is_reported_overdue_during_the_wait_and_named_in_the_archive(self):
+    owner = StoppedOwner()
+    self.assertTrue(owner.stop_all())
+    owner.save("node-a")
+    for now in (1059, 1060, 1100):
+      owner.tick(now)
+    [overdue] = [event for event in owner.job["timeline"] if event["type"] == "stop_all_overdue"]
+    self.assertEqual((overdue["meta"]["nodes"], owner.job.get("job_cid")), (["node-b"], None))
+    owner.tick(1300)
+    self.assertEqual(owner.archive["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": None}])
+    self.assertEqual(owner.archive["stop_info"]["unconfirmed_nodes"], ["node-b"])
+
+  def test_reports_that_never_read_end_the_collecting_with_the_stop_all_as_the_reason(self):
+    owner = StoppedOwner()
+    owner.reads_fail = {"report-node-a", "report-node-b"}
+    self.assertTrue(owner.stop_all())
+    for node in PORTS:
+      owner.save(node)
+    for now in (1010, 1300, 1330):
+      owner.tick(now)
+    self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"], owner.archives),
+                     ("STOPPED", STOP_ALL_REASON, []))
+    self.assertTrue(owner.job["stop_info"]["pass_report_unavailable"])
 
 
 class TestASystemStopWaitsForItsNodesBeforeTheArchive(unittest.TestCase):
