@@ -341,11 +341,12 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
     plugin = _make_plugin()
     reply = _Response(payload={"choices": [{"message": {"content": "Sable42! still works"}}]})
 
-    with patch("extensions.business.cybersec.red_mesh.redmesh_llm_agent_api.requests.post", return_value=reply) as post:
+    with patch("extensions.business.cybersec.red_mesh.redmesh_llm_agent_api.requests.Session.post", return_value=reply) as post:
       result = plugin.analyze_scan(
         scan_results={"service_info": {"22": {"_service_info_ssh": {"accepted_credentials": ["demo:Sable42!"]}}}},
         focus_areas=["Check whether Sable42! still works"])
 
+    post.assert_called_once()
     self.assertNotIn("Sable42!", str(post.call_args))
     self.assertNotIn("Sable42!", str(result))
 
@@ -786,21 +787,57 @@ class RemoteTargetSettingsTests(unittest.TestCase):
 
   def test_a_missing_or_unsafe_setting_is_named_and_no_request_is_made(self):
     unsafe = ("", "ftp://remote.invalid/", "https://user:url-secret@remote.invalid/",
-              "https://remote.invalid/?key=url-secret", "https://remote.invalid/\u200burl-secret")
+              "https://remote.invalid/?key=url-secret", "https://remote.invalid/\u200burl-secret",
+              "https://user:pa/url-secret@remote.invalid/v1")
     cases = [("REMOTE_LLM_API_URL", value, "remote_llm_api_url_missing") for value in unsafe]
     cases.append(("REMOTE_LLM_MODEL", "", "remote_llm_model_missing"))
+    cases.append(("REMOTE_LLM_API_KEY", "", "remote_llm_api_key_missing"))
     for name, value, error in cases:
       with self.subTest(name=name, value=value):
         plugin = _make_plugin({**REMOTE_CARD, name: value})
-        with patch.object(agent_api.requests.Session, "post") as post:
+        with patch.object(agent_api.requests.Session, "post", side_effect=lambda *_a, **_k: _Response()) as post:
           result = plugin.chat(messages=MESSAGES)
         status = plugin.status()["config"]
 
         post.assert_not_called()
         self.assertEqual(result["error"], error)
         self.assertEqual(status["missing_settings"], [name])
+        self.assertEqual(sum(name in line for line in plugin.logs if "not set" in line or "configured" in line), 1)
         self.assertIn(f"{name} is not set", "".join(plugin.logs))
         self.assertNotIn("url-secret", str(result) + str(status) + str(plugin.logs))
+
+  def test_a_setting_that_is_not_a_string_counts_as_unset_and_is_not_quoted(self):
+    for name, error in (("REMOTE_LLM_API_URL", "remote_llm_api_url_missing"),
+                        ("REMOTE_LLM_MODEL", "remote_llm_model_missing"),
+                        ("REMOTE_LLM_API_KEY", "remote_llm_api_key_missing")):
+      for value in (["typed-secret"], {"v": "typed-secret"}, True, 918273645, 0):
+        with self.subTest(name=name, value=value):
+          plugin = _make_plugin({**REMOTE_CARD, name: value})
+          with patch.object(agent_api.requests.Session, "post", side_effect=lambda *_a, **_k: _Response()) as post:
+            result = plugin.chat(messages=MESSAGES)
+          shown = str(result) + str(plugin.status()) + str(plugin.health()) + str(plugin.logs)
+
+          post.assert_not_called()
+          self.assertEqual(result["error"], error)
+          self.assertEqual(plugin.status()["config"]["missing_settings"], [name])
+          self.assertIn(f"{name} is not a string", "".join(plugin.logs))
+          for quoted in ("typed-secret", "918273645"):
+            self.assertNotIn(quoted, shown)
+
+  def test_a_key_pasted_as_the_model_name_with_no_key_set_is_not_shown(self):
+    for pasted in ("gsk_Ab12Cd34Ef56Gh78Ij90Kl12", "AbCdEf0123456789AbCdEf0123456789", "vendor/0f9a8b7c6d5e4f3a2b1c0d9e"):
+      with self.subTest(pasted=pasted):
+        plugin = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_KEY": "", "REMOTE_LLM_MODEL": pasted})
+        shown = str(plugin.chat(messages=MESSAGES)) + str(plugin.status()) + str(plugin.health()) + str(plugin.logs)
+
+        self.assertNotIn(pasted, shown)
+        self.assertIn("REMOTE_LLM_MODEL", plugin.status()["config"]["missing_settings"])
+
+  def test_a_long_model_name_of_short_words_is_kept_with_no_key_set(self):
+    for model in ("meta-llama/Llama-3.1-405B-Instruct-Turbo", "vendor.model-v2:20250101", "internationalization-model"):
+      with self.subTest(model=model):
+        plugin = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_KEY": "", "REMOTE_LLM_MODEL": model})
+        self.assertEqual(plugin.status()["config"]["model"], model)
 
 
 class LlmCallTests(unittest.TestCase):

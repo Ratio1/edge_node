@@ -693,6 +693,19 @@ class AgentHttpTests(unittest.TestCase):
                          expected, owner.logs)
         self.assertFalse(owner._get_llm_agent_config()["ENABLED"])
 
+  def test_a_switch_typed_in_the_wrong_case_is_named_and_not_guessed(self):
+    for block, warned, enabled in (
+      ({"enabled": True}, 1, False), ({"Enabled": True}, 1, False),
+      ({"ENABLED": True, "enabled": False}, 0, True), ({}, 0, False),
+    ):
+      with self.subTest(block=block):
+        owner = _HttpOwner(card={"LLM_AGENT": block}, semaphored_keys=("llm_agent",))
+        owner.cfg_llm_agent, owner.CONFIG = block, {}
+        owner._check_llm_card()
+        owner._check_llm_card()
+        self.assertEqual(sum('the key is "ENABLED"' in line for line in owner.logs), warned, owner.logs)
+        self.assertEqual(owner._get_llm_agent_config()["ENABLED"], enabled)
+
   def test_keys_set_only_for_this_node_are_named_once_and_count_as_the_card(self):
     owner = _HttpOwner(card={"LLM_AGENT": {}, "PER_NODE_CONFIG": {"byNode": {
       "node-a": {"LLM_AGENT": {"ENABLED": True, "MODEL": "secret-value"}, "LLM_API_RETRIES": 5},

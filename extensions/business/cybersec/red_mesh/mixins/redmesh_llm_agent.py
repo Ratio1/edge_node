@@ -105,6 +105,11 @@ class _RedMeshLlmAgentMixin(object):
     if self._get_llm_agent_config()["ENABLED"] and not self._semaphore_get_keys():
       problems.append(
         "SEMAPHORED_KEYS is not set, so AI analysis will fail. Set it to the semaphore of the LLM agent plugin.")
+    block = card.get("LLM_AGENT")
+    if isinstance(block, dict) and "ENABLED" not in block:
+      for key in block:
+        if str(key).upper() == "ENABLED":  # a case variant of the switch, so its text is safe to log
+          problems.append(f'LLM_AGENT key "{key}" is not read: the key is "ENABLED" in capitals.')
     warned = self.__dict__.setdefault("_warned_llm_problems", set())
     for problem in problems:
       if problem not in warned:
@@ -269,6 +274,14 @@ class _RedMeshLlmAgentMixin(object):
           return {
             "error": REMOTE_PROVIDER_STATUS, "detail": _REMOTE_REJECTIONS[response.status_code],
             "status": "provider_request_error", "http_status": response.status_code, **used,
+          }
+
+        # A request the remote provider refuses as such (a wrong model or path) is refused again: name its status.
+        upstream = final.get("upstream_status")
+        if final.get("detail") == REMOTE_PROVIDER_STATUS and upstream in _NON_RETRYABLE_PROVIDER_STATUSES:
+          return {
+            "error": REMOTE_PROVIDER_STATUS, "detail": f"The remote LLM provider returned status {upstream}",
+            "status": "provider_request_error", "upstream_status": upstream, "provider_status": upstream, **used,
           }
 
         result = {

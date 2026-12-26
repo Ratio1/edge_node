@@ -318,6 +318,10 @@ def _get_analysis_prompts(scan_type: str) -> dict:
 ANALYSIS_PROMPTS = _NETWORK_PROMPTS
 
 
+# API keys are long unbroken runs of letters and digits; model names are short words joined by punctuation.
+_UNBROKEN_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(?=[A-Za-z]*[0-9])(?=[0-9]*[A-Za-z])[A-Za-z0-9]{20,}")
+
+
 class _ReplyTooLargeError(requests.exceptions.RequestException):
   """A model API sent more than MAX_REPLY_BYTES."""
 
@@ -412,8 +416,6 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     self._last_request_time = None
 
     settings = self._llm_settings()
-    if settings["provider"] == "remote" and not self._remote_api_key():
-      self.P("WARNING: Remote LLM API key not configured! Set REMOTE_LLM_API_KEY.", color='r')
     for name in settings.get("missing_settings", []):
       self.P(f"WARNING: {name} is not set. Remote analysis fails until it is set on the agent card.", color='r')
     if settings["provider"] == "local" and not self.cfg_semaphored_keys:
@@ -523,12 +525,14 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     provider, provider_source = self._provider_setting()
     requested, effective, timeout_source = self._timeout_setting()
     if provider == "remote":
-      card_model = str(self.cfg_remote_llm_model or "").strip()
+      card_model = self._card_text("REMOTE_LLM_MODEL", self.cfg_remote_llm_model)
       api_key = self._remote_api_key()
       # The model name is shown, logged and sent. No word of a model name starts with `sk-`, as a key does, and a
       # key of the third-party API is also known by its form where it was pasted onto a name. An invisible character
-      # would hide a key from these forms, so only printable ASCII passes.
+      # would hide a key from these forms, so only printable ASCII passes. With the key field empty, the key may
+      # have been pasted here instead, whatever its form: a long run of letters and digits is then not used either.
       if re.search(r"(?<![A-Za-z0-9])sk-|sk-[0-9a-f]{32}", card_model) or api_key and api_key in card_model \
+          or not api_key and _UNBROKEN_TOKEN_RE.search(card_model) \
           or not (card_model.isascii() and card_model.isprintable()):
         self._warn_once("REMOTE_LLM_MODEL holds an API key or a character that is not printable ASCII. It is not used.")
         card_model = ""
@@ -552,11 +556,22 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         "model_n_ctx": window_source,
       },
       "missing_settings": [] if provider != "remote" else [
-        name for name, value in (("REMOTE_LLM_API_URL", self._remote_api_url()), ("REMOTE_LLM_MODEL", model))
+        name for name, value in (
+          ("REMOTE_LLM_API_URL", self._remote_api_url()), ("REMOTE_LLM_MODEL", model), ("REMOTE_LLM_API_KEY", api_key))
         if not value
       ],
       "ignored_keys": self._ignored_keys(),
     }
+
+  def _card_text(self, name: str, value: Any) -> str:
+    """Return a stripped text setting. A value of another type counts as unset: its text form is not what was meant."""
+    if value is None:
+      return ""
+    if not isinstance(value, str):
+      # The name only: the value can be a credential.
+      self._warn_once(f"{name} is not a string. It is not used.")
+      return ""
+    return value.strip()
 
   def _usable_credential(self, name: str, value: Any) -> Optional[str]:
     """
@@ -565,7 +580,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     `requests` quotes a header it rejects in its error text, so an unusable value must
     not reach it.
     """
-    credential = str(value or "").strip()
+    credential = self._card_text(name, value)
     if not credential:
       return None
     if not (credential.isascii() and credential.isprintable()):
@@ -578,15 +593,16 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     Return the remote API address from the card, or None when it is empty or unsafe.
 
     The address is shown, logged and receives the API key, so it must be a plain http or
-    https address: no user, password, query or fragment, where a secret can sit.
+    https address: no user, password, query or fragment, where a secret can sit. No `@` at all, since a `/` in a
+    password moves it into the path.
     """
-    url = str(self.cfg_remote_llm_api_url or "").strip()
+    url = self._card_text("REMOTE_LLM_API_URL", self.cfg_remote_llm_api_url)
     if not url:
       return None
     try:
       parts = urlsplit(url)
       plain = parts.scheme in ("http", "https") and parts.hostname and not (
-        "@" in parts.netloc or parts.query or parts.fragment)
+        "@" in url or parts.query or parts.fragment)
     except ValueError:
       plain = False
     if not (plain and url.isascii() and url.isprintable()):
@@ -1133,6 +1149,8 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     # The configuration can change before the caller reads it, so a failure names what this call used.
     if payload.get("model"):
       used["requested_model"] = payload["model"]
+    if "upstream_status" in reply:
+      used["upstream_status"] = reply["upstream_status"]
     if isinstance(reply["error"], dict):
       return {**reply, "error": {**reply["error"], **used}}
     return self._name_the_call(reply, used)
