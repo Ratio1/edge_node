@@ -1121,7 +1121,8 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     owner._emit_timeline_event(job_specs, "stopped", "Job stopped", actor_type=actor, meta={"reason": halted})
     audit_event = ("job_stopped_engagement_ended" if engagement_ended
                    else "job_stopped_engagement_stop_all" if halted == STOP_ALL_REASON else "scan_stopped")
-    _write_job_record(owner, job_key, job_specs, context="finalize_terminal")
+    if _write_job_record(owner, job_key, job_specs, context="finalize_terminal") is None:
+      return  # deleted meanwhile
     owner._log_audit_event(audit_event, {  # after the write: a tick that repeats this tail audits once
       "job_id": job_id, "engagement_id": engagement_id, "reason": halted, "pass_nr": job_pass})
     if report_unreadable:  # nothing to archive: the record keeps the worker reports, as a hard stop does
@@ -1144,7 +1145,8 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     owner._emit_timeline_event(job_specs, "finalized", "Job finalized")
     # End state first: a failed archive build leaves it, not FINALIZING, so the terminal archive
     # retry takes over and this tail (and its stop events) does not run again (I-268).
-    _write_job_record(owner, job_key, job_specs, context="finalize_terminal")
+    if _write_job_record(owner, job_key, job_specs, context="finalize_terminal") is None:
+      return  # deleted meanwhile
     owner._build_job_archive(job_key, job_specs)
     enqueue_misp_auto_push(owner, job_specs, job_pass)
     owner._clear_live_progress(job_id, list(workers.keys()))
@@ -1172,7 +1174,8 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     owner._emit_timeline_event(job_specs, "stopped", "Job stopped")
     # End state first: a failed archive build leaves it, not FINALIZING, so the terminal archive
     # retry takes over and this tail (and its stop events) does not run again (I-268).
-    _write_job_record(owner, job_key, job_specs, context="finalize_terminal")
+    if _write_job_record(owner, job_key, job_specs, context="finalize_terminal") is None:
+      return  # deleted meanwhile
     _archive_stopped(owner, job_key, job_specs)
     enqueue_misp_auto_push(owner, job_specs, job_pass)
     return
@@ -1213,7 +1216,8 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     owner._emit_timeline_event(job_specs, "stopped", "Job stopped")
     # End state first: a failed archive build leaves it, not FINALIZING, so the terminal archive
     # retry takes over and this tail (and its stop events) does not run again (I-268).
-    _write_job_record(owner, job_key, job_specs, context="finalize_terminal")
+    if _write_job_record(owner, job_key, job_specs, context="finalize_terminal") is None:
+      return  # deleted meanwhile
     _archive_stopped(owner, job_key, job_specs)
     enqueue_misp_auto_push(owner, job_specs, job_pass)
     return

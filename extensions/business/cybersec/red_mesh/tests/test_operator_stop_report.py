@@ -1,4 +1,5 @@
 """A job stopped by an operator keeps the partial report of the pass it cut short."""
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -457,6 +458,114 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
         owner.__dict__.pop("chainstore_hkeys", None)
         owner.tick(1400)
         self.assertEqual([report["pass_nr"] for report in owner.archive["passes"]], [1, 2] if later else [1])
+
+  def archive_files(self, owner):
+    return [cid for cid, value in owner.r1fs.values.items() if "archive_version" in value]
+
+  @contextmanager
+  def at_archive_moment(self, owner, moment, act):
+    """Another node acts once, at `moment` of the archive build. `act` gets the record that a node still held
+    which had not seen the launcher's last write."""
+    add, store, finish, seen = owner.r1fs.add_json, owner.chainstore_hset, finalization._finish_pass, []
+
+    def once(old):
+      if not seen:
+        seen.append(moment)
+        act(old)
+
+    def saving(payload, **kwargs):
+      cid = add(payload, **kwargs)
+      if moment == "file saved" and "archive_version" in payload:
+        once(owner.job)
+      return cid
+
+    def storing(hkey, key, value):
+      old = deepcopy(owner.job)
+      answer = store(hkey=hkey, key=key, value=value)
+      if hkey == "deployment" and value:
+        ended = value["job_status"] == "FINALIZED" or "unconfirmed_nodes" in (value.get("stop_info") or {})
+        if moment == ("file named" if value.get("job_cid") else "end stored" if ended else None):
+          once(old)
+      return answer
+
+    def finishing(*args, **kwargs):
+      if moment == "before the end":
+        once(owner.job)
+      return finish(*args, **kwargs)
+    owner.r1fs.add_json, owner.chainstore_hset = saving, storing
+    with patch.object(finalization, "_finish_pass", finishing):
+      yield seen
+
+  ENDS = ("completed", "cut short", "stopped")
+
+  def ending(self, end):
+    """The reports of the last pass are in. `cut short`: the nodes stopped, but the launcher's record does not say so."""
+    owner = self.reports_in(later=False, stopped=end == "stopped")
+    owner.current_allowed = False
+    if end == "completed":
+      for node in PORTS:
+        del owner.r1fs.values[f"report-{node}"]["engagement_halt"]
+    return owner
+
+  def test_a_job_deleted_while_it_is_archived_leaves_no_archive(self):
+    moments = [*product(("before the end", "end stored", "file saved"), ("purge", "partial", "overwrite")),
+               ("file named", "overwrite")]  # a purge that reads the record with the file removes both
+    for end, (moment, how) in product(self.ENDS, moments):
+      finalized = end == "completed" and moment != "before the end"
+      if finalized and how == "partial":
+        continue  # a stored FINALIZED job is only purged, and a purge that fails does not mark it deleted
+      with self.subTest(end=end, moment=moment, how=how):
+        owner = self.ending(end)
+        before, delete = set(owner.r1fs.values), owner.r1fs.delete_file
+
+        def delete_job(old):
+          revision = owner.job.get("job_revision", 0)
+          if how == "overwrite":
+            owner.job = {**old, **({"job_status": "FINALIZING"} if finalized else {})}
+          if how != "purge":  # the purge fails, so the deleted record waits for another one
+            owner.r1fs.delete_file = lambda cid, **kwargs: False
+          if finalized and how == "purge":
+            control.purge_job(owner, "job-1")
+          else:
+            owner.stop_and_delete(DELETION_LABELS[0])
+          owner.r1fs.delete_file = delete
+          if how == "overwrite":  # both nodes wrote from the same record, so the revisions do not tell them apart
+            owner.job["job_revision"] = revision
+
+        with (self.at_archive_moment(owner, moment, delete_job) as seen,
+              patch.object(finalization, "enqueue_misp_auto_push") as push):
+          for now in (1010, 1400):
+            owner.tick(now)
+        self.assertEqual((seen, self.archive_files(owner)), ([moment], []))
+        if moment == "before the end":
+          push.assert_not_called()
+        if how != "purge":
+          self.assertTrue(finalization.is_stopped_and_deleted(owner.job))
+          self.assertIsNone(owner.job.get("job_cid"))
+          self.assertEqual(control.purge_job(owner, "job-1")["status"], "success")
+        self.assertIsNone(owner.job)
+        self.assertEqual(set(owner.r1fs.values) - before, set())
+
+  def test_a_record_that_cannot_be_read_again_does_not_lose_the_archive(self):
+    for end, moment, listed in product(self.ENDS, ("file saved", "file named"), (True, False)):
+      with self.subTest(end=end, moment=moment, listed=listed):
+        owner = self.ending(end)
+
+        def unavailable(*args, **kwargs):
+          raise RuntimeError("store unavailable")
+
+        def outage(old):
+          owner.chainstore_hget = lambda hkey, key: None
+          if not listed:
+            owner.chainstore_hkeys = unavailable
+
+        with self.at_archive_moment(owner, moment, outage) as seen:
+          owner.tick(1010)
+        self.assertEqual((seen, len(self.archive_files(owner))), ([moment], 1))
+        del owner.__dict__["chainstore_hget"]
+        owner.__dict__.pop("chainstore_hkeys", None)
+        owner.tick(1400)
+        self.assertEqual([report["pass_nr"] for report in owner.archive["passes"]], [1])
 
   def test_a_stop_in_a_later_pass_with_no_report_archives_the_earlier_passes(self):
     owner = self.second_pass()
