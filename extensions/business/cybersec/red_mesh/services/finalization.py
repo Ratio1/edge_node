@@ -237,7 +237,8 @@ def _collecting_is_over(owner, job_specs):
 
 def _read_reports(owner, job_id, workers):
   """The worker reports, each read from storage once: one that was read is kept in memory until the pass is finished,
-  so a later failed read does not lose it."""
+  so a later failed read does not lose it. The caller gets a copy: aggregation changes the reports in place, and the
+  pass can come round again (after the analysis, or a failed write)."""
   cache = getattr(owner, "_collected_reports", None)
   if not isinstance(cache, dict):
     cache = owner._collected_reports = {}
@@ -248,8 +249,8 @@ def _read_reports(owner, job_id, workers):
   unread = {node: worker for node, worker in workers.items() if not identity[node] or (node, identity[node]) not in kept}
   read = owner._collect_node_reports(unread) if unread else {}
   kept.update({(node, identity[node]): report for node, report in read.items() if identity[node]})
-  return {node: read[node] if node in read else kept[(node, identity[node])] for node in workers
-          if node in read or (node, identity[node]) in kept}
+  return {node: deepcopy(kept[(node, identity[node])]) if (node, identity[node]) in kept else read[node]
+          for node in workers if node in read or (node, identity[node]) in kept}
 
 
 def _drop_collecting(job_specs):
