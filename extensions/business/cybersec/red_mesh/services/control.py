@@ -19,7 +19,7 @@ from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy import tenancy_namespace
 from ..tenancy.effects import EffectState
 from . import checkpoint
-from .engagement_stop import OPERATOR_STOP_REASON, cut_short
+from .engagement_stop import OPERATOR_STOP_REASON, cut_short, stored_report_marker
 from .event_hooks import emit_lifecycle_event
 from .secrets import collect_secret_refs_from_job_config
 from .reconciliation import build_stop_info
@@ -233,6 +233,19 @@ def _job_review_rows(owner, job_id):
   return found
 
 
+def _name_stored_report(owner, job_id, job_specs):
+  """A node that restarted may know its stored report only from the final checkpoint marker: the job record names it
+  before a stop deletes that marker. Logged, never raised."""
+  entry = (job_specs.get("workers") or {}).get(owner.ee_addr)
+  if not isinstance(entry, dict) or entry.get("report_cid") or owner.scan_jobs.get(job_id):
+    return
+  try:
+    if marker := stored_report_marker(owner, job_specs):
+      entry.update(finished=True, report_cid=marker["report_cid"], canceled=marker["canceled"])
+  except Exception as exc:
+    owner.P(f"Could not read the final marker of job {job_id}: {type(exc).__name__}", color='y')
+
+
 def _delete_checkpoints(owner, job_id):
   """RM-201: drop every local worker checkpoint of a stopped job; a failure is logged, never raised."""
   try:
@@ -274,6 +287,8 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
     for local_worker_id, job in local_workers.items():
       owner.P(f"Stopping job {job_id} on local worker {local_worker_id}.")
       cut_short(job, OPERATOR_STOP_REASON)
+  if isinstance(job_specs, dict):
+    _name_stored_report(owner, job_id, job_specs)
   _delete_checkpoints(owner, job_id)
 
   if isinstance(job_specs, dict):
@@ -637,6 +652,18 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
   all_live = _job_repo(owner).list_live_progress()
   if isinstance(all_live, dict):
     prefix = f"{job_id}:"
+    if any(str(key).startswith(prefix) and isinstance(row, dict) and row.get("report_cid")
+           and row["report_cid"] not in cids | unreadable_reports for key, row in all_live.items()):
+      owner.P(f"Purge incomplete: a node of {job_id} named a report during the purge. CStore kept.", color='r')
+      return {
+        "status": "partial",
+        "job_id": job_id,
+        "cids_deleted": deleted,
+        "cids_failed": 1,
+        "cids_total": len(cids),
+        "error_code": "purge_artifact_delete_failed",
+        "detail": "A node stored a report during the purge. Retry purge later.",
+      }
     for key in all_live:
       if key.startswith(prefix):
         _job_repo(owner).delete_live_progress(key)
@@ -1519,7 +1546,7 @@ def _stop_monitoring_locked(owner, job_id: str, stop_type: str = "SOFT", *, chec
       for local_worker_id, job in (local_workers or {}).items():
         owner.P(f"Stopping job {job_id} on local worker {local_worker_id}.")
         cut_short(job, (stop_info or ("operator",))[0])
-      _delete_checkpoints(owner, job_id)
+      _name_stored_report(owner, job_id, job_specs)
 
       worker_entry = (job_specs.get("workers") or {}).get(owner.ee_addr)
       if worker_entry is not None and not local_workers:  # no thread of this job here: nothing left to wait for
@@ -1538,6 +1565,8 @@ def _stop_monitoring_locked(owner, job_id: str, stop_type: str = "SOFT", *, chec
   record_stopped(owner, job_specs, stop_type=stop_type, pass_nr=passes_completed)  # RM-341: intent only, the tick anchors it
   if not _store_stop(owner, job_id, job_specs, "stop_monitoring", announce=stop_type == "HARD"):
     return _stop_not_stored()
+  if stop_type == "HARD":  # after the stop is stored: until then the marker may be all that names a report
+    _delete_checkpoints(owner, job_id)
   if ledger is not None:
     # DELIVERED, not PERSISTED: by this point a HARD stop has already cancelled the workers and
     # emitted redmesh.job.stopped to the SOC. Reporting a merely persisted effect would invite a

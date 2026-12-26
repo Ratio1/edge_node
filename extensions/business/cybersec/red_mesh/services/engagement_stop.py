@@ -162,6 +162,15 @@ def _confirmed(job_specs, node, live_rows):
   return bool(live is not None and live.finished)
 
 
+def stored_report_marker(owner, job_specs):
+  """The final checkpoint marker of this node's part of the current pass, or None: it names a report this node stored."""
+  entry = (job_specs.get("workers") or {}).get(owner.ee_addr) or {}
+  marker = checkpoint.load_final_marker(owner, job_specs.get("job_id"), _safe_int(job_specs.get("job_pass", 1), 1))
+  if marker and marker["assignment_revision_seen"] == _safe_int(entry.get("assignment_revision", 1), 1):
+    return {"canceled": True, **marker}  # a marker of older code does not say it: a stopped job counts as cut short
+  return None
+
+
 def confirm_idle_node(owner, job_specs):
   """RM-362: this node runs no thread of a STOPPED job but never closed it (it restarted, or never started one), so
   it publishes its finished row here. Call it only when `scan_jobs` does not hold the job. A model test is confirmed
@@ -183,9 +192,7 @@ def confirm_idle_node(owner, job_specs):
   row = repo.get_live_progress(key)
   pass_nr, revision = _safe_int(job_specs.get("job_pass", 1), 1), _safe_int(entry.get("assignment_revision", 1), 1)
   kept = row if isinstance(row, dict) and row.get("pass_nr") == pass_nr else {"phase": "done"}
-  marker = None if model_test or kept.get("report_cid") else checkpoint.load_final_marker(owner, job_id, pass_nr)
-  if marker is not None and marker["assignment_revision_seen"] != revision:
-    marker = None
+  marker = None if model_test or kept.get("report_cid") else stored_report_marker(owner, job_specs)
   if marker is None and _confirmed(job_specs, node, {key: row}):
     return
   if row is None and key in (repo.list_live_progress() or {}):
@@ -196,6 +203,9 @@ def confirm_idle_node(owner, job_specs):
   if marker is not None:
     kept = {**{name: marker[name] for name in WorkerProgress.__dataclass_fields__ if name in marker},
             "phase": "done", "progress": 100.0}
+    # As after a close: when the job is deleted meanwhile, `_maybe_drop_deleted_reports` removes the row and the file.
+    owner.completed_jobs_reports[job_id] = {"marker": {}}
+    owner._stored_report_cids[job_id] = marker["report_cid"]
   if model_test:
     kept = {"model_test_summary": job_specs.get("model_test_summary"), **kept, "phase": MODEL_TEST_PHASE_CANCELED,
             "scan_type": MODEL_TEST_JOB_TYPE, "job_type": MODEL_TEST_JOB_TYPE, "error_class": entry.get("error_class"),
@@ -204,7 +214,7 @@ def confirm_idle_node(owner, job_specs):
   repo.put_live_progress_model({
     **kept, "job_id": job_id, "worker_addr": node, "pass_nr": pass_nr,
     "assignment_revision_seen": revision,
-    "finished": True, "canceled": marker is None, "updated_at": now, "last_seen_at": now})
+    "finished": True, "canceled": marker is None or marker["canceled"], "updated_at": now, "last_seen_at": now})
   owner.P(f"Confirmed the stop of job {job_id}: this node runs no thread of it")
 
 

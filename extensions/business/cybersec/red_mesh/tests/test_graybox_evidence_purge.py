@@ -220,6 +220,20 @@ class TestPurgeDeletesReportsNamedOnce(unittest.TestCase):
           result = control.purge_job(self.owner, "job-1")
         self.assert_deleted(result, "arch-job-1")
 
+  def test_a_report_published_while_the_files_are_deleted_leaves_the_purge_partial_and_a_retry_deletes_it(self):
+    self.owner.archives["late"] = _worker_report()
+    delete = _Repo.delete
+
+    def publish(repo, cid, **kwargs):  # another node names its stored report after the purge listed the rows
+      self.owner.hashes.setdefault("inst:live", {})["job-1:node-b"] = {"report_cid": "late", "finished": True}
+      return delete(repo, cid, **kwargs)
+    with patch.object(_Repo, "delete", publish):
+      result = control.purge_job(self.owner, "job-1")
+    self.assertEqual((result["status"], result.get("error_code")), ("partial", "purge_artifact_delete_failed"), result)
+    self.assertIn("job-1:node-b", self.owner.hashes["inst:live"])
+    self.assertIn("job-1", self.owner.hashes["inst"])
+    self.assert_deleted(control.purge_job(self.owner, "job-1"), "late")
+
   def purge_with_a_last_read_of_none(self, then):
     """Purge while `then` runs with the last file delete; every read of the record after it answers None."""
     real, late = self.owner.chainstore_hget, []

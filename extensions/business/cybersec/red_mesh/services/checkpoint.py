@@ -39,7 +39,7 @@ FINAL_TYPES = {
   "version": int, "job_id": str, "pass_nr": int, "ee_addr": str, "report_cid": str, "done": bool, "saved_at": _NUM,
   "assignment_revision_seen": int, "ports_scanned": int, "ports_total": int, "open_ports_found": list,
   "completed_tests": list, "started_at": _NUM, "first_seen_live_at": _NUM, "live_metrics": dict, "threads": dict,
-  "scan_type": str, "phase_index": int, "total_phases": int,
+  "scan_type": str, "phase_index": int, "total_phases": int, "canceled": bool,
 }
 FINAL_FIELDS = tuple(FINAL_TYPES)
 # Fields without a default in WorkerProgress that the republish takes from the marker.

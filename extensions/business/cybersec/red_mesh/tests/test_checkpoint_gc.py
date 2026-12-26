@@ -11,8 +11,9 @@ from unittest.mock import MagicMock, patch
 
 from .conftest import mock_plugin_modules
 from .test_checkpoint import _FakeOwner
+from extensions.business.cybersec.red_mesh.repositories import ArtifactRepository
 from extensions.business.cybersec.red_mesh.services import checkpoint as ckpt
-from extensions.business.cybersec.red_mesh.services import control
+from extensions.business.cybersec.red_mesh.services import control, finalization
 
 ME = "node-A"
 MAX_AGE = 1000
@@ -768,7 +769,7 @@ class TestStoredReportOfAJobStoppedDuringARestart(_Fixture):
     patcher.start()
     self.addCleanup(patcher.stop)
     plugin.cfg_check_jobs_each = 15
-    plugin.scan_jobs, plugin.lst_completed_jobs, plugin._report_uploads = {}, [], {}
+    plugin.scan_jobs, plugin.lst_completed_jobs, plugin._report_uploads, plugin._stored_report_cids = {}, [], {}, {}
     plugin._active_execution_identities, plugin._execution_live_meta = {}, {}
     plugin._foreign_jobs_logged = set()
     plugin._get_worker_entry = lambda job_id, spec: self.Plugin._get_worker_entry(plugin, job_id, spec)
@@ -807,6 +808,69 @@ class TestStoredReportOfAJobStoppedDuringARestart(_Fixture):
     self.record["workers"][ME].update(finished=True, report_cid="QmStored")  # the launcher took the row
     self.clean()
     self.assertFalse(os.path.isdir(os.path.join(self.root, "job1")))
+
+  def test_a_recovered_report_of_a_job_that_is_deleted_meanwhile_loses_its_row_and_its_file(self):
+    self.store["test-instance"]["job1"] = self.record
+    self.tick()
+    del self.store["test-instance"]["job1"]  # a purge that did not see the row
+    self.plugin.chainstore_hkeys.side_effect = lambda hkey, **kw: list(self.store.get(hkey, {}))
+    self.plugin.chainstore_hget.side_effect = lambda hkey, key, **kw: self.store.get(hkey, {}).get(key)
+    with patch.object(ArtifactRepository, "delete") as delete, \
+         patch.object(self.Plugin, "_get_artifact_repository", lambda owner: ArtifactRepository(owner)):
+      self.Plugin._maybe_drop_deleted_reports(self.plugin)
+    delete.assert_called_once_with("QmStored", purge=True)
+    self.assertIsNone(self.store["test-instance:live"][f"job1:{ME}"])
+
+  def test_a_recovered_report_is_canceled_unless_its_marker_says_that_the_scan_ended_by_itself(self):
+    self.store["test-instance"]["job1"] = self.record
+    for stored, canceled in ((True, True), (False, False), (None, True)):  # None: a marker of older code
+      with self.subTest(stored=stored):
+        self.store["test-instance:live"].clear()
+        ckpt.save_final_marker(self.owner, "job1", 1, {
+          key: value for key, value in _live_row(cid="QmStored", canceled=stored).items() if value is not None})
+        row = self.tick()
+        self.assertEqual((row["report_cid"], row["canceled"]), ("QmStored", canceled))
+
+  def test_a_hard_stop_served_by_the_restarted_node_names_the_stored_report_in_the_record(self):
+    self.record["job_status"] = "RUNNING"
+    self.store["test-instance"]["job1"] = self.record
+    result = control.stop_monitoring(self.plugin, "job1", "HARD", checked_job=self.record)
+    self.assertEqual(result.get("job_status"), "STOPPED", result)
+    entry = self.store["test-instance"]["job1"]["workers"][ME]
+    self.assertEqual((entry["finished"], entry["report_cid"], entry["canceled"]), (True, "QmStored", True))
+    self.assertEqual(self.files("job1"), [])
+    self.tick()
+    # the archive drops the worker entries: `stop_info.partial_reports` names the report for a later purge
+    stored = self.store["test-instance"]["job1"]
+    with patch.object(self.Plugin, "_write_job_record", lambda owner, key, record, context="": record, create=True):
+      self.assertTrue(finalization._stop_settled(self.plugin, "job1", stored))
+    self.assertEqual(stored["stop_info"]["partial_reports"], [{"report_cid": "QmStored"}])
+
+  def test_a_hard_stop_that_cannot_be_stored_keeps_the_marker(self):
+    self.record["job_status"] = "RUNNING"
+    self.store["test-instance"]["job1"] = self.record
+    with patch.object(control, "_store_stop", return_value=False):
+      result = control.stop_monitoring(self.plugin, "job1", "HARD", checked_job=self.record)
+    self.assertEqual(result.get("detail"), "The stop could not be stored.", result)
+    self.assertEqual(self.files("job1"), ["final_1.pkl"])
+
+  def test_a_stop_and_delete_served_by_the_restarted_node_hands_the_stored_report_to_the_purge(self):
+    self.record["job_status"] = "RUNNING"
+    self.store["test-instance"]["job1"] = self.record
+    with patch.object(control, "purge_job", return_value={"status": "success"}):
+      control.stop_and_delete_job(self.plugin, "job1", checked_job=self.record)
+    self.assertEqual(self.store["test-instance"]["job1"]["workers"][ME]["report_cid"], "QmStored")
+
+  def test_a_stop_names_no_report_of_another_pass_another_assignment_or_a_running_scan(self):
+    for change, running in (({"job_pass": 2}, False), ({"assignment_revision": 2}, False), ({}, True)):
+      with self.subTest(change=change, running=running):
+        ckpt.save_final_marker(self.owner, "job1", 1, _live_row(cid="QmStored", revision=1))
+        record = {**self.record, "job_status": "RUNNING", "job_pass": change.get("job_pass", 1), "workers": {
+          ME: {**self.record["workers"][ME], "assignment_revision": change.get("assignment_revision", 1)}}}
+        self.store["test-instance"]["job1"] = record
+        self.plugin.scan_jobs = {"job1": {"w": MagicMock()}} if running else {}
+        control.stop_monitoring(self.plugin, "job1", "HARD", checked_job=record)
+        self.assertIsNone(self.store["test-instance"]["job1"]["workers"][ME].get("report_cid"))
 
   def test_the_marker_completes_a_finished_row_that_does_not_name_the_report(self):
     self.store["test-instance"]["job1"] = self.record
