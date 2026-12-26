@@ -319,6 +319,26 @@ class TestPreviewAndRun(_BackfillCase):
         self.assertEqual(self.run_backfill(), {"total": len(left), "created": len(left), "failed": 0,
                                                "running": False})
 
+  def test_a_signed_report_purged_since_the_plan_is_passed_over_and_the_next_one_is_anchored(self):
+    hkey = report_upload._hkeys(self.plugin)[1]
+    with before_anchoring():
+      tenant_id = self.plain_tenant()
+      self.run_backfill()  # the tenant's own events
+      jobs = ["job-%s:1:1" % number for number in (1, 2)]
+      for day, key in enumerate(jobs, 20):
+        self.signed_row(tenant_id, key, uploaded_at="2026-12-%sT10:00:00+00:00" % day)
+      plan = backfill.plan
+
+      def then_purged(*args):
+        planned = plan(*args)
+        del self.store.data[(hkey, jobs[0])]  # as ChainStore: a deleted field is not listed any more
+        return planned
+
+      with patch.object(backfill, "plan", then_purged):
+        self.assertEqual(self.run_backfill(), {"total": 2, "created": 1, "failed": 0, "running": False})
+      self.assertNotIn(jobs[0], {row["event_key"] for row in self.all_rows().values()})
+      self.assertEqual(self.listed(), [])
+
   def file_events(self, count):
     """`count` tenants stored before anchoring, one signed contract each; `[(event key, file reference)]` as listed."""
     refs = {}

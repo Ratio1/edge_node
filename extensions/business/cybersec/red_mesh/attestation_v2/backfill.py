@@ -156,7 +156,8 @@ def _signed_reports(owner, tenants, found, live):
     def write():
       if live(row["tenant_id"]):
         if not isinstance(owner.chainstore_hget(hkey=hkey, key=key), dict):
-          # a failed read answers None as a purged row does: either stops the run, and the next one lists what is left
+          if key not in owner.chainstore_hkeys(hkey=hkey):
+            return None  # purged since the plan; a row whose read failed is still listed and stops the run
           raise RuntimeError("Signed report row cannot be read")
         # the same event `services.report_upload` anchors; its sweep records the row's `anchor_state`
         return anchor_event(
