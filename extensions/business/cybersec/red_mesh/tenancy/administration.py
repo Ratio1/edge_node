@@ -3511,11 +3511,12 @@ class TenantAdministrationService:
       raise AdministrationDenied(400, "invalid_request") from None
     if nodes != row["nodes"] or (contract_id and note != row.get("note")):
       raise AdministrationDenied(409, "draft_changed")
-    # The dates the pack printed; a snapshot without a `term` names none to compare.
+    # The dates the pack printed; a snapshot without a `term` names none to compare, the draft's dates now stand for them.
     term = json.loads(snapshot).get("term")
     if term is not None and term != {"effectiveFrom": slot["effective_from"], "effectiveUntil": slot["effective_until"]}:
       raise AdministrationDenied(409, "draft_changed")
-    return {"accountId": account.account_id, "nodes": nodes, "note": note, "node_ips": self._snapshot_node_ips(snapshot)}
+    return {"accountId": account.account_id, "nodes": nodes, "note": note, "node_ips": self._snapshot_node_ips(snapshot),
+            "term": drafts.term_of(slot)}
 
   def _pack_snapshot(self, row, snapshot):
     """RM-252: the contract and nodes an engagement pack's snapshot printed, refused (`draft_changed`)
@@ -3587,7 +3588,7 @@ class TenantAdministrationService:
   @_endpoint
   def attach_generated_document(self, actor, draft_id, engagement_draft_id, document_kind, document, snapshot_sha256,
                                 generated_at, nodes=None, tenant_id=None, contract_id=None, note=None,
-                                pack_contract=None, pack_scope=None, pack_roe=None, node_ips=None):
+                                pack_contract=None, pack_scope=None, pack_roe=None, node_ips=None, term=None):
     """Write the `generated` block (the stored ref plus the baseline stamps; `uploaded_by` and
     `generated_by` are the generating admin) and set the item `generated`, from `missing`,
     `generated` or `awaiting_signature` (never from `signed`). Answers the row and the ref of the
@@ -3607,9 +3608,8 @@ class TenantAdministrationService:
       # RM-343: the IPs the pack printed, the baseline activation and launch compare with.
       if node_ips is not None:
         generated["node_ips"] = node_ips
-      # simplicity: the dates are read here, not carried from `authorize_generated_document`, so a date saved while the
-      # file is being stored counts as printed; revisit when `store_generated_document` passes the snapshot's `term`.
-      generated["term"] = drafts.term_of(slot)
+      # As authorized, not the draft's now: a date saved while the file was being stored makes the pack stale.
+      generated["term"] = term
     if (not drafts.valid_generated(generated, with_nodes=with_nodes)
         or generated["uploaded_by"] != account.account_id):
       raise AdministrationDenied(400, refusal)

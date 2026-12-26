@@ -194,6 +194,26 @@ class TestStaleAndLocked(_ContractNodesCase):
     self.assertEqual(self.documents.puts, [])
     ok(self, self.generate(draft_id, snapshot=snapshot(effectiveFrom="2026-10-01", effectiveUntil=None)))
 
+  def test_a_term_saved_while_the_file_is_stored_does_not_count_as_printed(self):
+    call = self.plugin._call_tenant_administration
+    for sent, snapshot in (("term sent", snapshot_of([SHARED_A], term={"effectiveFrom": "2026-10-01", "effectiveUntil": None})),
+                           ("no term sent", snapshot_of([SHARED_A]))):
+      with self.subTest(sent):
+        draft_id = self.create()["draft_id"]
+        ok(self, self.plan(draft_id, [SHARED_A]))
+        ok(self, self.update(draft_id, {"items": {"contract": {"effective_from": "2026-10-01"}}}))
+
+        def date_saved_before_attach(operation, actor, **kwargs):
+          if operation == "attach_generated_document":
+            self.plugin._call_tenant_administration = call
+            ok(self, self.update(draft_id, {"items": {"contract": {"effective_from": "2026-11-01"}}}))
+          return call(operation, actor, **kwargs)
+        self.plugin._call_tenant_administration = date_saved_before_attach
+        data = ok(self, self.generate(draft_id, snapshot=snapshot))
+        self.assertEqual(self.stored(draft_id)["items"]["contract"]["generated"]["term"],
+                         {"effective_from": "2026-10-01", "effective_until": None})
+        self.assertIn("item:contract_stale", data["completeness"]["missing"])
+
 
 class TestActivationAssignsTheContractNodes(_ContractNodesCase):
   def test_activation_assigns_every_node_and_fixes_them(self):
