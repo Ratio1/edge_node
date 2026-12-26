@@ -213,8 +213,11 @@ REPORT_READ_RETRY_INTERVAL_SECONDS = 30
 
 
 def _reports_settled(job_specs, workers):
-  """Every report that can still come is in: all of them, or, once collecting started, whatever was saved."""
-  if job_specs.get("collecting"):
+  """Every report that can still come is in: all of them, or, once collecting started, whatever was saved. A worker
+  given up or excused at the engagement's end says so too: a node that does not know `collecting` drops it when it
+  rewrites the record (the deletion of engagement data does)."""
+  if job_specs.get("collecting") or any(worker.get("canceled") or worker.get("engagement_end")
+                                        for worker in workers.values()):
     return all(worker.get("finished") for worker in workers.values())
   return _all_workers_finished_with_reports(workers)
 

@@ -515,6 +515,19 @@ class TestAGivenUpNodeNeverLeavesTheJobOpen(unittest.TestCase):
     self.assert_cut_short_report(owner)
     self.assert_stopped_once(owner, reports=1)
 
+  def test_a_record_an_older_node_rewrote_meanwhile_still_finishes_the_pass(self):
+    owner = self.given_up(failing=True)
+    self.tick(owner, 400)
+    self.assertEqual(owner.job["job_status"], "COLLECTING")
+    for field in ("collecting", "engagement_end"):  # an older node's job model drops the fields it does not know
+      del owner.job[field]
+    owner.r1fs.add_json = owner.store
+    state = {"generation": 0, "stop_all_at": None, "ended": "engagement_revoked"}
+    owner._execution_service = lambda: SimpleNamespace(engagement_stop_state=lambda *ref: state)
+    self.tick(owner, 430)
+    self.assert_stopped_once(owner, reports=1)
+    self.assert_cut_short_report(owner)
+
   def test_a_restart_after_the_report_was_stored_finishes_the_pass(self):
     class Exit(Exception):
       pass
