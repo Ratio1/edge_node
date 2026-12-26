@@ -1571,7 +1571,8 @@ class TestStopServedByAnotherNode(unittest.TestCase):
     owner.chainstore_hkeys = lambda hkey: [  # as the store: a deleted field is not listed
       key for key, value in owner.store["cstore"].get(hkey, {}).items() if value is not None]
     owner.model_test_jobs = {}
-    owner.scan_jobs, owner._report_uploads = {}, {}
+    owner.scan_jobs, owner._report_uploads, owner._stored_report_cids = {}, {}, {}
+    owner.completed_jobs_reports, owner.lst_completed_jobs = {}, []
     if scanning:
       worker = MagicMock()
       worker.thread.is_alive.return_value = True

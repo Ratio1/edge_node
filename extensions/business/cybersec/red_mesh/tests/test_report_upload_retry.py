@@ -66,7 +66,7 @@ class Mesh:
     launcher.ended = ended
     launcher._execution_service = lambda: SimpleNamespace(engagement_stop_state=self._engagement)
     self.store = launcher.r1fs = Store(launcher.r1fs.values)
-    self.jobs, self.live = {}, {}
+    self.jobs, self.live, self.released = {}, {}, {}
     for owner in (launcher, node := SimpleNamespace()):
       owner.chainstore_hget = lambda hkey, key, **kwargs: deepcopy(self._hash(hkey).get(key))
       owner.chainstore_hgetall = lambda hkey, **kwargs: deepcopy(self._hash(hkey))
@@ -85,7 +85,7 @@ class Mesh:
     node._redact_report = lambda report: report
     node._get_aggregated_report = lambda reports, worker_cls=None: dict(next(iter(reports.values())))
     node._execution_live_meta, node._report_uploads, node.scan_jobs = {}, {}, {}
-    node.completed_jobs_reports, node.lst_completed_jobs = {}, []
+    node.completed_jobs_reports, node.lst_completed_jobs, node._stored_report_cids = {}, [], {}
     node._close_job = lambda job_id, **kwargs: self.plugin._close_job(node, job_id, **kwargs)
     self.claim = claim
     self.scan("job-1", ports)
@@ -98,13 +98,15 @@ class Mesh:
   def _hash(self, hkey):
     if hkey == "deployment":
       return {**({"job-1": self.launcher.job} if self.launcher.job else {}), **self.jobs}
-    return self.live if hkey == "deployment:live" else {}
+    return {"deployment:live": self.live, "deployment:r1fs_released": self.released}.get(hkey, {})
 
   def _hset(self, hkey, key, value, **kwargs):
     if hkey == "deployment:live":
       self.live.pop(key, None) if value is None else self.live.update({key: deepcopy(value)})
     elif hkey == "deployment":
       self.launcher.job = deepcopy(value)
+    elif hkey == "deployment:r1fs_released":
+      self.released[key] = value
     return True
 
   def scan(self, job_id, ports):
@@ -122,6 +124,7 @@ class Mesh:
     self.launcher.now = now
     self.plugin._maybe_close_jobs(self.node)
     self.plugin._maybe_retry_report_uploads(self.node)
+    self.plugin._maybe_drop_deleted_reports(self.node)
     if wait:
       for upload in list(self.node._report_uploads.values()):
         if upload["thread"]:
@@ -403,6 +406,17 @@ class TestAResultOfADeletedJobIsDropped(unittest.TestCase):
   def assert_nothing_left(self, mesh, stored):
     self.assertEqual((mesh.launcher.job, mesh.live, mesh.node._report_uploads), (None, {}, {}))
     self.assertEqual(set(mesh.store.values), stored)
+    self.assert_no_reports_held(mesh)
+
+  def assert_no_reports_held(self, mesh):
+    self.assertFalse(mesh.node.completed_jobs_reports.get("job-1"))
+    self.assertNotIn("job-1", mesh.node.lst_completed_jobs)
+
+  def with_evidence(self, mesh):
+    """The thread of `job-1` stored an evidence file while it scanned."""
+    mesh.store.values["evidence"] = {}
+    mesh.node.scan_jobs["job-1"]["w"].get_status.return_value["graybox_results"] = {
+      "444": {"probe": {"findings": [{"evidence_artifacts": [{"raw_evidence_cid": "evidence"}]}]}}}
 
   def test_a_pending_retry_is_dropped(self):
     mesh = Mesh()
@@ -424,6 +438,9 @@ class TestAResultOfADeletedJobIsDropped(unittest.TestCase):
     mesh.node_tick(100, wait=False)
     self.delete(mesh)
     mesh.node_tick(105, wait=False)
+    self.assert_no_reports_held(mesh)
+    [upload] = mesh.node._report_uploads.values()
+    self.assertEqual((upload["report"], upload["local_reports"], upload["local_workers"]), (None, None, None))
     mesh.store.hold.set()
     mesh.node_tick(110)
     self.assert_nothing_left(mesh, stored)
@@ -465,6 +482,81 @@ class TestAResultOfADeletedJobIsDropped(unittest.TestCase):
     mesh.node_tick(100)
     self.assert_nothing_left(mesh, stored)
     self.assertEqual(mesh.store.uploads, 0)
+
+  def test_a_delete_while_a_thread_still_runs_drops_the_reports_when_it_exits(self):
+    mesh = Mesh()
+    stored = set(mesh.store.values)
+    self.with_evidence(mesh)
+    workers = mesh.node.scan_jobs["job-1"]
+    running = workers["w2"] = MagicMock(initial_ports=[445], initiator="node-a", state={})
+    running.thread.is_alive.return_value = True
+    running.get_status.return_value = {"start_port": 445, "end_port": 445}
+    mesh.node_tick(100)  # the first thread is done, its report is held
+    self.delete(mesh)
+    mesh.node_tick(105)
+    self.assertIn("job-1", mesh.node.scan_jobs)
+    running.thread.is_alive.return_value = False
+    mesh.node_tick(110)
+    self.assert_nothing_left(mesh, stored)
+    self.assertEqual(mesh.store.uploads, 0)
+
+  def test_a_delete_after_the_last_retry_drops_the_reports_and_their_evidence(self):
+    mesh = Mesh()
+    stored = set(mesh.store.values)
+    self.with_evidence(mesh)
+    mesh.store.down = True
+    for now in range(100, 405, 5):
+      mesh.node_tick(now)
+    self.assertEqual((mesh.node._report_uploads, mesh.store.uploads), ({}, 6))
+    self.delete(mesh)
+    mesh.node_tick(5000)  # a node that sees the delete late
+    self.assert_nothing_left(mesh, stored)
+
+  def test_a_delete_of_a_job_whose_report_is_stored_drops_the_reports(self):
+    mesh = Mesh()
+    mesh.node_tick(100)
+    report_cid = mesh.row["report_cid"]
+    self.delete(mesh)
+    mesh.released[report_cid] = {"ts": 100}  # the purge read the row and deleted the file
+    mesh.node_tick(5000)
+    self.assert_no_reports_held(mesh)
+    self.assertEqual(mesh.store.deleted, [])
+
+  def test_a_report_stored_too_late_for_the_purge_to_see_it_is_deleted(self):
+    mesh = Mesh()
+    stored = set(mesh.store.values)
+    self.with_evidence(mesh)
+    mesh.node_tick(100)  # stored while the purge, which has read the job's files already, still runs
+    self.delete(mesh)
+    mesh.node_tick(105)
+    self.assert_nothing_left(mesh, stored)
+
+  def test_a_job_that_is_not_deleted_keeps_its_reports(self):
+    for status in ("RUNNING", "STOPPED", "FINALIZED", "unreadable"):
+      with self.subTest(status=status):
+        mesh = Mesh()
+        mesh.node_tick(100)
+        held = deepcopy(mesh.node.completed_jobs_reports)
+        if status == "unreadable":  # the record fails to read and stays listed
+          mesh.node.chainstore_hget = lambda **kwargs: None
+        else:
+          mesh.job["job_status"] = status
+        mesh.node_tick(105)
+        self.assertTrue(held["job-1"])
+        self.assertEqual((mesh.node.completed_jobs_reports, mesh.node.lst_completed_jobs, mesh.store.deleted),
+                         (held, ["job-1"], []))
+
+  def test_a_delete_does_not_touch_another_job(self):
+    mesh = Mesh()
+    mesh.jobs["job-2"] = {**deepcopy(mesh.job), "job_id": "job-2"}
+    mesh.scan("job-2", (80,))
+    mesh.node_tick(100)
+    self.delete(mesh)
+    mesh.node_tick(105)
+    self.assert_no_reports_held(mesh)
+    self.assertTrue(mesh.node.completed_jobs_reports["job-2"])
+    self.assertEqual(mesh.node.lst_completed_jobs, ["job-2"])
+    self.assertIn(mesh.node._stored_report_cids["job-2"], mesh.store.values)
 
 
 class TestAnEndThatOnlyTheWorkerSaw(unittest.TestCase):
