@@ -15,7 +15,7 @@ from extensions.business.cybersec.red_mesh.attestation_v2.registry import wallet
 from extensions.business.cybersec.red_mesh.attestation_v2.sink import FakeAnchorSink
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.repositories.cstore import AttestationStoreError
-from extensions.business.cybersec.red_mesh.services import report_upload
+from extensions.business.cybersec.red_mesh.services import data_maintenance, report_upload
 
 from .test_agreement_anchors import PLUGIN, _AnchorCase
 from .test_supporting_documents import PNG_A, PNG_B, PNG_C, b64
@@ -25,6 +25,7 @@ CUTOFF = "extensions.business.cybersec.red_mesh.attestation_v2.body.ATTEST_V2_CU
 KEY = "0x" + "11" * 32
 WALLET = {"address": "0x" + "aa" * 20, "balanceWei": "1000000000000000000"}
 SIGNED_SHA = "5a" * 32
+RELAY = "/p2p/relay"
 
 
 def before_anchoring():
@@ -317,6 +318,75 @@ class TestPreviewAndRun(_BackfillCase):
         self.assertEqual(self.listed(), left)
         self.assertEqual(self.run_backfill(), {"total": len(left), "created": len(left), "failed": 0,
                                                "running": False})
+
+  def file_events(self, count):
+    """`count` tenants stored before anchoring, one signed contract each; `[(event key, file reference)]` as listed."""
+    refs = {}
+    for _ in range(count):
+      tenant_id = self.plain_tenant()
+      refs["%s:c_1:activated:1" % tenant_id] = self.tenant_row(tenant_id)["contract"]["ref"]
+    keys = self.listed()
+    self.assertEqual(sorted(keys), sorted(refs))
+    return [(key, refs[key]) for key in keys]
+
+  def test_an_event_whose_signed_file_cannot_be_read_is_skipped_and_anchored_once_the_file_is_back(self):
+    with before_anchoring():
+      events = self.file_events(4)
+      lost = [events[0], events[2]]
+      envelopes = {ref: self.documents.envelopes.pop(ref) for _, ref in lost}
+
+      self.assertEqual(self.run_backfill(), {"total": 4, "created": 2, "failed": 0, "skipped": 2, "running": False})
+      self.assertEqual(self.listed(), [key for key, _ in lost])
+      self.assertEqual({row["event_key"] for row in self.all_rows().values()}, {events[1][0], events[3][0]})
+
+      self.documents.envelopes.update(envelopes)
+      self.assertEqual(self.run_backfill(), {"total": 2, "created": 2, "failed": 0, "running": False})
+      self.assertEqual(self.listed(), [])
+
+  @contextmanager
+  def swarm(self, answer):
+    """`ipfs swarm peers` answers `answer` (raised when an exception) on a node whose relay is `RELAY`."""
+    self.plugin.r1fs.ipfs_relay = "/ip4/192.0.2.1/tcp/4001" + RELAY
+    with patch.object(data_maintenance, "_ipfs", side_effect=[answer] * 5):
+      yield
+
+  def test_lost_files_in_a_row_are_all_skipped_while_the_storage_answers(self):
+    with before_anchoring():
+      events = self.file_events(5)
+      for _, ref in events[:4]:
+        del self.documents.envelopes[ref]
+
+      with self.swarm("/ip4/192.0.2.9/tcp/4001/p2p/other\n/ip4/198.51.100.7/tcp/4001%s\n" % RELAY):
+        self.assertEqual(self.run_backfill(), {"total": 5, "created": 1, "failed": 0, "skipped": 4, "running": False})
+      self.assertEqual(self.listed(), [key for key, _ in events[:4]])
+
+  def test_an_outage_of_the_document_storage_stops_the_run(self):
+    with before_anchoring():
+      keys = [key for key, _ in self.file_events(5)]
+      outages = {"daemon down": data_maintenance.MaintenanceError(503, "file_unavailable"), "no peer": "",
+                 "relay not linked": "/ip4/192.0.2.9/tcp/4001/p2p/other\n/ip4/192.0.2.9%s/p2p-circuit/p2p/x\n" % RELAY}
+      for name, answer in outages.items():  # R1FS answers each file as missing
+        with self.subTest(name), self.swarm(answer), patch.object(self.documents, "get", lambda ref: None):
+          self.assertEqual(self.run_backfill(), {"total": 5, "created": 0, "failed": 1, "skipped": 2,
+                                                 "running": False, "stoppedOnFailure": True})
+      self.documents.fail = True  # an outage the store reports
+      self.assertEqual(self.run_backfill(), {"total": 5, "created": 0, "failed": 1, "running": False,
+                                             "stoppedOnFailure": True})
+      self.assertEqual((self.all_rows(), self.listed()), ({}, keys))
+
+  def test_events_that_name_one_lost_file_count_as_one_file(self):
+    with before_anchoring():
+      count = 3  # as many as make the run check the storage, which has no relay to answer here
+      events = self.file_events(count + 1)
+      shared = events[0][1]
+      for key, _ in events[1:count]:
+        tenant_id = key.split(":", 1)[0]
+        row = self.tenant_row(tenant_id)
+        self.repo.put("tenant", tenant_id, record={**row, "contract": {**row["contract"], "ref": shared}})
+      del self.documents.envelopes[shared]
+
+      self.assertEqual(self.run_backfill(), {"total": count + 1, "created": 1, "failed": 0, "skipped": count,
+                                             "running": False})
 
   def test_a_run_past_the_request_deadline_answers_running_and_refuses_another(self):
     release = threading.Event()

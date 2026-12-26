@@ -19,12 +19,33 @@ from .outbox import (ANCHORED, FAILED, QUEUED, SENT, _HASH_HEX, _confirmed, _is_
                      anchor_event, is_owed, row_file_sha256)
 
 _KINDS = ("activated", "uploaded")  # documents and their activations
+# R1FS answers None for a lost file and for most outages alike: after this many different unreadable files in a row the
+# storage is checked (`_storage_answers`), and the run stops unless it answers.
+UNREADABLE_FILES_CHECK = 3
+
+
+class _UnreadableFile(Exception):
+  """The signed file of one event cannot be read: the run skips that event."""
 
 
 def _unconfirmed(owner):
   """{(tenant, event key)} of the writes a run of this process could not confirm: such a row may be on this node only,
   so it stays listed until its write is confirmed. A restart forgets them; the anchor passes then confirm the row."""
   return owner.__dict__.setdefault("_attest_backfill_unconfirmed", set())
+
+
+def _storage_answers(owner):
+  """True when this node's IPFS daemon is linked to its relay now, so an unreadable file is lost, not out of reach.
+  simplicity: a relay that is linked but serves no data counts as up; revisit when R1FS names why a read failed."""
+  from ..services.data_maintenance import MaintenanceError, _ipfs  # late: the services package imports this one
+  _, found, relay = str(getattr(owner.r1fs, "ipfs_relay", None) or "").rstrip("/").rpartition("/p2p/")
+  if not found:
+    return False  # nothing to check against
+  try:
+    peers = _ipfs(["swarm", "peers"], None)
+  except MaintenanceError:
+    return False
+  return any(line.strip().endswith("/p2p/" + relay) for line in peers.splitlines())  # a direct link ends with the id
 
 
 def second_anchor_key(event_key):
@@ -51,7 +72,7 @@ def _event(at, tenant_id, key, category, kind, item_type, subject_id, write, sha
 def plan(owner, service, certificate_tenant):
   """`{events, transactions}`: the events that have no confirmed anchor row, oldest first, and how many transactions
   they need (identical file bytes are attested once). Writes nothing; raises when a store cannot be read."""
-  from ..services.tenant_contract import document_signer  # late: the services package imports this one
+  from ..services.tenant_contract import ContractRefused, document_signer  # late: the services package imports this one
   store = JobStateRepository(owner)
   rows = store.list_all_attest()
   events, unconfirmed = [], _unconfirmed(owner)
@@ -70,11 +91,23 @@ def plan(owner, service, certificate_tenant):
     tenant = service.store.get("tenant", tenant_id)
     return isinstance(tenant, dict) and not isinstance(tenant.get("deleting"), dict)
 
-  documents = []
+  documents, unreadable = [], set()  # `unreadable`: the files that could not be read since the last one that could
 
   def signer_of(ref):
     documents[:] = documents or [owner._document_store()]
-    return document_signer(documents[0], ref)
+    try:
+      signer = document_signer(documents[0], ref)
+    except ContractRefused:  # a store that reports an outage raises `DocumentStoreError`, which stops the run
+      if ref.get("store") != documents[0].name:
+        raise
+      unreadable.add(ref["ref"])  # several events may name one file
+      if len(unreadable) >= UNREADABLE_FILES_CHECK:
+        if not _storage_answers(owner):
+          raise
+        unreadable.clear()
+      raise _UnreadableFile() from None
+    unreadable.clear()
+    return signer
 
   def agreement_writer(tenant_id, event, key):
     def write():
@@ -185,8 +218,10 @@ def _certificates(owner, service, tenant_id, found):
 
 def run(owner, plan, counts):
   """Write the planned rows in order, counting into `counts` as it goes. The first write that fails stops the run
-  (`stoppedOnFailure`), so no later event is sent before it; it and the rest are left for the next run. `created`
-  leaves out a row another writer made since the plan."""
+  (`stoppedOnFailure`), so no later event is sent before it; it and the rest are left for the next run. An event whose
+  signed file cannot be read is counted in `skipped` (absent when none) and the run goes on: it has no row, so it stays
+  listed. When the storage itself does not answer (`signer_of`), that is a failure. `created` leaves out a row another
+  writer made since the plan."""
   store, unconfirmed = JobStateRepository(owner), _unconfirmed(owner)
   for event in plan["events"]:
     field = event["field"]
@@ -195,6 +230,9 @@ def run(owner, plan, counts):
       if event["write"]() is not None and not there:
         counts["created"] += 1
       unconfirmed.discard(field)
+    except _UnreadableFile:
+      counts["skipped"] = counts.get("skipped", 0) + 1
+      owner._log_audit_event("attestation_backfill_skipped", {"event_key": field[1], "error": "unreadable_file"})
     except Exception as exc:
       counts["failed"] += 1
       unconfirmed.add(field)
