@@ -176,6 +176,7 @@ class CStoreJobRunning:
   anchor_intents: list = None
   # A running single-pass scan whose engagement ended: `{reason, at}`, and while a saved report cannot be read
   # `unread_since`, `tried_at` and `missing_reports`. Gone once the job ends; `stop_info` then names those reports.
+  # A worker excused for that end (its report could not be stored) has the reason on its own entry too.
   engagement_end: dict = None
   execution_binding: ExecutionBinding | None = None
 

@@ -175,6 +175,14 @@ def end_give_up_info(owner, job_specs, reason):
   return {**build_stop_info(owner, job_specs, reason, "system"), "progress": None, "end_gave_up": True}
 
 
+def excused_end(job_specs):
+  """The engagement end for which a worker without a stored report was excused, or None. It is on that worker's entry,
+  so it outlives a record rewritten by a node that does not know `engagement_end`, and an engagement that reads as in
+  force again: the pass still lacks that report."""
+  return next((worker["engagement_end"] for worker in (job_specs.get("workers") or {}).values()
+               if isinstance(worker, dict) and worker.get("engagement_end")), None)
+
+
 # A node that ran its part and has no stored report (`_close_job`); any other error class is a failed launch.
 _REPORT_NOT_STORED = ("report_storage_failed", "report_unavailable")
 
@@ -260,8 +268,10 @@ def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, 
       worker_entry["terminal_reason"] = live.error_class
       worker_entry["error_class"] = live.error_class
       worker_entry["result"] = None
-      if _upload_failure_end(owner, job_specs, live.error_class):
-        worker_entry["canceled"] = True  # not a worker error: the pass keeps what the other nodes saved
+      ended = _upload_failure_end(owner, job_specs, live.error_class)
+      if ended:
+        # not a worker error: the pass keeps what the other nodes saved
+        worker_entry.update(canceled=True, engagement_end=ended)
         changed_workers.append(worker_addr)
         continue
       job_specs["job_status"] = JOB_STATUS_STOPPED
@@ -286,10 +296,9 @@ def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, 
 
   # Once no node is left to wait for and one has no report: the time in the mark starts the bound on collecting the
   # others. The reason is the stored one, so an engagement read that fails now cannot leave the job open.
-  ended = job_specs.get("engagement_end")
-  if (ended and "stop_info" not in job_specs and all(worker.get("finished") for worker in workers.values())
-      and not all(worker.get("report_cid") for worker in workers.values())):
-    job_specs["stop_info"] = end_give_up_info(owner, job_specs, ended["reason"])
+  ended = excused_end(job_specs)
+  if ended and "stop_info" not in job_specs and all(worker.get("finished") for worker in workers.values()):
+    job_specs["stop_info"] = end_give_up_info(owner, job_specs, ended)
 
   emit = getattr(owner, "_emit_timeline_event", None)
   if callable(emit):

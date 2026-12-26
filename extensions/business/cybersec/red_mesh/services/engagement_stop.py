@@ -14,7 +14,7 @@ from ..constants import (
   JOB_STATUS_RUNNING, JOB_STATUS_SCHEDULED_FOR_STOP, JOB_STATUS_STOPPED, RUN_MODE_CONTINUOUS_MONITORING,
 )
 from ..repositories import JobStateRepository
-from .reconciliation import _matched_live_progress, _safe_int
+from .reconciliation import _matched_live_progress, _safe_int, excused_end
 
 STOP_ALL_REASON = "engagement_stop_all"
 STOP_ALL_READ_SECONDS = 15
@@ -112,6 +112,8 @@ def known_end(owner, job_specs):
   fresh read that fails or misses the row must not hide an end already seen. The caller writes the record."""
   if job_specs.get("engagement_end"):
     return job_specs["engagement_end"]["reason"]
+  if excused_end(job_specs):
+    return keep_end(owner, job_specs, excused_end(job_specs))["reason"]
   for fresh in (False, True):
     state = engagement_stop_state(owner, job_specs, fresh=fresh)
     if state and state["ended"]:

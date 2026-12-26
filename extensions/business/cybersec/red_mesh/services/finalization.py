@@ -48,7 +48,7 @@ from .event_hooks import (
 )
 from .llm_structured import FINAL_LLM_CODES
 from .misp_auto_push import enqueue_misp_auto_push, poll_misp_auto_push
-from .reconciliation import build_stop_info, end_give_up_info
+from .reconciliation import build_stop_info, end_give_up_info, excused_end
 from .rulebook_assessment import ensure_rulebook_assessment
 from .scan_strategy import coerce_scan_type, get_scan_strategy
 from .state_machine import is_intermediate_job_status, is_terminal_job_status, set_job_status
@@ -202,6 +202,9 @@ ENGAGEMENT_END_GRACE_SECONDS = 300
 # RM-360: how long after the grace gave up on a node the saved reports are retried into a pass report. Then the job
 # ends STOPPED without one.
 ENGAGEMENT_END_COLLECT_SECONDS = 300
+# How many times a pass is still tried after that. Each try is stored before its reads, so a launcher that exits in
+# one gets the next, and a read that always ends the launcher cannot repeat for ever.
+ENGAGEMENT_END_FINAL_TRIES = 3
 # How long, and how often, the finalizer retries a saved worker report it cannot read, once the engagement of a
 # single pass has ended, before it finalizes without it. Shorter than ENGAGEMENT_END_COLLECT_SECONDS, which ends the
 # job with no pass report.
@@ -246,6 +249,15 @@ def _track_unread_reports(owner, job_key, job_specs, workers, node_reports, ende
   return None if waiting else job_specs
 
 
+def _missing_reports(job_specs):
+  """The reports the pass of an ended engagement is built without: those that could not be read at the bound, and,
+  with no CID, those a node could not store. The job ends here, so the end leaves the record."""
+  end = job_specs.pop("engagement_end", None) or {}
+  return [*(end.get("missing_reports") or []),
+          *({"node": address, "report_cid": None} for address, worker in job_specs["workers"].items()
+            if worker.get("engagement_end"))]
+
+
 def _stop_without_pass_report(owner, job_key, job_specs, workers, reason):
   """The bound of a given-up pass: STOPPED anyway. With no stored pass report the record says so and keeps the
   saved worker reports' CIDs, which a purge reads."""
@@ -285,7 +297,8 @@ def _stop_if_engagement_ended(owner, job_specs, *, due):
   now = owner.time()
   single_scan = job_specs.get("run_mode") != RUN_MODE_CONTINUOUS_MONITORING and job_specs.get("job_type") != "model_test"
   if single_scan and not job_specs.get("engagement_end"):
-    seen = (engagement_stop_state(owner, job_specs) or {}).get("ended")  # cached: the stop-all check just read it
+    # cached: the stop-all check just read it
+    seen = excused_end(job_specs) or (engagement_stop_state(owner, job_specs) or {}).get("ended")
     if seen:
       keep_end(owner, job_specs, seen)
       _write_job_record(owner, job_id, job_specs, context="engagement_end")
@@ -310,11 +323,11 @@ def _stop_if_engagement_ended(owner, job_specs, *, due):
     if reason and not stored:
       keep_end(owner, job_specs, reason)
       _write_job_record(owner, job_id, job_specs, context="engagement_end")
-    elif stored and not reason and engagement_in_force(owner, job_specs):
+    elif stored and not reason and not excused_end(job_specs) and engagement_in_force(owner, job_specs):
       job_specs.pop("engagement_end")
       _write_job_record(owner, job_id, job_specs, context="engagement_end")
     elif stored:
-      reason = stored["reason"]  # an engagement that cannot be read now does not undo the end
+      reason = stored["reason"]  # an engagement that cannot be read now, or an excused worker: the end stays
   if reason is None:
     entry.pop("ended_at", None)  # the grace belongs to one end: a later one gets all of it
     return False
@@ -828,7 +841,7 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
                             "abort_reason_class": abort_state["abort_reason_class"]}}
                   if abort_state and not empty_abort else {})
   halted = (abort_state or {}).get("engagement_halt")
-  missing_reports = (job_specs.pop("engagement_end", None) or {}).get("missing_reports")
+  missing_reports = _missing_reports(job_specs)
   if empty_abort and job_pass <= 1:
     phase = abort_state["abort_phase"] or "unknown"
     _mark_job_failed(
@@ -1086,14 +1099,13 @@ def maybe_finalize_pass(owner):
         owner._build_job_archive(job_id, job_specs)
       continue
     gave_up = _end_give_up(job_specs)
+    past_bound = False
     if gave_up:
       past_bound = (owner.time() - datetime.fromisoformat(gave_up["at"]).timestamp() >= ENGAGEMENT_END_COLLECT_SECONDS)
       if (not any(worker.get("report_cid") for worker in workers.values())
-          or past_bound and (gave_up.get("final_try") or job_specs.get("pass_reports"))):
+          or past_bound and (gave_up.get("final_try", 0) >= ENGAGEMENT_END_FINAL_TRIES or job_specs.get("pass_reports"))):
         _stop_without_pass_report(owner, job_key, job_specs, workers, gave_up["reason"])
         continue
-      if past_bound:  # one try after the bound, stored with the COLLECTING write: this launcher may have been down
-        gave_up["final_try"] = True
     if is_intermediate_job_status(job_status) and not resumed_automatic_analysis:
       ref = _current_pass_ref(job_specs)
       if (job_status == JOB_STATUS_FINALIZING and ref is not None and not job_specs.get("job_cid")
@@ -1135,6 +1147,8 @@ def maybe_finalize_pass(owner):
         if resumed_automatic_analysis else owner.time()
       )
 
+      if past_bound:  # this launcher may have been down
+        gave_up["final_try"] = gave_up.get("final_try", 0) + 1
       set_job_status(job_specs, JOB_STATUS_COLLECTING)
       job_specs = _write_job_record(owner, job_key, job_specs, context="finalize_collecting")
       if job_specs is None:  # refused: the job was purged meanwhile
@@ -1187,6 +1201,10 @@ def maybe_finalize_pass(owner):
         if not aggregated:
           _record_skipped_ledger_pass(
             owner, job_specs, job_id=job_id, pass_nr=job_pass, date_completed=pass_date_completed)
+          missing_reports = _missing_reports(job_specs)
+          if missing_reports:
+            job_specs["stop_info"] = {**build_stop_info(owner, job_specs, ended, "system"), "progress": None,
+                                      "missing_reports": missing_reports}
           _mark_job_failed(
             owner, job_key, job_specs, job_id=job_id, pass_nr=job_pass,
             failure_class="report_aggregation_failed",
