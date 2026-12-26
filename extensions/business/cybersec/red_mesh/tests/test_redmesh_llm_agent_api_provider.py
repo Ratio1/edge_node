@@ -883,6 +883,15 @@ class RemoteTargetSettingsTests(unittest.TestCase):
     self.assertNotIn(pasted, shown)
     self.assertEqual(plugin.status()["config"]["model"], "(hidden)")
 
+  def test_a_key_like_model_name_is_not_returned_by_a_successful_scan_analysis(self):
+    pasted = "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
+    with _stub_llm(payload={"model": pasted, "choices": [{"message": {"content": "analysis"}}]}) as server:
+      plugin = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_MODEL": pasted})
+      result = plugin.analyze_scan(scan_results={"open_ports": [80]})
+
+    self.assertEqual((server.seen[0]["body"]["model"], result["model"]), (pasted, "(hidden)"))
+    self.assertNotIn(pasted, str(result) + str(plugin.logs))
+
   def test_a_real_model_name_is_shown_and_sent_with_or_without_a_key(self):
     for model in (
       "gpt-4o-mini-2024-07-18", "meta-llama/Llama-3.1-405B-Instruct-Turbo", "vendor.model-v2:20250101",
