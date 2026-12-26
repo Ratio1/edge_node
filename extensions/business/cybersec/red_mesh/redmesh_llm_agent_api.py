@@ -321,14 +321,50 @@ def _get_analysis_prompts(scan_type: str) -> dict:
 ANALYSIS_PROMPTS = _NETWORK_PROMPTS
 
 
-# API keys are long unbroken runs of letters and digits. So are some model names (a version hash), so such a value
-# of the model setting is still sent to the provider and only hidden in status, health and every reply.
-_UNBROKEN_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(?=[A-Za-z]*[0-9])(?=[0-9]*[A-Za-z])[A-Za-z0-9]{20,}")
+# The forms of an API key. Some model names have one too (a version hash), so such a value of the model setting is
+# still sent to the provider and only hidden in status, health and every reply.
+# simplicity: a key in short groups that is no UUID (`AB12C-3DE4F-...`) is shown; revisit when a provider issues one.
+_KEY_LIKE_RE = re.compile("|".join((
+  # base64 text of 32 characters or more: one part between its separators mixes both cases with a digit inside
+  r"(?<![A-Za-z0-9_+/-])(?=[A-Za-z0-9_+/-]*(?<![A-Za-z0-9])(?=[A-Za-z0-9]{10})(?=[A-Za-z0-9]*[a-z])"
+  r"(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*[0-9][A-Za-z]))[A-Za-z0-9_+/-]{32,}",
+  # a UUID
+  r"(?<![A-Za-z0-9])[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}(?![A-Za-z0-9])",
+  # a long unbroken run of letters and digits
+  r"(?<![A-Za-z0-9])(?=[A-Za-z]*[0-9])(?=[0-9]*[A-Za-z])[A-Za-z0-9]{20,}",
+  # no word of a model name starts with this prefix
+  r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]+",
+)))
+_HIDDEN_MODEL = "(hidden)"
+_MODEL_NAME_KEYS = ("model", "model_name", "requested_model")
 
 
-def _shown_model(model: Optional[str]) -> Optional[str]:
-  """The remote model id as it may be shown: a value that can be a pasted key is not."""
-  return "(hidden)" if model and _UNBROKEN_TOKEN_RE.search(model) else model
+def _shown_model(model: Any) -> Optional[str]:
+  """The model id as it may be shown: a value that can be a pasted key is hidden, one that is not text is no name."""
+  if not isinstance(model, str):
+    return None
+  return _HIDDEN_MODEL if _KEY_LIKE_RE.search(model) else model
+
+
+def _hide_key_like_models(reply: Dict) -> None:
+  """Apply `_shown_model` in place to every text under a model name key, at any depth of a decoded reply."""
+  pending = [(reply, False)]
+  while pending:
+    node, names_model = pending.pop()
+    for key, value in node.items() if isinstance(node, dict) else enumerate(node):
+      is_name = names_model or isinstance(key, str) and key.lower() in _MODEL_NAME_KEYS
+      if isinstance(value, (dict, list)):
+        pending.append((value, is_name))
+      elif is_name and isinstance(value, str):
+        node[key] = _shown_model(value)
+
+
+def _without_key_like_model(text: str, model: str) -> str:
+  """`text` of a provider without the key-like parts of the model id that was sent to it."""
+  if _KEY_LIKE_RE.search(model):
+    for part in (model, *_KEY_LIKE_RE.findall(model)):
+      text = text.replace(part, _HIDDEN_MODEL)
+  return text
 
 
 class _ReplyTooLargeError(requests.exceptions.RequestException):
@@ -716,7 +752,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     for key in ("status", "model", "version", "uptime_seconds"):
       value = payload.get(key)
       if isinstance(value, (str, int, float, bool)) or value is None:
-        sanitized[key] = value
+        sanitized[key] = _shown_model(value) if key == "model" else value
     return sanitized
 
   def _local_llm_base_url(self) -> Optional[str]:
@@ -990,14 +1026,17 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         "provider": provider,
       }
 
+    # A name that is not text counts as unset, as in the settings.
+    names = (response.get("model"), response.get("MODEL_NAME"), fallback_model)
+    model = next((name for name in names if name and isinstance(name, str)), None)
     if "choices" in response and isinstance(response.get("choices"), list):
-      normalized = dict(response)
+      normalized = {**response, "model": model}
     else:
       normalized = {
         "id": response.get("id") or response.get("REQUEST_ID"),
         "object": response.get("object", "chat.completion"),
         "created": response.get("created", int(self.time())),
-        "model": response.get("model") or response.get("MODEL_NAME") or fallback_model,
+        "model": model,
         "choices": [
           {
             "index": 0,
@@ -1011,8 +1050,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         "usage": response.get("usage", {}),
       }
     normalized.setdefault("provider", provider)
-    if not normalized.get("model"):
-      normalized["model"] = response.get("MODEL_NAME") or fallback_model
+    _hide_key_like_models(normalized)
     return normalized
 
   def _timeout_error(self, detail: str, limit_seconds: Optional[int]) -> Dict:
@@ -1090,7 +1128,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         return None, None, {"error": "llm_request_failed", **failure, **source}
       return None, None, {"error": "unexpected_error", **failure, **source}
 
-    body = content.decode("utf-8", errors="replace")
+    body = _without_key_like_model(content.decode("utf-8", errors="replace"), str(payload.get("model") or ""))
     try:
       body = json.loads(body)
     except (ValueError, RecursionError):
@@ -1179,8 +1217,6 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     response.setdefault("remote_provider", REMOTE_PROVIDER)
     # `model` is the upstream's own name, which can be an alias or a dated version of the one sent.
     response["requested_model"] = _shown_model(payload["model"])
-    if response.get("model"):
-      response["model"] = _shown_model(str(response["model"]))
     return response
 
   def _call_local_llm_api(self, payload: Dict, limit_seconds: int) -> Dict:
@@ -1221,8 +1257,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       return {**reply, "timeout_seconds": used["timeout_seconds"]}
     # The configuration can change before the caller reads it, so a failure names what this call used.
     if payload.get("model"):
-      remote = settings["provider"] == "remote"
-      used["requested_model"] = _shown_model(payload["model"]) if remote else payload["model"]
+      used["requested_model"] = _shown_model(payload["model"])
     if "upstream_status" in reply:
       used["upstream_status"] = reply["upstream_status"]
     if isinstance(reply["error"], dict):
@@ -1374,7 +1409,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       },
       "config": {
         **settings,
-        "model": _shown_model(settings["model"]) if is_remote else settings["model"],
+        "model": _shown_model(settings["model"]),
         "remote_provider": REMOTE_PROVIDER if is_remote else None,
         "api_url": self._remote_api_url() if is_remote else self._local_llm_base_url(),
         "default_temperature": DEFAULT_TEMPERATURE,

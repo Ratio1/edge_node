@@ -892,11 +892,81 @@ class RemoteTargetSettingsTests(unittest.TestCase):
     self.assertEqual((server.seen[0]["body"]["model"], result["model"]), (pasted, "(hidden)"))
     self.assertNotIn(pasted, str(result) + str(plugin.logs))
 
+  def test_no_field_of_a_successful_reply_shows_a_key_like_model_name(self):
+    pasted = "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
+    choice = {"message": {"content": "analysis"}}
+    for named in (
+      {"MODEL_NAME": pasted, "choices": [choice]},
+      {"MODEL_NAME": pasted, "TEXT_RESPONSE": "analysis"},
+      {"MODEL_NAME": pasted, "model": "vendor-model", "choices": [choice]},
+      {"model": pasted, "choices": [{**choice, "model": pasted}], "metadata": {"requested_model": pasted},
+       "FULL_OUTPUT": [{"Model_Name": [pasted]}]},
+      {"model": [pasted], "MODEL_NAME": {"name": pasted}, "choices": [choice]},
+    ):
+      for local in (True, False):
+        with self.subTest(named=named, local=local), _stub_llm(payload=named) as server:
+          card = {} if local else {**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_MODEL": pasted}
+          plugin = _make_plugin(card, inference_env=server.env)
+          result = plugin.chat(messages=MESSAGES)
+          shown = str(result) + str(plugin.health()) + str(plugin.status()) + str(plugin.logs)
+
+          self.assertEqual(result["choices"][0]["message"]["content"], "analysis")
+          self.assertNotIn(pasted, shown)
+          if not local:
+            self.assertEqual(server.seen[0]["body"]["model"], pasted)
+
+  def test_a_provider_text_that_quotes_the_key_like_model_name_is_returned_without_it(self):
+    pasted = "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
+    reply = {"choices": [{"message": {"content": f"I am {pasted}."}}], "usage_by_model": {pasted: 3}}
+    with _stub_llm(payload=reply) as server:
+      plugin = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_MODEL": pasted})
+      result = plugin.chat(messages=MESSAGES)
+
+    self.assertEqual(result["choices"][0]["message"]["content"], "I am (hidden).")
+    self.assertNotIn(pasted, str(result))
+
+  def test_a_model_that_is_not_text_counts_as_not_named(self):
+    choice = {"message": {"content": "analysis"}}
+    for value in (123, 1.5, True, ["a"], {"id": "a"}, None, ""):
+      for extra, remote_model in (({}, REMOTE_CARD["REMOTE_LLM_MODEL"]), ({"MODEL_NAME": "named"}, "named")):
+        for body in ({"choices": [choice]}, {"TEXT_RESPONSE": "analysis"}):
+          for local in (True, False):
+            with self.subTest(value=value, extra=extra, body=body, local=local), \
+                 _stub_llm(payload={"model": value, **extra, **body}) as server:
+              card = {} if local else {**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url}
+              result = _make_plugin(card, inference_env=server.env).chat(messages=MESSAGES)
+
+              self.assertEqual(result["model"], extra.get("MODEL_NAME") if local else remote_model)
+
+  def test_a_valid_reply_with_choices_keeps_every_field(self):
+    reply = {
+      "id": "r-1", "object": "chat.completion", "created": 5, "model": "vendor/model-7b-2025-01-01",
+      "MODEL_NAME": "model-7b.Q4_K_M.gguf", "system_fingerprint": "fp_0123456789abcdef0123456789",
+      "choices": [{"index": 0, "message": {"role": "assistant", "content": "model Ab12Cd34Ef56Gh78Ij90Kl12"}}],
+      "usage": {"total_tokens": 3, "details": [None, 1.5, True]}, "metadata": {"model": None, "model_count": 2},
+    }
+    for local in (True, False):
+      with self.subTest(local=local), _stub_llm(payload=reply) as server:
+        card = {} if local else {**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url}
+        result = _make_plugin(card, inference_env=server.env).chat(messages=MESSAGES)
+
+        self.assertEqual({key: result[key] for key in reply}, reply)
+
+  def test_key_formats_with_separators_are_not_shown(self):
+    for pasted in (
+      "3f2b8c1d-4e5a-4b6c-8d7e-9f0a1b2c3d4e", "ms-3F2B8C1D-4E5A-4B6C-8D7E-9F0A1B2C3D4E",
+      "Ab1xQ_9Zr4TmK7wLp2V-cN8sYd3HfG6jB_e5u", "sk-ab12-cd34-ef56", "0f9a8b7c6d5e4f3a2b1c0d9e.Ab12Cd34",
+    ):
+      with self.subTest(pasted=pasted):
+        self.assertEqual(agent_api._shown_model(pasted), "(hidden)")
+
   def test_a_real_model_name_is_shown_and_sent_with_or_without_a_key(self):
     for model in (
       "gpt-4o-mini-2024-07-18", "meta-llama/Llama-3.1-405B-Instruct-Turbo", "vendor.model-v2:20250101",
       "accounts/vendor/models/llama-v3p1-70b-instruct", "eu.vendor.model-3-5-sonnet-20241022-v2:0",
       "ft:gpt-4o-mini-2024-07-18:org-name:run:9AbCdEfG", "internationalization-model",
+      "vendor/Meta-Llama-3.1-70B-Instruct-AWQ-INT4", "Llama-4-Maverick-17B-128E-Instruct-FP8",
+      "org/Nous-Hermes-2-Mixtral-8x7B-DPO.Q4_K_M.gguf", "MiniCPM-Llama3-V-2_5-int4",
     ):
       for key in ("", "remote-secret"):
         with self.subTest(model=model, key=key), _stub_llm(status=404) as server:
