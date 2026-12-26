@@ -49,7 +49,7 @@ from .event_hooks import (
 from .llm_structured import FINAL_LLM_CODES
 from .misp_auto_push import enqueue_misp_auto_push, poll_misp_auto_push
 from .reconciliation import (
-  _REPORT_NOT_STORED, build_stop_info, claimed_end, excused_end, missing_reports, pending_uploads,
+  build_stop_info, claimed_end, excused_end, missing_reports, pending_uploads,
 )
 from .rulebook_assessment import ensure_rulebook_assessment
 from .scan_strategy import coerce_scan_type, get_scan_strategy
@@ -215,7 +215,9 @@ REPORT_READ_MIN_FAILURES = 2
 REPORT_READ_RETRY_INTERVAL_SECONDS = 30
 # The stops by hand: both keep the partial report of the pass they cut short.
 HAND_STOP_REASONS = (OPERATOR_STOP_REASON, STOP_ALL_REASON)
-# How long the pass of a job that was hard-stopped by hand waits for the reports of its halted nodes: as long as after an
+# The stops because one node failed: the reports of the other nodes are kept the same way.
+NODE_STOP_REASONS = ("worker_error", "worker_unreachable")
+# How long the pass of a job stopped for one of these waits for the reports of its halted nodes: as long as after an
 # engagement's end. The stop and its confirmation do not wait for it.
 STOPPED_PASS_GRACE_SECONDS = ENGAGEMENT_END_GRACE_SECONDS
 # A job stopped longer ago than this keeps the record it has, so an upgrade does not archive old stopped jobs.
@@ -257,12 +259,8 @@ def _collecting_is_over(owner, job_specs):
 
 
 def _keeps_stopped_pass(job_specs):
-  """The stop cut a pass short whose saved reports are kept: a stop by hand, or a node of a continuous job that gave up
-  its upload."""
-  reason = (job_specs.get("stop_info") or {}).get("reason")
-  return reason in HAND_STOP_REASONS or (
-    reason == "worker_error" and job_specs.get("run_mode") == RUN_MODE_CONTINUOUS_MONITORING
-    and any(worker.get("terminal_reason") in _REPORT_NOT_STORED for worker in job_specs["workers"].values()))
+  """The stop cut a pass short whose saved reports are kept: a stop by hand, or a node that failed or is unreachable."""
+  return (job_specs.get("stop_info") or {}).get("reason") in (*HAND_STOP_REASONS, *NODE_STOP_REASONS)
 
 
 def _stopped_pass(owner, job_specs):
@@ -588,7 +586,7 @@ def _overtaken(job_specs, stopped_pass):
 
 
 def stopped_pass_waits(owner, job_specs):
-  """True while the pass that a stop by hand cut short waits for the reports of its nodes."""
+  """True while the pass that a stop cut short waits for the reports of its nodes."""
   return _stopped_pass(owner, job_specs) == "wait"
 
 

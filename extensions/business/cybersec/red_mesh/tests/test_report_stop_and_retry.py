@@ -128,6 +128,17 @@ class Pair:
     return set(self.launcher.r1fs.values[self.job["pass_reports"][nr]["report_cid"]]["worker_reports"])
 
 
+def assert_stopped_with_a_cut_short_pass(test, pair, reason="worker_error"):
+  archive = pair.launcher.archive
+  test.assertEqual((pair.job["job_status"], archive["stop_info"]["reason"], archive["stop_info"]["actor"]),
+                   ("STOPPED", reason, "system"))
+  test.assertEqual(archive["stop_info"]["missing_reports"], [{"node": B, "report_cid": None}])
+  [report] = archive["passes"]
+  test.assertEqual((set(report["worker_reports"]), report["aborted"], report["abort_reason"]),
+                   ({A}, True, f"run cut short ({reason})"))
+  test.assertEqual((len(pair.launcher.archives), pair.job.get("next_pass_at")), (1, None))
+
+
 class TestAnOperatorStopDuringAPendingRetry(unittest.TestCase):
 
   def stopped(self):
@@ -221,26 +232,16 @@ class TestAContinuousPassWithAPendingUpload(unittest.TestCase):
     self.assertNotIn("pass_aborted", [event["type"] for event in pair.job["timeline"]])
     self.assertIsNotNone(pair.job["next_pass_at"])
 
-  def assert_stopped_with_a_cut_short_pass(self, pair):
-    archive = pair.launcher.archive
-    self.assertEqual((pair.job["job_status"], archive["stop_info"]["reason"], archive["stop_info"]["actor"]),
-                     ("STOPPED", "worker_error", "system"))
-    self.assertEqual(archive["stop_info"]["missing_reports"], [{"node": B, "report_cid": None}])
-    [report] = archive["passes"]
-    self.assertEqual((set(report["worker_reports"]), report["aborted"], report["abort_reason"]),
-                     ({A}, True, "run cut short (worker_error)"))
-    self.assertEqual((len(pair.launcher.archives), pair.job.get("next_pass_at")), (1, None))
-
   def test_a_retry_that_gives_up_keeps_the_pass_cut_short_and_names_the_node(self):
     pair = self.pending()
     pair.run(1305, 1320)
-    self.assert_stopped_with_a_cut_short_pass(pair)
+    assert_stopped_with_a_cut_short_pass(self, pair)
 
   def test_a_retry_that_gives_up_waits_for_the_partial_report_of_a_node_that_still_scans(self):
     pair = Pair(self, continuous=True)
     pair.other.r1fs.down = pair.other.scan_jobs["job-1"]["w"].done = True
     pair.run(1005, 1330)
-    self.assert_stopped_with_a_cut_short_pass(pair)
+    assert_stopped_with_a_cut_short_pass(self, pair)
 
   def test_a_job_where_no_node_stored_a_report_stops_without_a_pass(self):
     pair = Pair(self, continuous=True)
@@ -250,6 +251,74 @@ class TestAContinuousPassWithAPendingUpload(unittest.TestCase):
     self.assertEqual((pair.job["job_status"], pair.job["stop_info"]["reason"], pair.job["pass_reports"]),
                      ("STOPPED", "worker_error", []))
     self.assertEqual([entry["node"] for entry in pair.job["stop_info"]["missing_reports"]], [A, B])
+
+
+class TestAJobStoppedBecauseOneNodeFailed(unittest.TestCase):
+  """The report the other node saved, or saves after the stop, is kept in a pass that is cut short and not analyzed."""
+
+  def each_pair(self, check):
+    """Single-pass and continuous; node-a has finished its part, or still scans when the job stops."""
+    for continuous in (False, True):
+      for finished in (True, False):
+        with self.subTest(continuous=continuous, finished=finished):
+          pair = Pair(self, continuous=continuous)
+          pair.launcher.cfg_llm_agent = {"ENABLED": True}
+          pair.launcher.scan_jobs["job-1"]["w"].done = finished
+          check(pair, finished)
+          self.assertEqual((pair.launcher.executor.submissions, pair.launcher.provider_calls), ([], []))
+
+  def run_without_node_b(self, pair, start, stop):
+    """Only node-a runs; `Pair` stubs the progress rows, so the one of its running scan is published here."""
+    for now in range(start, stop + 1, 5):
+      scans = pair.launcher.scan_jobs.get("job-1")
+      if scans and not scans["w"].done and pair.job["job_status"] == "RUNNING":
+        pair.launcher.publish(A, finished=False, started_at=1005, last_seen_at=now)
+      pair.tick(now, pair.launcher)
+
+  def test_a_node_that_cannot_store_its_report(self):
+    def check(pair, _finished):
+      pair.other.r1fs.down = pair.other.scan_jobs["job-1"]["w"].done = True
+      pair.run(1005, 1340)
+      assert_stopped_with_a_cut_short_pass(self, pair)
+    self.each_pair(check)
+
+  def test_a_node_that_could_not_start_its_part(self):
+    def check(pair, _finished):
+      pair.run(1005, 1010, pair.launcher)
+      pair.launcher.publish(B, error_class="launch_failed")
+      pair.run(1015, 1030, pair.launcher)
+      assert_stopped_with_a_cut_short_pass(self, pair)
+    self.each_pair(check)
+
+  def test_a_node_that_is_unreachable(self):
+    def check(pair, _finished):
+      self.run_without_node_b(pair, 1005, 2000)  # the archive waits until the stop counts as unconfirmed on node-b
+      assert_stopped_with_a_cut_short_pass(self, pair, "worker_unreachable")
+    self.each_pair(check)
+
+  def test_no_pass_is_stored_when_no_node_saved_a_report(self):
+    def check(pair, finished):
+      pair.launcher.r1fs.down = True
+      self.run_without_node_b(pair, 1005, 2200)
+      self.assertEqual((pair.job["job_status"], pair.job["stop_info"]["reason"], pair.job["pass_reports"],
+                        pair.launcher.archives),
+                       ("STOPPED", "worker_error" if finished else "worker_unreachable", [], []))
+      self.assertEqual([entry["node"] for entry in pair.job["stop_info"]["missing_reports"]], [A, B])
+    self.each_pair(check)
+
+  def test_a_delete_before_the_pass_is_built_stores_nothing(self):
+    def check(pair, _finished):
+      pair.launcher.r1fs.values.pop(f"report-{A}")  # the fixture's own files, which no record names
+      pair.launcher.r1fs.values.pop(f"report-{B}")
+      self.run_without_node_b(pair, 1005, 1540)
+      pair.launcher.now = 1545
+      pair.launcher._maybe_reannounce_worker_assignments()
+      self.assertEqual((pair.job["job_status"], pair.job["pass_reports"]), ("STOPPED", []))
+      self.assertEqual(control.stop_and_delete_job(pair.launcher, "job-1")["status"], "success")
+      pair.run(pair.launcher.now, pair.launcher.now + 500, pair.launcher)
+      self.assertEqual((pair.job, pair.launcher.live, pair.launcher.archives, pair.launcher.r1fs.values),
+                       (None, {}, [], {}))
+    self.each_pair(check)
 
 
 if __name__ == "__main__":

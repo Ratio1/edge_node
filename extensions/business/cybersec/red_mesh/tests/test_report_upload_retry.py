@@ -160,6 +160,14 @@ class TestAFailedReportUploadIsTriedAgain(unittest.TestCase):
     self.assertEqual((mesh.job["job_status"], info["reason"], info["missing_reports"], len(mesh.job["pass_reports"])),
                      ("STOPPED", reason, [{"node": ME, "report_cid": None}], reports))
 
+  def assert_stopped_and_the_other_report_kept(self, mesh, now):
+    """No pass while the store is down for the launcher too; once it is back, one with the report of node-a."""
+    self.assert_missing(mesh, "worker_error", reports=0)
+    mesh.store.down = False
+    mesh.launcher_tick(now)
+    self.assert_missing(mesh, "worker_error")
+    self.assertEqual(mesh.pass_nodes(), {"node-a"})
+
   def test_a_second_try_that_succeeds_completes_the_job_with_both_reports(self):
     mesh = Mesh()
     mesh.store.down = True
@@ -181,8 +189,11 @@ class TestAFailedReportUploadIsTriedAgain(unittest.TestCase):
     mesh.run(400, 400)
     self.assertEqual((mesh.row["error_class"], mesh.store.uploads), ("report_storage_failed", 6))
     self.assert_missing(mesh, "worker_error", reports=0)
-    mesh.run(405, 800)
+    mesh.run(405, 600)
     self.assertEqual(mesh.store.uploads, 6)
+    self.assert_stopped_and_the_other_report_kept(mesh, 635)
+    mesh.run(640, 800)
+    self.assertEqual((mesh.row.get("report_cid"), mesh.node._report_uploads, mesh.pass_nodes()), (None, {}, {"node-a"}))
 
   def test_a_store_outage_longer_than_the_read_wait_loses_no_report(self):
     for ended, status in ((None, "FINALIZED"), ("engagement_revoked", "STOPPED")):
@@ -226,7 +237,7 @@ class TestAFailedReportUploadIsTriedAgain(unittest.TestCase):
         if since == "bad":  # not a pending upload: ignored, as a finished row of an older node is
           self.assertEqual(mesh.job["job_status"], "RUNNING")
         else:
-          self.assert_missing(mesh, "worker_error", reports=0)
+          self.assert_stopped_and_the_other_report_kept(mesh, 550)
 
   def test_an_error_of_another_node_does_not_end_the_job_before_the_upload_is_settled(self):
     mesh = Mesh()
@@ -344,7 +355,7 @@ class TestAFailedReportUploadIsTriedAgain(unittest.TestCase):
         mesh.launcher_tick(519)
         self.assertEqual(mesh.job["job_status"], "RUNNING")
         mesh.launcher_tick(520)
-        self.assert_missing(mesh, "worker_error", reports=0)
+        self.assert_stopped_and_the_other_report_kept(mesh, 550)
 
   def test_an_upload_that_hangs_past_the_bound_is_given_up_and_published_if_it_ends_after_all(self):
     mesh = Mesh()
@@ -525,4 +536,5 @@ class TestAnEndThatOnlyTheWorkerSaw(unittest.TestCase):
         mesh.live[f"job-1:{ME}"] = {"job_id": "job-1", "worker_addr": ME, "pass_nr": 1, "finished": True,
                                     "error_class": error, "engagement_halt": reason}
         mesh.launcher_tick(100)
-        self.assertEqual(self.outcome(mesh), ("STOPPED", "worker_error", 0))
+        self.assertEqual(self.outcome(mesh), ("STOPPED", "worker_error", 1))
+        self.assertEqual(mesh.pass_nodes(), {"node-a"})
