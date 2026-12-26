@@ -6,6 +6,9 @@ from contextlib import ExitStack
 import unittest
 from unittest.mock import MagicMock, patch
 
+from extensions.business.cybersec.red_mesh.models import WorkerProgress
+from extensions.business.cybersec.red_mesh.services import control
+
 from .test_operator_stop_report import PORTS, plugin_class
 from .test_report_stop_and_retry import A, B, PLUGIN, Scan, new_node
 
@@ -75,7 +78,12 @@ class Nodes:
       node.now = now
       for scans in node.scan_jobs.values():
         scans["w"].done = now >= scans["w"].ends_at
-        node.live[f"job-1:{name}"]["last_seen_at"] = now  # `_publish_live_progress`
+        if self.row(name):  # as `_publish_live_progress`, which replaces the row; the job can end during a scan
+          _, pass_nr, _, revision = node._active_execution_identities["job-1"]
+          node.live[f"job-1:{name}"] = WorkerProgress(
+            job_id="job-1", worker_addr=name, pass_nr=pass_nr, assignment_revision_seen=revision, progress=0.0,
+            phase="port_scan", ports_scanned=0, ports_total=1, open_ports_found=[], completed_tests=[], updated_at=now,
+            started_at=node._execution_live_meta["job-1"]["started_at"], last_seen_at=now, finished=False).to_dict()
       node.process()
       for upload in list(node._report_uploads.values()):
         if upload["thread"]:
@@ -174,8 +182,8 @@ class TestAFinishedPassIsNotScannedAgain(unittest.TestCase):
     self.assert_stopped_once(nodes, B, C)
 
   def test_a_node_that_restarts_after_it_finished_does_not_start_the_pass_again(self):
-    # with its error withheld, with its upload in retry, and back after the launcher gave up on that upload
-    for case, gone, back in (("error", 400, 400), ("retry", 200, 200), ("past the bound", 100, 520)):
+    # with its error withheld, and back after the time a report may take to be stored
+    for case, gone, back in (("error", 400, 400), ("past the bound", 100, 520)):
       with self.subTest(case):
         nodes = Nodes(self, B, C, scan_seconds={C: [210, 60]})
         nodes.down(B, C)
@@ -192,6 +200,68 @@ class TestAFinishedPassIsNotScannedAgain(unittest.TestCase):
     nodes.run(START + 200)
     self.assertEqual(nodes.count(B), 1)
     self.assert_stopped_once(nodes, B)
+
+
+class TestARestartWithThePendingUploadLost(unittest.TestCase):
+
+  def in_first_upload(self, **kwargs):
+    """node-b's process ends inside its first upload, while storage is healthy."""
+    nodes = Nodes(self, B, **kwargs)
+    nodes.run(START + 60)
+    with patch.object(plugin_class(), "_start_report_upload", side_effect=SystemExit), self.assertRaises(SystemExit):
+      nodes.run(START + 80, B)
+    row = nodes.row(B)
+    self.assertEqual((row["finished"], row.get("report_cid"), row.get("error_class")), (True, None, None))
+    return nodes
+
+  def test_the_pass_is_scanned_again_and_completes(self):
+    for continuous in (True, False):
+      with self.subTest(continuous=continuous):
+        # the second scan takes longer than the launcher waits for a report
+        nodes = self.in_first_upload(continuous=continuous, scan_seconds={B: [60, 900]})
+        nodes.restart(B)
+        nodes.run(START + 985)
+        self.assertEqual(nodes.launches.count((B, 1, 1)), 2)
+        self.assertNotIn("stop_info", nodes.job)
+        if continuous:
+          [report] = nodes.job["pass_reports"]
+          self.assertEqual(nodes.job["job_status"], "RUNNING")
+          self.assertEqual(set(nodes.nodes[A].r1fs.values[report["report_cid"]]["worker_reports"]), {A, B})
+        else:
+          self.assertEqual(nodes.job["job_status"], "FINALIZED")
+          self.assertEqual(set(nodes.nodes[A].archive["passes"][0]["worker_reports"]), {A, B})
+
+  def test_each_restart_while_storage_fails_gives_one_more_scan_and_the_job_ends(self):
+    for restarts in ((200,), (100, 200, 300)):
+      with self.subTest(restarts=len(restarts)):
+        nodes = Nodes(self, B, C, scan_seconds={C: [210, 60]})
+        nodes.down(B, C)
+        for at in restarts:
+          nodes.run(START + at)
+          self.assertIsNotNone(nodes.row(B).get("upload_pending_since"))
+          nodes.restart(B)
+        nodes.run(START + 6 * 3600, step=15)
+        self.assertEqual((nodes.count(A), nodes.count(B), nodes.count(C)), (1, 1 + len(restarts), 1))
+        self.assertEqual((nodes.job["job_status"], nodes.job["stop_info"]["reason"]), ("STOPPED", "worker_error"))
+
+  def test_after_the_time_the_launcher_waits_the_report_is_lost(self):
+    nodes = self.in_first_upload()
+    nodes.now = START + 500  # the launcher is away, so the pass is still open
+    nodes.restart(B)
+    nodes.run(START + 560, B)
+    self.assertEqual((nodes.count(B), nodes.row(B)["error_class"]), (1, "report_storage_failed"))
+
+  def test_a_job_that_was_stopped_or_deleted_meanwhile_is_not_scanned_again(self):
+    for case in ("stopped", "deleted"):
+      with self.subTest(case):
+        nodes = self.in_first_upload()
+        if case == "stopped":
+          control.stop_and_delete_job(nodes.nodes[A], "job-1")
+        else:
+          del nodes.nodes[A].rows["deployment"]["job-1"]
+        nodes.restart(B)
+        nodes.run(START + 200, B)
+        self.assertEqual(nodes.count(B), 1)
 
 
 class TestALaunchThatIsStillDue(unittest.TestCase):
