@@ -184,6 +184,25 @@ class TestStaleAndLocked(_ContractNodesCase):
     self.assertNotIn("item:contract_stale", self.missing(draft_id))
     ok(self, self.activate(draft_id, str(uuid4())))
 
+  def test_a_changed_term_makes_a_pack_without_a_recorded_term_stale_until_it_is_set_back(self):
+    draft_id = self.create()["draft_id"]
+    term = lambda **dates: self.update(draft_id, {"items": {"contract": dates}})
+    ok(self, self.plan(draft_id, PLAN))
+    ok(self, term(effective_from="2026-10-01", effective_until="2027-12-31"))
+    ok(self, self.generate_for(draft_id))
+    row = self.stored(draft_id)
+    del row["items"]["contract"]["generated"]["term"]
+    self.repo.put("tenant_draft", draft_id, record=row)
+    # An update that leaves the dates alone leaves the pack as it was.
+    ok(self, term(effective_until="2027-12-31"))
+    self.assertNotIn("term", self.stored(draft_id)["items"]["contract"]["generated"])
+    # The dates before the first change stay the printed ones through a second change.
+    for until in ("2028-12-31", "2029-12-31"):
+      ok(self, term(effective_until=until))
+      self.assertIn("item:contract_stale", self.missing(draft_id))
+    ok(self, term(effective_until="2027-12-31"))
+    self.assertNotIn("item:contract_stale", self.missing(draft_id))
+
   def test_a_snapshot_of_another_term_is_refused_before_anything_is_stored(self):
     draft_id = self.create()["draft_id"]
     ok(self, self.plan(draft_id, PLAN))

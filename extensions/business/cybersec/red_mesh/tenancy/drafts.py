@@ -226,8 +226,17 @@ def _valid_term(value):
 
 
 def term_stale(item):
-  """The generated pack was made for other contract dates. A pack stored before its `term` was recorded is not stale."""
+  """The generated pack was made for other contract dates. A pack stored before its `term` was recorded is not stale
+  until its dates change (`keep_printed_term`)."""
   return "term" in item["generated"] and item["generated"]["term"] != term_of(item)
+
+
+def keep_printed_term(item, previous):
+  """`item` with its first date change on a pack without a `term`: the `previous` dates are the ones it printed."""
+  generated = item["generated"]
+  if generated is None or "term" in generated or term_of(item) == term_of(previous):
+    return item
+  return {**item, "generated": {**generated, "term": term_of(previous)}}
 
 
 def normalize_covers(kind, value):

@@ -2851,6 +2851,7 @@ class TenantAdministrationService:
     contract = previous["items"]["contract"]  # and its dates
     if contract["state"] == "signed" and drafts.term_of(row["items"]["contract"]) != drafts.term_of(contract):
       raise AdministrationDenied(409, "term_locked")
+    row = {**row, "items": {**row["items"], "contract": drafts.keep_printed_term(row["items"]["contract"], contract)}}
     self._check_node_plan(account, previous, row)
     return {"draft": self._write_tenant_draft(row, account, previous), "dropped": dropped}
 
@@ -3945,6 +3946,7 @@ class TenantAdministrationService:
       raise AdministrationDenied(409, "note_locked")
     if previous["state"] == "signed" and drafts.term_of(row) != drafts.term_of(previous):
       raise AdministrationDenied(409, "term_locked")
+    row = drafts.keep_printed_term(row, previous)
     if dropped and self._draft_named(tenant_id, contract_id):
       raise AdministrationDenied(409, "contract_draft_in_use")
     # RM-249: a signed copy of an engagement names this contract draft as it is.
