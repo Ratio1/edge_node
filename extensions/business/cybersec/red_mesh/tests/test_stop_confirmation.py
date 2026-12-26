@@ -77,6 +77,64 @@ class TestStopConfirmation(unittest.TestCase):
     control.stop_monitoring(self.b, "job-1", "HARD")
     self.assertEqual(self._read(), (True, []))
 
+  def _only_node_a(self, **job):
+    anchors._store_job(self.a, anchors._job(**{"job_status": "RUNNING", "run_mode": "SINGLEPASS", "job_pass": 1,
+                                               "workers": {self.A: {"finished": False}}, **job}))
+
+  def _delete_with_a_partial_purge(self, owner):
+    with patch.object(control, "purge_job", return_value={"status": "partial"}):
+      self.assertEqual(control.stop_and_delete_job(owner, "job-1")["status"], "partial")
+
+  def test_a_stop_after_a_refused_stop_and_delete_waits_for_the_running_thread(self):
+    self._only_node_a()
+    self.mesh._scanning_node(self.a)  # reads are copies, as in the store: the refused stop leaves the record untouched
+    with patch.object(control, "_write_job_record", return_value=None):
+      self.assertEqual(control.stop_and_delete_job(self.a, "job-1")["status_code"], 503)
+    control.stop_monitoring(self.a, "job-1", "HARD")
+    self.assertEqual(self._read(), (False, []))
+    self._close(self.a)
+    self.assertEqual(self._read(), (True, []))
+
+  def test_a_stop_and_delete_with_a_partial_purge_is_confirmed_when_the_thread_exits(self):
+    self._only_node_a()
+    self.a.scan_jobs["job-1"]["w"].state = {"done": False}
+    self._delete_with_a_partial_purge(self.a)
+    self.assertEqual(self.a.scan_jobs["job-1"]["w"].state["engagement_halt"], "operator")
+    self.assertEqual(self._read(), (False, []))
+    self._close(self.a)
+    self.now = AT + 60
+    self.assertEqual(self._read(), (True, []))
+
+  def test_a_stop_and_delete_with_a_partial_purge_is_confirmed_at_once_by_a_node_without_a_thread(self):
+    self._only_node_a()
+    self.a.scan_jobs = {}
+    self._delete_with_a_partial_purge(self.a)
+    self.assertEqual(self._read(), (True, []))
+
+  def test_a_stop_and_delete_is_not_confirmed_while_the_model_test_thread_runs(self):
+    self._only_node_a(job_type="model_test", workers={
+      self.A: {"worker_type": "model_test", "model_test_worker_status": "running", "finished": False}})
+    worker = MagicMock()
+    self.a.scan_jobs, self.a.model_test_jobs = {}, {"job-1": worker}
+    self._delete_with_a_partial_purge(self.a)
+    worker.stop.assert_called_once()
+    self.assertEqual(self._read(), (False, []))
+    self.assertEqual(self.a.model_test_jobs, {"job-1": worker})  # `_maybe_close_model_test_jobs` confirms it
+
+  def test_a_thread_that_exits_after_its_own_node_deleted_the_job_leaves_no_file_row_or_archive(self):
+    self._only_node_a()
+    evidence = self.mesh._scanning_node(self.a)
+    self.assertEqual(control.stop_and_delete_job(self.a, "job-1")["status"], "success")
+    self.assertIn("job-1", self.a.scan_jobs)  # still tracked, so its close step runs
+    self.plugin._close_job(self.a, "job-1", canceled=True)
+    self.assertNotIn(evidence, self.a.store["r1fs"])
+    self.assertFalse([body for body in self.a.store["r1fs"].values() if "graybox_results" in body])
+    self.assertEqual(self.mesh._live_rows(self.a), {})
+    archived = []
+    self._finalize(lambda key, job: archived.append(key))
+    self.assertEqual(archived, [])
+    self.assertIsNone(self._record())
+
   def test_a_hard_stop_marks_the_serving_and_the_polling_nodes_reports_cut_short(self):
     for node in (self.a, self.c):
       node.scan_jobs["job-1"]["w"].state = {"done": False}
@@ -160,7 +218,7 @@ class TestStopConfirmation(unittest.TestCase):
 
   def _finalize(self, build_archive):
     self.a._build_job_archive = build_archive
-    self.a._normalize_job_record = lambda job_id, raw: (job_id, raw)
+    self.a._normalize_job_record = lambda job_id, raw: (job_id, raw) if raw else (None, None)  # None: a deleted job
     with patch.object(finalization, "poll_misp_auto_push"), \
          patch.object(finalization, "_poll_automatic_analysis", return_value=(None, False)):
       finalization.maybe_finalize_pass(self.a)
