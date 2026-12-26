@@ -1,7 +1,6 @@
 """`mask_report_credentials`: the last masking layer over model-written report text. All values are invented."""
 
 import json
-import time
 import unittest
 
 from extensions.business.cybersec.red_mesh.credential_redaction import (
@@ -11,6 +10,8 @@ from extensions.business.cybersec.red_mesh.credential_redaction import (
   mask_stored_report,
   redact_credential_text,
 )
+
+from .cost_growth import assert_cost_grows_slowly
 
 # (text, expected). `{}` marks where the invented password stands.
 SECRETS = (
@@ -338,28 +339,24 @@ class TestMaskReportCredentials(unittest.TestCase):
              "x.1", "1.1.", "admin:x1 ", "for admin ", "A1, ", "*", " ", "\t\n", '"', "user:", "user: ", "-",
              "***", "-p ", "-u x ", "?pwd=", "login a/b1 ", "| password ", "token: ", "login x / y ", "root:;; ")
     for unit in units:
-      for text in (unit * (40000 // len(unit)), "password " + unit * (40000 // len(unit)) + "§"):
-        with self.subTest(unit=unit):
-          start = time.monotonic()
+      count = 625 // len(unit)
+      for before, after in (("", ""), ("password ", "§")):
+        with self.subTest(unit=unit, before=before):
+          text = before + unit * (16 * count) + after
+          assert_cost_grows_slowly(self, mask, before + unit * count + after, text, small_runs=16)
           once = mask(text)
-          self.assertLess(time.monotonic() - start, 5.0)
           self.assertEqual(mask(once), once)
 
   def test_many_different_passwords_are_masked_in_linear_time(self):
-    report = {"a": " ".join(f"pwd=Zq{i}x!v" for i in range(4000))}
-    start = time.monotonic()
-    out = mask_report_object(report)
-    self.assertLess(time.monotonic() - start, 5.0)
-    self.assertNotIn("Zq", out["a"])
+    small, large = ({"a": " ".join(f"pwd=Zq{i}x!v" for i in range(count))} for count in (250, 4000))
+    assert_cost_grows_slowly(self, mask_report_object, small, large, small_runs=16)
+    self.assertNotIn("Zq", mask_report_object(large)["a"])
 
   def test_growth_is_linear_on_unbroken_runs(self):
     for build in (lambda n: "(" * n + ")" * n, lambda n: "admin:1." + "1" * (2 * n) + "!"):
-      start = time.monotonic()
-      mask(build(32000))
-      self.assertLess(time.monotonic() - start, 0.5)
-    start = time.monotonic()
-    redact_credential_text("default credential" + " " * 64000 + "x")
-    self.assertLess(time.monotonic() - start, 0.5)
+      assert_cost_grows_slowly(self, mask, build(2000), build(32000), small_runs=16)
+    small, large = ("default credential" + " " * count + "x" for count in (1000, 16000))
+    assert_cost_grows_slowly(self, redact_credential_text, small, large, small_runs=16)
 
   def test_a_distinctive_password_is_hidden_wherever_the_report_repeats_it(self):
     out = mask_report_object({"a": "The password is Velvet99x.", "b": ["Rotate Velvet99x now, also (Velvet99x)."],

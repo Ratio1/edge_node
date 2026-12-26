@@ -32,6 +32,7 @@ from extensions.business.cybersec.red_mesh.worker.service import common as commo
 from extensions.business.cybersec.red_mesh.worker.service import database as database_mod
 
 from .conftest import mock_plugin_modules
+from .cost_growth import assert_cost_grows_slowly
 
 mock_plugin_modules()
 from extensions.business.cybersec.red_mesh import pentester_api_01 as api_mod  # noqa: E402
@@ -223,16 +224,29 @@ class TestKnownSecrets(unittest.TestCase):
     self.assertEqual(mask_secrets("seen Head-1-shared9-Tail-2 here", secrets), "seen *** here")
 
   def test_the_worst_text_a_job_can_produce_is_masked_quickly(self):
-    ports = {str(port): {"_service_info_ftp": {
-      "arbitrary_credentials_accepted": f"usr{port:05d}:Rnd{port:05d}xYz9"}} for port in range(64)}
-    ports["9200"] = {"_service_info_elasticsearch": {"cluster_name": "." * 2_000_000}}
-    report = {"service_info": ports}
-    secrets = probe_secrets(report)
-    finding = {"severity": "HIGH", "title": "Cluster " + "." * 2_000_000, "description": "Rnd00007" + "..." * 500_000}
-    started = time.monotonic()
-    mask_scan_data(report, secrets)
-    build_llm_input(findings=[finding] * 6, aggregated_report=report, secrets=secrets)
-    self.assertLess(time.monotonic() - started, 0.5)
+    def job(pairs, chars):
+      ports = {str(port): {"_service_info_ftp": {
+        "arbitrary_credentials_accepted": f"usr{port:05d}:Rnd{port:05d}xYz9"}} for port in range(pairs)}
+      ports["9200"] = {"_service_info_elasticsearch": {"cluster_name": "." * chars}}
+      report = {"service_info": ports}
+      finding = {"severity": "HIGH", "title": "Cluster " + "." * chars, "description": "Rnd00000" + "." * chars}
+      return report, [finding] * 6, probe_secrets(report)
+
+    def mask(built):
+      report, _, secrets = built
+      mask_scan_data(report, secrets)
+
+    def build(built):
+      report, findings, secrets = built
+      build_llm_input(findings=findings, aggregated_report=report, secrets=secrets)
+
+    large = job(64, 2_000_000)
+    with self.subTest("the cost of a mask follows the text"):
+      assert_cost_grows_slowly(self, mask, job(64, 125_000), large, small_runs=16)
+    with self.subTest("the number of secrets hardly adds to it"):
+      assert_cost_grows_slowly(self, lambda secrets: secrets.mask("." * 250_000), job(4, 1)[2], large[2], small_runs=1)
+    with self.subTest("the cost of a prompt follows its limit and not the text"):
+      assert_cost_grows_slowly(self, build, job(64, 25_000), job(64, 400_000), small_runs=1)
 
   def test_cutting_a_long_field_never_lets_a_part_of_a_secret_through(self):
     secret = "Zq7!vault9-Kp4-Wm8-long"

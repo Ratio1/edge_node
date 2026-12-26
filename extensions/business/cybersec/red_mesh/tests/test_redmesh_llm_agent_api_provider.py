@@ -3,6 +3,7 @@ import inspect
 import io
 import json
 import os
+import random
 import socket
 import threading
 import time
@@ -559,7 +560,7 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
   def test_a_key_pasted_only_as_the_model_name_is_neither_shown_nor_sent(self):
     appended = "remote-model" + "sk-" + "0123456789abcdef" * 2
     hidden = "remote-model" + "sk-\u200b" + "0123456789abcdef" * 2
-    for pasted in ("sk-invented0123456789", "Bearer sk-invented0123456789", appended, hidden):
+    for pasted in ("sk-1234", "sk-invented0123456789", "Bearer sk-invented0123456789", appended, hidden):
       with self.subTest(pasted=pasted):
         plugin = _make_plugin(card={"LLM_PROVIDER": "remote", "REMOTE_LLM_MODEL": pasted})
         self.assertEqual(plugin._llm_settings()["model"], None)
@@ -591,6 +592,17 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
     self.assertNotIn("secret-token", str(result))
     self.assertNotIn("raw prompt", str(result))
     self.assertNotIn("hidden", str(result))
+
+  def test_local_health_that_echoes_the_token_is_shown_without_it(self):
+    plugin = _make_plugin(os_environ={"LLM_API_TOKEN": "secret-token"})
+    echo = _Response(payload={"status": "ok for secret-token", "model": "secret-token", "version": "secret-token"})
+    failure = requests.exceptions.ConnectionError("bad status line: secret-token")
+    for name, answer in (("reply", {"return_value": echo}), ("failure", {"side_effect": failure})):
+      with self.subTest(name), patch.object(agent_api.requests.Session, "get", **answer):
+        shown = str(plugin.health())
+
+        self.assertIn("(hidden)", shown)
+        self.assertNotIn("secret-token", shown)
 
   def test_local_health_http_failure_has_error_and_upstream_status(self):
     plugin = _make_plugin()
@@ -883,11 +895,528 @@ class RemoteTargetSettingsTests(unittest.TestCase):
     self.assertNotIn(pasted, shown)
     self.assertEqual(plugin.status()["config"]["model"], "(hidden)")
 
+  def test_a_key_like_model_name_is_not_returned_by_a_successful_scan_analysis(self):
+    pasted = "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
+    with _stub_llm(payload={"model": pasted, "choices": [{"message": {"content": "analysis"}}]}) as server:
+      plugin = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_MODEL": pasted})
+      result = plugin.analyze_scan(scan_results={"open_ports": [80]})
+
+    self.assertEqual((server.seen[0]["body"]["model"], result["model"]), (pasted, "(hidden)"))
+    self.assertNotIn(pasted, str(result) + str(plugin.logs))
+
+  def test_no_field_of_a_successful_reply_shows_a_key_like_model_name(self):
+    pasted = "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
+    choice = {"message": {"content": "analysis"}}
+    for named in (
+      {"MODEL_NAME": pasted, "choices": [choice]},
+      {"MODEL_NAME": pasted, "TEXT_RESPONSE": "analysis"},
+      {"MODEL_NAME": pasted, "model": "vendor-model", "choices": [choice]},
+      {"model": pasted, "choices": [{**choice, "model": pasted}], "metadata": {"requested_model": pasted},
+       "FULL_OUTPUT": [{"Model_Name": [pasted]}]},
+      {"model": [pasted], "MODEL_NAME": {"name": pasted}, "choices": [choice]},
+    ):
+      for local in (True, False):
+        with self.subTest(named=named, local=local), _stub_llm(payload=named) as server:
+          card = {} if local else {**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_MODEL": pasted}
+          plugin = _make_plugin(card, inference_env=server.env)
+          result = plugin.chat(messages=MESSAGES)
+          shown = str(result) + str(plugin.health()) + str(plugin.status()) + str(plugin.logs)
+
+          self.assertEqual(result["choices"][0]["message"]["content"], "analysis")
+          self.assertNotIn(pasted, shown)
+          if not local:
+            self.assertEqual(server.seen[0]["body"]["model"], pasted)
+
+  def test_a_provider_text_that_quotes_the_key_like_model_name_is_returned_without_it(self):
+    pasted = "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
+    reply = {"choices": [{"message": {"content": f"I am {pasted}."}}], "usage_by_model": {pasted: 3}}
+    with _stub_llm(payload=reply) as server:
+      plugin = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_MODEL": pasted})
+      result = plugin.chat(messages=MESSAGES)
+
+    self.assertEqual(result["choices"][0]["message"]["content"], "I am (hidden).")
+    self.assertNotIn(pasted, str(result))
+
+  def test_a_provider_text_that_quotes_only_the_key_of_a_vendor_model_name_is_returned_without_it(self):
+    for bare in ("gsk_Ab12Cd34Ef56Gh78Ij90Kl12", "Ab12Cd34Ef56Gh78/Ij90Kl12Mn34Op56Qr78", "0f9a8b7c6d5e4f3a2b1c0d9e:free"):
+      reply = {"choices": [{"message": {"content": f"The vendor runs {bare}."}}], "usage_by_model": {bare: 3}}
+      with self.subTest(bare=bare), _stub_llm(payload=reply) as server:
+        plugin = _make_plugin({
+          **REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_MODEL": f"vendor/{bare}"})
+        result = plugin.chat(messages=MESSAGES)
+
+        self.assertEqual(server.seen[0]["body"]["model"], f"vendor/{bare}")
+        self.assertEqual(result["choices"][0]["message"]["content"], "The vendor runs (hidden).")
+        self.assertEqual(result["usage_by_model"], {"(hidden)": 3})
+
+  def test_an_ordinary_part_of_a_key_like_model_name_stays_readable(self):
+    model = "vendor-seven/gsk_Ab12Cd34Ef56Gh78Ij90Kl12/chat-model"
+    content = "vendor-seven serves chat-model"
+    with _stub_llm(payload={"choices": [{"message": {"content": content}}]}) as server:
+      plugin = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_MODEL": model})
+      self.assertEqual(plugin.chat(messages=MESSAGES)["choices"][0]["message"]["content"], content)
+
+  def test_a_local_text_that_quotes_the_requested_key_like_model_is_returned_without_it(self):
+    pasted = "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
+    with _stub_llm(payload={"TEXT_RESPONSE": f"No model {pasted}."}) as server:
+      result = _make_plugin(inference_env=server.env).chat(messages=MESSAGES, model=f"vendor/{pasted}")
+
+    self.assertEqual(result["choices"][0]["message"]["content"], "No model (hidden).")
+
+  def test_a_success_reply_that_echoes_the_sent_credential_is_returned_without_it(self):
+    for sent in ("remote-secret", "plain words only", "Ab12/Cd34+Ef56=="):
+      reply = {
+        "model": f"for {sent}", "choices": [{"message": {"content": f"You sent {sent}."}}],
+        "metadata": {"headers": [f"Bearer {sent}"], sent: 1},
+      }
+      for local in (True, False):
+        with self.subTest(sent=sent, local=local), _stub_llm(payload=reply) as server:
+          card = {} if local else {**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_API_KEY": sent}
+          plugin = _make_plugin(card, inference_env=server.env, os_environ={"LLM_API_TOKEN": sent})
+          result = plugin.chat(messages=MESSAGES)
+          analysis = plugin.analyze_scan(scan_results={"open_ports": [80]})
+          shown = str(result) + str(analysis) + str(plugin.health()) + str(plugin.status()) + str(plugin.logs)
+
+          self.assertEqual(server.seen[0]["headers"]["Authorization"], f"Bearer {sent}")
+          self.assertEqual(result["choices"][0]["message"]["content"], "You sent (hidden).")
+          self.assertEqual(result["metadata"], {"headers": ["Bearer (hidden)"], "(hidden)": 1})
+          self.assertNotIn(sent, shown)
+
+  def test_a_credential_too_short_to_tell_from_text_changes_no_reply(self):
+    reply = {"choices": [{"message": {"content": "analysis of the content"}}], "usage": {"total_tokens": 3}}
+    for sent in ("", "a", "content"):
+      with self.subTest(sent=sent), _stub_llm(payload=reply) as server:
+        result = _make_plugin(inference_env=server.env, os_environ={"LLM_API_TOKEN": sent}).chat(messages=MESSAGES)
+
+        self.assertEqual({key: result[key] for key in reply}, reply)
+
+  def test_a_number_in_a_reply_is_kept_when_the_model_name_or_the_credential_looks_like_it(self):
+    model, credential = "1e0000000000000000001", "12345678"
+    raw = (
+      f'{{"choices": [{{"index": 0, "message": {{"content": "{model} and {credential}"}}}}], '
+      f'"usage": {{"total_tokens": {credential}, "cost": {model}, "details": [[{credential}, true, null]]}}}}'
+    )
+    with _stub_llm(raw=raw.encode("utf-8")) as server:
+      result = _make_plugin({
+        **REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_API_KEY": credential, "REMOTE_LLM_MODEL": model,
+      }).chat(messages=MESSAGES)
+
+    self.assertEqual(result["choices"], [{"index": 0, "message": {"content": "(hidden) and (hidden)"}}])
+    self.assertEqual(result["usage"], {"total_tokens": 12345678, "cost": 10.0, "details": [[12345678, True, None]]})
+
+  def test_a_bare_number_in_a_json_report_is_kept_and_quoted_or_plain_text_is_masked(self):
+    model, credential = "1e0000000000000000001", "12345678"
+    report = f'{{"total": {credential}, "costs": [{model}, 9{credential}.5], "note": "\\"{credential}\\" {model}"}}'
+    content = f"For {credential}: ```json\n{report}\n``` and {model}"
+    with _stub_llm(payload={"choices": [{"message": {"content": content}}]}) as server:
+      result = _make_plugin({
+        **REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_API_KEY": credential, "REMOTE_LLM_MODEL": model,
+      }).chat(messages=MESSAGES)
+
+    before, returned, after = result["choices"][0]["message"]["content"].split("```")
+    self.assertEqual((before, after), ("For (hidden): ", " and (hidden)"))
+    self.assertEqual(json.loads(returned.removeprefix("json")), {
+      "total": 12345678, "costs": [10.0, 912345678.5], "note": '"(hidden)" (hidden)'})
+
+  def test_a_model_name_with_hundreds_of_segments_builds_a_small_mask(self):
+    model = "a/" * 600 + "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
+    with _stub_llm() as server, patch.object(agent_api, "_secret_pattern", wraps=agent_api._secret_pattern) as built:
+      result = _make_plugin(inference_env=server.env).chat(messages=MESSAGES, model=model)
+
+    self.assertEqual(result["choices"][0]["message"]["content"], "ok")
+    self.assertLess(sum(len(call.args[0]) for call in built.call_args_list), 20_000)
+
+  def test_a_short_or_ordinary_model_name_changes_no_reply(self):
+    reply = {"choices": [{"message": {"content": "analysis 1 of the content"}}], "usage": {"total_tokens": 1}}
+    for model in ("1", "a", "analysis", "content"):
+      with self.subTest(model=model), _stub_llm(payload=reply) as server:
+        result = _make_plugin({
+          **REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_MODEL": model}).chat(messages=MESSAGES)
+
+        self.assertEqual({key: result[key] for key in reply}, reply)
+
+  def test_a_tool_call_argument_stays_valid_json_without_the_credential(self):
+    credential = 'Zy98/Xw76"Vu54\\Ts32'
+    arguments = json.dumps({"header": f"Bearer {credential}", "path": "C:\\dir", "count": 2})
+    call = {"function": {"name": "send", "arguments": arguments}}
+    reply = {"choices": [{"message": {"content": "analysis", "tool_calls": [call]}}]}
+    with _stub_llm(payload=reply) as server:
+      result = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_API_KEY": credential}).chat(
+        messages=MESSAGES)
+
+    returned = result["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+    self.assertEqual(json.loads(returned), {"header": "Bearer (hidden)", "path": "C:\\dir", "count": 2})
+
+  def test_a_reply_that_is_not_json_and_echoes_the_credential_fails_without_it(self):
+    with _stub_llm(raw=b"<html>Bearer remote-secret</html>") as server:
+      plugin = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url})
+      result = plugin.chat(messages=MESSAGES)
+
+    self.assertEqual(result["error"], "llm_provider_returned_non_object_response")
+    self.assertNotIn("remote-secret", str(result) + str(plugin.logs))
+
+  def test_a_credential_given_as_the_model_override_is_not_named_in_the_reply(self):
+    for status in (200, 503):
+      with self.subTest(status=status), _stub_llm(status, {"choices": [{"message": {"content": "ok"}}]}) as server:
+        result = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url}).chat(
+          messages=MESSAGES, model="remote-secret")
+
+        self.assertEqual(server.seen[0]["body"]["model"], "remote-secret")
+        self.assertEqual((result if status == 200 else result["result"])["requested_model"], "(hidden)")
+        self.assertNotIn("remote-secret", str(result))
+
+  def test_a_local_text_that_quotes_the_configured_key_like_model_is_returned_without_it(self):
+    pasted = "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
+    reply = {"model": "local-model", "MODEL_NAME": f"vendor/{pasted}", "TEXT_RESPONSE": f"I am {pasted}"}
+    with _stub_llm(payload=reply) as server:
+      plugin = _make_plugin(inference_env=server.env)
+      result, analysis = plugin.chat(messages=MESSAGES), plugin.analyze_scan(scan_results={"open_ports": [80]})
+
+    self.assertEqual((result["choices"][0]["message"]["content"], analysis["content"]), ("I am (hidden)",) * 2)
+    self.assertEqual(result["model"], "local-model")
+
+  def test_every_model_name_field_of_a_chat_reply_hides_a_key_like_name(self):
+    named, asked = "0f9a8b7c6d5e4f3a2b1c0d9e", "9e8d7c6b5a4f3e2d1c0b9a8f"
+    text = f"{named} scanned a ProLiantDL380Gen10Plus for {asked}"
+    for remote, field in ((True, "model"), (True, "MODEL_NAME"), (False, "model"), (False, "MODEL_NAME")):
+      payload = {field: named, "choices": [{"message": {"content": text}}]}
+      for status in (200, 503):
+        with self.subTest(remote=remote, field=field, status=status), _stub_llm(status, payload) as server:
+          card = {**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url} if remote else {}
+          result = _make_plugin(card, inference_env=server.env).chat(messages=MESSAGES, model=asked)
+
+          if status == 503:
+            self.assertEqual(result["result"]["requested_model"], "(hidden)")
+            continue
+          self.assertEqual(result[field], "(hidden)")
+          self.assertEqual(result.get("requested_model", "(hidden)"), "(hidden)")
+          self.assertEqual(
+            result["choices"][0]["message"]["content"], "(hidden) scanned a ProLiantDL380Gen10Plus for (hidden)")
+
+  def test_a_call_with_a_model_override_still_hides_the_configured_key_like_name(self):
+    named = "0f9a8b7c6d5e4f3a2b1c0d9e"
+    with _stub_llm(payload={"choices": [{"message": {"content": f"not {named}"}}]}) as server:
+      plugin = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_MODEL": named})
+      result = plugin.chat(messages=MESSAGES, model="other-model")
+      analysis = plugin.analyze_scan(scan_results={"open_ports": [80]}, model="other-model")
+
+    self.assertEqual(
+      (result["choices"][0]["message"]["content"], analysis["content"]), ("not (hidden)",) * 2)
+
+  def test_a_model_name_with_a_key_after_an_alias_is_hidden_as_a_whole(self):
+    pasted = "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
+    for alias in ("alias/", "a" * 600 + "/"):
+      reply = {"model": alias + pasted, "choices": [{"message": {"content": "ok"}}]}
+      with self.subTest(alias=alias), _stub_llm(payload=reply) as server:
+        result = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_MODEL": pasted}).chat(
+          messages=MESSAGES)
+
+        self.assertEqual((result["model"], result["requested_model"]), ("(hidden)", "(hidden)"))
+
+  def test_two_names_that_are_both_hidden_keep_their_values(self):
+    counts = {"remote-secret": 7, "(hidden)": 9, "other": 1}
+    reply = {"choices": [{"message": {"content": json.dumps(counts)}}], "metadata": counts}
+    with _stub_llm(payload=reply) as server:
+      result = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url}).chat(messages=MESSAGES)
+
+    for returned in (result["metadata"], json.loads(result["choices"][0]["message"]["content"])):
+      self.assertEqual(sorted(returned.values()), [1, 7, 9])
+      self.assertEqual((returned["(hidden)"], returned["other"]), (7, 1))
+
+  def test_json_text_stays_valid_json_however_it_quotes_the_credential(self):
+    escaped = "\\u0072emote-secret"  # as text, not yet decoded to the credential
+    for text in (
+      json.dumps({"note": escaped}), json.dumps([escaped, {"count": 1}]), json.dumps(escaped),
+      json.dumps({"inner": json.dumps({"deep": f"{escaped} remote-secret"})}),
+      '{"twice": "remote-secret", "twice": 1.50}',
+    ):
+      reply = {"choices": [{"message": {"content": "ok", "tool_calls": [{"function": {"arguments": text}}]}}]}
+      with self.subTest(text=text), _stub_llm(payload=reply) as server:
+        result = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url}).chat(messages=MESSAGES)
+
+        returned = result["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+        self.assertIs(type(json.loads(returned)), type(json.loads(text)))
+        self.assertNotIn("emote-secret", returned)
+
+  def test_a_credential_with_brackets_is_masked_in_plain_text(self):
+    for sent in ("ab12{}cd34", "ab12[1]cd34"):
+      reply = {"choices": [{"message": {"content": f"You sent {sent}."}}]}
+      with self.subTest(sent=sent), _stub_llm(payload=reply) as server:
+        result = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_API_KEY": sent}).chat(
+          messages=MESSAGES)
+
+        self.assertEqual(result["choices"][0]["message"]["content"], "You sent (hidden).")
+
+  def test_json_text_without_a_secret_is_returned_as_it_was_written(self):
+    text = '{ "price": 1.50,\n  "big": 1e999, "path": "a\\/b", "model": "3f2b8c1d-4e5a-4b6c-8d7e-9f0a1b2c3d4e" }'
+    with _stub_llm(payload={"choices": [{"message": {"content": text}}]}) as server:
+      result = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url}).chat(messages=MESSAGES)
+
+    self.assertEqual(result["choices"][0]["message"]["content"], text)
+
+  def _masked_text(self, text, credential):
+    """The content of a remote chat reply whose content is `text`, after a call with `credential`."""
+    with _stub_llm(payload={"choices": [{"message": {"content": text}}]}) as server:
+      result = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_API_KEY": credential}).chat(
+        messages=MESSAGES)
+    return result["choices"][0]["message"]["content"]
+
+  def test_json_text_with_the_credential_changes_only_where_the_credential_was(self):
+    for credential, text, expected in (
+      ("remote-secret", '{"note":"remote-secret", "big":1e999,"price":0.12345678901234567890123}',
+       '{"note":"(hidden)", "big":1e999,"price":0.12345678901234567890123}'),
+      ("remote-secret", '{"note":"remote-secret","note":7, "a":"\\/", "a":1.50}',
+       '{"note":"(hidden)","note":7, "a":"\\/", "a":1.50}'),
+      ("12345678", 'First {"a":12345678} then {"b":[12345678, "12345678"]}, 12345678',
+       'First {"a":12345678} then {"b":[12345678, "(hidden)"]}, (hidden)'),
+      ("12345678", json.dumps({"inner": '{"a": 12345678, "b": "12345678"}'}),
+       json.dumps({"inner": '{"a": 12345678, "b": "(hidden)"}'})),
+      ("remote-secret", '{"remote-secret": 1, "remote-secret": 2}', '{"(hidden)": 1, "(hidden)": 2}'),
+      ("1]remote-secret", "You sent [1]remote-secret", "You sent [(hidden)"),
+      ('12"remote-secret', '"12"remote-secret', '"(hidden)'),
+      ("remote-secret", r'{"cut": "{\"deep\": \"\\u0072emote-secret', r'{"cut": "{\"deep\": \"(hidden)'),
+    ):
+      with self.subTest(text=text):
+        self.assertEqual(self._masked_text(text, credential), expected)
+
+  def test_a_long_run_of_one_piece_of_json_is_masked_in_a_short_time(self):
+    for credential in ("remote-secret", r"remote\\\\/secret", "12345678"):
+      same_name = json.dumps(credential) + ": 1, "
+      for start, run, end in (("", "[", ""), ("", "\\", ""), ("", '{"a":', ""), ("", '["', ""), ("", "[]", ""),
+                              ("", '"model":"', ""), ("{", same_name, '"a": 1}')):
+        with self.subTest(credential=credential, run=run):
+          started = time.monotonic()
+          shown = self._masked_text(start + run * 100_000 + end + credential, credential)
+
+          self.assertNotIn(credential, shown)
+          self.assertLess(time.monotonic() - started, 10)
+
+  def test_random_json_replies_lose_the_credential_and_nothing_else(self):
+    rng = random.Random(692)
+    pieces = ["web ", "\\", '"', "/", "\n", "\u00e9", "\U0001f600", "{", "]", ", ", "1.50", "C:\\dir"]
+    numbers = ["1e999", "-0.0", "1.50", "0.12345678901234567890123", "12345678901234567890", "1E+2", "true", "null"]
+
+    def spelled(text):
+      """`text` as a JSON string, with some characters escaped that need no escape."""
+      return '"' + "".join(
+        f"\\u{ord(char):04x}" if ord(char) < 0x10000 and rng.random() < 0.2 else
+        "\\/" if char == "/" and rng.random() < 0.5 else json.dumps(char, ensure_ascii=rng.random() < 0.5)[1:-1]
+        for char in text) + '"'
+
+    def random_text(credential):
+      """A random text, and the same text with the credential hidden."""
+      parts = [credential if rng.random() < 0.2 else rng.choice(pieces) for _ in range(rng.randrange(5))]
+      return "".join(parts), "".join("(hidden)" if part is credential else part for part in parts)
+
+    def random_value(credential, depth):
+      """The source of a random JSON value, and the source expected after the call."""
+      kind = rng.randrange(6 if depth else 3)
+      if kind == 0:
+        return (rng.choice([*numbers, credential] if credential.isdigit() else numbers),) * 2
+      if kind < 3:
+        text, hidden = random_text(credential)
+        source = spelled(text)
+        return source, source if text == hidden else json.dumps(hidden)
+      if kind == 3:  # JSON inside a string
+        inner, hidden = random_value(credential, depth - 1)
+        while inner[0] not in "{[":  # a text that is only a number is plain text
+          inner, hidden = random_value(credential, depth)
+        source = spelled(inner)
+        return source, source if inner == hidden else json.dumps(hidden)
+      gap = rng.choice(["", " ", "\n  "])
+      items = [random_value(credential, depth - 1) for _ in range(rng.randrange(1, 4))]
+      if kind == 4:
+        return tuple("[" + f",{gap}".join(side) + "]" for side in zip(*items))
+      names = [spelled(rng.choice(["a", "b", "\u00e9/"])) for _ in items]  # a name can repeat
+      members = [tuple(f"{name}:{gap}{side}" for side in item) for name, item in zip(names, items)]
+      if rng.random() < 0.3:
+        members.append((f"{spelled(credential)}: 1.50", '"(hidden)": 1.50'))
+      return tuple("{" + f"{gap},".join(side) + "}" for side in zip(*members))
+
+    changed = 0
+    for _ in range(40):
+      digits = rng.random() < 0.3
+      alphabet = "0123456789" if digits else 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789-_+/="\\'
+      credential = rng.choice("123456789") + "".join(rng.choices(alphabet, k=20)) + "7"
+      pairs = [pair for pair in (random_value(credential, 4) for _ in range(100)) if pair[0][0] in "{["]
+      reply = {"choices": [{"message": {"content": "ok"}}], "metadata": [source for source, _ in pairs]}
+      with _stub_llm(payload=reply) as server:
+        result = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_API_KEY": credential}).chat(
+          messages=MESSAGES)
+      for (source, expected), shown in zip(pairs, result["metadata"], strict=True):
+        with self.subTest(source=source):
+          self.assertEqual(shown, expected)
+          json.loads(shown)
+          if not digits:
+            self.assertNotIn(credential, shown)
+        changed += shown != source
+    self.assertGreater(changed, 200)
+
+  def test_a_key_like_model_named_in_json_inside_a_text_is_hidden(self):
+    pasted = "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
+    inner = json.dumps({"model": pasted, "count": 1})
+    for text in (inner, json.dumps({"inner": inner}), f"Report: {inner}, by {pasted}", inner[:-12],
+                 rf'{{"Model_Name" : "vendor\/{pasted}"}}'):
+      with self.subTest(text=text):
+        shown = self._masked_text(text, "remote-secret")
+
+        self.assertNotIn(pasted, shown)
+        self.assertIn("(hidden)", shown)
+
+  def test_a_product_name_in_reply_text_stays_and_a_prefixed_key_is_hidden(self):
+    for name, expected in (
+      *((product, product) for product in (
+        "ProLiantDL380Gen10Plus", "WS-C2960X-48FPD-L", "RT-AX88U", "FortiGate-100F", "PN4Z8K2M7Q1X9B3V5T6R")),
+      ("gsk_Ab12Cd34Ef56Gh78Ij90Kl12", "(hidden)"), ("sk-Ab12Cd34Ef56", "(hidden)"),
+      ("glpat-AbCdEf-GhIjKl_Mn", "(hidden)"), ("ghp_Ab12Cd34Ef56Gh78Ij90", "(hidden)"),
+    ):
+      text = f'{json.dumps({"model": name})} and {name}'
+      reply = {"metadata": {"model": name}, "choices": [{"message": {"content": text}}]}
+      with self.subTest(name=name), _stub_llm(payload=reply) as server:
+        result = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url}).chat(messages=MESSAGES)
+
+        self.assertEqual(
+          (result["metadata"]["model"], result["choices"][0]["message"]["content"]),
+          (expected, f'{json.dumps({"model": expected})} and {expected}'))
+
+  def test_a_request_field_or_address_with_a_secret_is_not_shown_by_a_scan_analysis(self):
+    pasted = "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
+    for model in (None, "other-model"):
+      for secret in ("remote-secret", pasted):
+        with self.subTest(model=model, secret=secret), _stub_llm() as server:
+          plugin = _make_plugin({
+            **REMOTE_CARD, "REMOTE_LLM_API_URL": f"{server.url}/{secret}", "REMOTE_LLM_MODEL": pasted})
+          result = plugin.analyze_scan(
+            scan_results={"open_ports": [80]}, scan_type=secret, focus_areas=[secret, "web"], model=model)
+          refused = [plugin.analyze_scan(scan_results={}, analysis_type=secret),
+                     plugin.chat(messages=[{"role": secret, "content": "x"}])]
+
+          self.assertEqual(result["focus_areas"], ["(hidden)", "web"])
+          self.assertEqual((result["scan_type"], result["scan_summary"]["scan_type"]), ("(hidden)",) * 2)
+          self.assertNotIn(secret, json.dumps([result, refused, plugin.logs, server.seen[0]["body"]["messages"]]))
+
+  def test_a_failed_local_call_names_the_requested_model(self):
+    for model, shown in (("gsk_Ab12Cd34Ef56Gh78Ij90Kl12", "(hidden)"), ("local-model", "local-model")):
+      with self.subTest(model=model), _stub_llm(status=503) as server:
+        result = _make_plugin(inference_env=server.env).chat(messages=MESSAGES, model=model)
+
+        self.assertEqual((result["upstream_status"], result["result"].get("requested_model")), (503, shown))
+
+  def test_a_credential_in_every_field_is_shown_nowhere(self):
+    secret = "gsk_Ab12Cd34Ef56Gh78Ij90Kl12"
+    text = json.dumps({"summary": f"for {secret}", secret: [secret, 1]})
+    chat_reply = {
+      "id": secret, "object": secret, "created": 5, "model": secret, "system_fingerprint": secret, secret: secret,
+      "choices": [{"index": 0, "finish_reason": secret, "message": {
+        "role": secret, "content": text, "tool_calls": [{"id": secret, "function": {"name": secret, "arguments": text}}],
+      }}], "usage": {"total_tokens": 3, "by_model": {secret: 3}}, "metadata": [secret, [secret], None, True],
+    }
+    inference_reply = {"REQUEST_ID": secret, "MODEL_NAME": secret, "TEXT_RESPONSE": text, "finish_reason": secret,
+                       "usage": {secret: 3}, "status": secret, "version": secret}
+    error = {"error": {"message": secret, "code": secret}, "detail": secret, "status": secret}
+    for remote in (True, False):
+      for status, payload in ((200, chat_reply), (200, inference_reply), (200, error), (401, error), (503, error)):
+        with self.subTest(remote=remote, status=status, payload=list(payload)), _stub_llm(status, payload) as server:
+          card = {**REMOTE_CARD, "REMOTE_LLM_API_URL": f"{server.url}/{secret}", "REMOTE_LLM_API_KEY": secret}
+          plugin = _make_plugin(card if remote else {}, inference_env=server.env, os_environ={"LLM_API_TOKEN": secret})
+          result = plugin.chat(messages=MESSAGES, model=secret)
+          analysis = plugin.analyze_scan(scan_results={"open_ports": [80]}, model=secret, focus_areas=[secret, "web"])
+          refused = [plugin.chat(messages=[{"role": secret, "content": "x"}]),
+                     plugin.analyze_scan(scan_results={}, analysis_type=secret)]
+          shown = [result, analysis, refused, plugin.health(), plugin.status(), plugin.logs]
+
+          self.assertEqual(server.seen[0]["headers"]["Authorization"], f"Bearer {secret}")
+          self.assertNotIn(secret, json.dumps(shown))
+          self.assertEqual("error" in result, payload is error)
+          if payload is not error:
+            for content in (result["choices"][0]["message"]["content"], analysis["content"]):
+              self.assertEqual(json.loads(content), {"summary": "for (hidden)", "(hidden)": ["(hidden)", 1]})
+            self.assertEqual(analysis["focus_areas"], ["(hidden)", "web"])
+
+  def test_a_key_written_with_json_escapes_is_returned_without_it(self):
+    credential, model = "Zy98/Xw76+Vu54", "vendor/Ab12Cd34Ef56Gh78/Ij90+Kl12Mn34Op56Qr78"
+
+    def escaped(text):
+      return text.replace("/", "\\/").replace("+", "\\u002B").replace("Z", "\\u005a")
+
+    # The content of a structured report is JSON itself, and the report writer decodes it once more.
+    report = json.dumps(f'{{"summary": "{escaped(credential)} {escaped(model)}", "kept": "a\\/b"}}')
+    raw = (
+      f'{{"choices": [{{"message": {{"content": {report}}}}}], '
+      f'"metadata": {{"{escaped(credential)}": "{escaped(model)}"}}}}'
+    )
+    with _stub_llm(raw=raw.encode("utf-8")) as server:
+      result = _make_plugin({
+        **REMOTE_CARD, "REMOTE_LLM_API_URL": server.url, "REMOTE_LLM_API_KEY": credential, "REMOTE_LLM_MODEL": model,
+      }).chat(messages=MESSAGES)
+
+    self.assertEqual(result["metadata"], {"(hidden)": "(hidden)"})
+    self.assertEqual(
+      json.loads(result["choices"][0]["message"]["content"]), {"summary": "(hidden) (hidden)", "kept": "a/b"})
+
+  def test_a_model_that_is_not_text_counts_as_not_named(self):
+    choice = {"message": {"content": "analysis"}}
+    for value in (123, 1.5, True, ["a"], {"id": "a"}, None, ""):
+      for extra, remote_model in (({}, REMOTE_CARD["REMOTE_LLM_MODEL"]), ({"MODEL_NAME": "named"}, "named")):
+        for body in ({"choices": [choice]}, {"TEXT_RESPONSE": "analysis"}):
+          for local in (True, False):
+            with self.subTest(value=value, extra=extra, body=body, local=local), \
+                 _stub_llm(payload={"model": value, **extra, **body}) as server:
+              card = {} if local else {**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url}
+              result = _make_plugin(card, inference_env=server.env).chat(messages=MESSAGES)
+
+              self.assertEqual(result["model"], extra.get("MODEL_NAME") if local else remote_model)
+
+  def test_a_valid_reply_with_choices_keeps_every_field(self):
+    reply = {
+      "id": "r-1", "object": "chat.completion", "created": 5, "model": "vendor/model-7b-2025-01-01",
+      "MODEL_NAME": "model-7b.Q4_K_M.gguf", "system_fingerprint": "fp_0123456789abcdef0123456789",
+      "choices": [{"index": 0, "message": {"role": "assistant", "content": "model Ab12Cd34Ef56Gh78Ij90Kl12"}}],
+      "usage": {"total_tokens": 3, "details": [None, 1.5, True]}, "metadata": {"model": None, "model_count": 2},
+    }
+    for local in (True, False):
+      with self.subTest(local=local), _stub_llm(payload=reply) as server:
+        card = {} if local else {**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url}
+        result = _make_plugin(card, inference_env=server.env).chat(messages=MESSAGES)
+
+        self.assertEqual({key: result[key] for key in reply}, reply)
+
+  def test_key_formats_with_separators_are_not_shown(self):
+    for pasted in (
+      "3f2b8c1d-4e5a-4b6c-8d7e-9f0a1b2c3d4e", "ms-3F2B8C1D-4E5A-4B6C-8D7E-9F0A1B2C3D4E",
+      "Ab1xQ_9Zr4TmK7wLp2V-cN8sYd3HfG6jB_e5u", "sk-ab12-cd34-ef56", "0f9a8b7c6d5e4f3a2b1c0d9e.Ab12Cd34",
+      "sk-Ab12Cd34Ef56", "sk-abcdefghijkl", "vendor/sk-proj-Ab12_Cd34", "sk-ant-api03-Ab12-Cd34",
+      "vendor/hf_AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEf", "key:AIzaSyAbCd-EfGhIjKl_MnOpQrSt-UvWxYzAbCd",
+      "glpat-AbCdEf-GhIjKl_Mn",
+    ):
+      with self.subTest(pasted=pasted):
+        self.assertEqual(agent_api._without_secrets(pasted, None, pasted), "(hidden)")
+    for named in ("hf_tiny-llm-7b", "org/AIza-7b-chat", "glpat-llm-7b-chat", "hf.co/org/Model-7B-GGUF"):
+      with self.subTest(named=named):
+        self.assertEqual(agent_api._without_secrets(named, None, named), named)
+
+  def test_a_reply_shows_a_short_sk_model_name_and_hides_a_key(self):
+    for named, expected in (("sk-model-7b", "sk-model-7b"), ("sk-Ab12Cd34Ef56", "(hidden)")):
+      payload = {"model": named, "MODEL_NAME": named, "choices": [{"message": {"content": "analysis"}}]}
+      for local in (True, False):
+        with self.subTest(named=named, local=local), _stub_llm(payload=payload) as server:
+          card = {} if local else {**REMOTE_CARD, "REMOTE_LLM_API_URL": server.url}
+          plugin = _make_plugin(card, inference_env=server.env)
+          result = plugin.chat(messages=MESSAGES)
+
+          self.assertEqual((result["model"], result["MODEL_NAME"]), (expected, expected))
+          if local:
+            self.assertEqual(plugin.status()["config"]["model"], expected)
+          if expected != named:
+            self.assertNotIn(named, str(result) + str(plugin.health()) + str(plugin.status()) + str(plugin.logs))
+
   def test_a_real_model_name_is_shown_and_sent_with_or_without_a_key(self):
     for model in (
       "gpt-4o-mini-2024-07-18", "meta-llama/Llama-3.1-405B-Instruct-Turbo", "vendor.model-v2:20250101",
       "accounts/vendor/models/llama-v3p1-70b-instruct", "eu.vendor.model-3-5-sonnet-20241022-v2:0",
       "ft:gpt-4o-mini-2024-07-18:org-name:run:9AbCdEfG", "internationalization-model",
+      "vendor/Meta-Llama-3.1-70B-Instruct-AWQ-INT4", "Llama-4-Maverick-17B-128E-Instruct-FP8",
+      "org/Nous-Hermes-2-Mixtral-8x7B-DPO.Q4_K_M.gguf", "MiniCPM-Llama3-V-2_5-int4",
     ):
       for key in ("", "remote-secret"):
         with self.subTest(model=model, key=key), _stub_llm(status=404) as server:
@@ -1065,6 +1594,11 @@ class LlmCallTests(unittest.TestCase):
       ("gzip", "gzip", gzip.compress(plain)),
       ("x-gzip", "x-gzip", gzip.compress(plain)),
       ("two gzip members", "gzip", gzip.compress(plain[:1000]) + gzip.compress(plain[1000:])),
+      # members that end where one bounded read of the decoded reply ends
+      ("gzip members of the read size", "gzip",
+       b"".join(gzip.compress(plain[at:at + 65536]) for at in range(0, len(plain), 65536))),
+      ("gzip members with an empty one", "gzip",
+       gzip.compress(plain[:131072]) + gzip.compress(b"") + gzip.compress(plain[131072:])),
       ("zlib deflate", "deflate", zlib.compress(plain)),
       ("raw deflate", "deflate", raw_deflate.compress(plain) + raw_deflate.flush()),
     ]
