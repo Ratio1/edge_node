@@ -319,5 +319,129 @@ class TestASystemStopWaitsForItsNodesBeforeTheArchive(unittest.TestCase):
     self.assertEqual((owner.job["job_status"], set(owner.live)), ("STOPPED", {"job-1:node-a", "job-1:node-b"}))
 
 
+class TestAContinuousPassThatLacksAReport(unittest.TestCase):
+  """The engagement is in force, so the job goes on; only the pass is cut short."""
+
+  def monitor(self, *, unreadable=("report-node-b",)):
+    owner = StoppedOwner(continuous=True)
+    owner.reads_fail, owner.current_allowed = set(unreadable), False  # no analysis: a whole pass ends on its tick
+    for node in PORTS:
+      owner.r1fs.values[f"report-{node}"].pop("engagement_halt")
+      owner.save(node)
+    return owner
+
+  def stored_pass(self, owner, ref):
+    return owner.r1fs.values[ref["report_cid"]]
+
+  def collect(self, owner, *, until=400):
+    for now in (100, 200, 339):
+      owner.tick(now)
+      self.assertEqual((owner.job["pass_reports"], owner.job.get("next_pass_at")), ([], None))
+    owner.tick(until)
+
+  def assert_next_pass_runs(self, owner):
+    self.assertEqual((owner.job["job_status"], owner.job["job_pass"]), ("RUNNING", 1))
+    self.assertNotIn("stop_info", owner.job)
+    self.assertNotIn("collecting", owner.job)
+    owner.tick(owner.job["next_pass_at"])
+    self.assertEqual((owner.job["job_status"], owner.job["job_pass"]), ("RUNNING", 2))
+
+  def test_a_report_that_reads_during_the_wait_is_in_the_pass(self):
+    owner = self.monitor()
+    owner.tick(100)
+    owner.reads_fail = set()
+    owner.tick(140)
+    [ref] = owner.job["pass_reports"]
+    self.assertEqual(set(self.stored_pass(owner, ref)["worker_reports"]), set(PORTS))
+    self.assertNotIn("aborted", self.stored_pass(owner, ref))
+
+  def test_a_report_that_stays_unreadable_cuts_the_pass_short_and_the_next_pass_runs(self):
+    owner = self.monitor()
+    owner.current_allowed = True
+    self.collect(owner)
+    [ref] = owner.job["pass_reports"]
+    report = self.stored_pass(owner, ref)
+    self.assertEqual((report["aborted"], set(report["worker_reports"])), (True, {"node-a"}))
+    self.assertIn("node-b", report["abort_reason"])
+    [event] = [event for event in owner.job["timeline"] if event["type"] == "pass_aborted"]
+    self.assertEqual(event["meta"]["missing_reports"], [{"node": "node-b", "report_cid": "report-node-b"}])
+    self.assertEqual((owner.executor.submissions, owner.provider_calls), ([], []))
+    self.assert_next_pass_runs(owner)
+
+  def test_a_node_only_marked_finished_cuts_the_pass_short_without_a_wait(self):
+    owner = self.monitor(unreadable=())
+    owner.job["workers"]["node-b"] = {"finished": True}
+    owner.tick(100)
+    [ref] = owner.job["pass_reports"]
+    self.assertIn("node-b", self.stored_pass(owner, ref)["abort_reason"])
+    self.assert_next_pass_runs(owner)
+
+  def test_a_pass_with_no_readable_report_is_skipped_and_the_next_pass_runs(self):
+    owner = self.monitor(unreadable=("report-node-a", "report-node-b"))
+    self.collect(owner)
+    self.assertEqual(owner.job["pass_reports"], [])
+    self.assertEqual([event["type"] for event in owner.job["timeline"]].count("pass_aborted"), 1)
+    self.assert_next_pass_runs(owner)
+
+  def test_a_stop_after_a_skipped_pass_never_starts_another(self):
+    owner = self.monitor(unreadable=("report-node-a", "report-node-b"))
+    self.collect(owner)
+    due = owner.job["next_pass_at"]
+    owner.scan_jobs = {}
+    owner.stop(now=due - 1)
+    for now in (due, due + 400):
+      owner.tick(now)
+    self.assertEqual((owner.job["job_status"], owner.job["job_pass"]), ("STOPPED", 1))
+    self.assertEqual({entry["report_cid"] for entry in owner.job["stop_info"]["missing_reports"]},
+                     {"report-node-a", "report-node-b"})
+
+  def test_a_soft_stop_during_the_wait_ends_the_job_with_the_node_named_and_not_complete(self):
+    owner = self.monitor()
+    owner.tick(100)
+    control.stop_monitoring(owner, "job-1", "SOFT")
+    writes = owner.job["job_revision"]
+    owner.tick(101)  # the retry interval holds
+    self.assertEqual(owner.job["job_revision"], writes)
+    owner.tick(400)
+    self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"], owner.job["stop_info"]["progress"]),
+                     ("STOPPED", "soft_stop", None))
+    self.assertEqual(owner.job["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": "report-node-b"}])
+    self.assertEqual(owner.archive["stop_info"], owner.job["stop_info"])
+    self.assertNotIn("completed:1", [intent["key"] for intent in owner.job.get("anchor_intents") or []])
+
+  def test_a_hard_stop_during_the_wait_stays_stopped(self):
+    owner = self.monitor()
+    owner.tick(100)
+    owner.stop(now=110)
+    for now in (120, 160, 359):
+      owner.tick(now)
+      self.assertEqual((owner.job["job_status"], owner.job.get("job_cid")), ("STOPPED", None))
+    owner.tick(400)
+    self.assertEqual(owner.archive["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": "report-node-b"}])
+
+  def test_a_job_stopped_in_a_later_pass_still_names_the_report_an_earlier_pass_lacks(self):
+    owner = self.monitor()
+    self.collect(owner)
+    owner.tick(owner.job["next_pass_at"])
+    owner.scan_jobs = {"job-1": {"w": SimpleNamespace(state={"done": False}, stop=lambda: None)}}
+    owner.stop(now=1000)
+    owner.reads_fail = set()
+    for node in PORTS:
+      owner.save(node)
+    owner.tick(1010)
+    self.assertEqual(len(owner.archive["passes"]), 2)
+    self.assertEqual(owner.archive["stop_info"]["missing_reports"], [{"node": "node-b", "report_cid": "report-node-b"}])
+
+  def test_a_launcher_that_exits_after_the_pass_is_stored_still_goes_on(self):
+    owner = self.monitor()
+    with patch.object(finalization, "_finish_pass"):
+      self.collect(owner)
+    self.assertEqual(owner.job["job_status"], "FINALIZING")
+    owner._collected_reports = {}
+    owner.tick(410)
+    self.assertEqual(len(owner.job["pass_reports"]), 1)
+    self.assert_next_pass_runs(owner)
+
+
 if __name__ == "__main__":
   unittest.main()
