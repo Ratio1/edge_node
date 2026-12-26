@@ -209,6 +209,15 @@ def _delete_checkpoints(owner, job_id):
     owner.P(f"Could not delete checkpoints of job {job_id}: {exc}", color='y')
 
 
+# The report lists of a `stop_info`, and of the meta of a `pass_aborted` event.
+_REPORT_LISTS = ("partial_reports", "missing_reports")
+
+
+def _report_entries(holder, key):
+  entries = holder.get(key) if isinstance(holder, dict) else None
+  return [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+
+
 def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledger=None):
   """
   Stop a running job, mark it stopped, then delegate to purge_job
@@ -253,7 +262,11 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
         worker_entry["canceled"] = True
         worker_entry["cancel_requested"] = True
         worker_entry["error_class"] = MODEL_TEST_ERROR_CANCELED_BY_USER
+    previous = job_specs.get("stop_info")
     job_specs["stop_info"] = build_stop_info(owner, job_specs, "operator", "user")
+    for key in _REPORT_LISTS:  # a second stop keeps them: the purge below may find those CIDs nowhere else
+      if kept := _report_entries(previous, key):
+        job_specs["stop_info"][key] = kept + [e for e in _report_entries(job_specs["stop_info"], key) if e not in kept]
     stopping = job_specs.get("job_status") not in (JOB_STATUS_STOPPED, JOB_STATUS_FINALIZED)
     set_job_status(job_specs, JOB_STATUS_STOPPED)
     if stopping:  # PURGE-1: a transition to STOPPED is owed a HARD anchor; the purge below writes it before deleting the job
@@ -347,11 +360,13 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
     # Its secret refs are R1FS payloads too; skipping them would orphan them.
     unreadable.append(("job_config", job_specs.get("job_config_cid")))
   job_cid = job_specs.get("job_cid")
+  records = [job_specs]  # the job record and its archive: both can name reports in `stop_info` and the timeline
   if job_cid:
     _track(job_cid, "job_specs.job_cid")
     try:
       archive = artifacts.get_json(job_cid)
       if isinstance(archive, dict):
+        records.append(archive)
         owner.P(f"[PURGE] Archive fetched OK, {len(archive.get('passes', []))} passes")
         for pi, pass_data in enumerate(archive.get("passes", [])):
           _track(pass_data.get("aggregated_report_cid"), f"archive.passes[{pi}].aggregated_report_cid")
@@ -375,9 +390,13 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
     if str(key).startswith(f"{job_id}:") and isinstance(row, dict):
       _track(row.get("report_cid"), f"live[{key}].report_cid")
       evidence_cids.update(_graybox_evidence_cids(artifacts, row.get("report_cid"), unreadable_reports))
-  for partial in (job_specs.get("stop_info") or {}).get("partial_reports") or []:  # RM-362: the archive cleared the rows
-    _track(partial.get("report_cid"), "stop_info.partial_reports")
-    evidence_cids.update(_graybox_evidence_cids(artifacts, partial.get("report_cid"), unreadable_reports))
+  # RM-362: the archive cleared the rows, and a pass or a job can end without a report that only these lists name.
+  holders = [record.get("stop_info") for record in records] + [
+    event.get("meta") for record in records for event in record.get("timeline") or []
+    if isinstance(event, dict) and event.get("type") == "pass_aborted"]
+  for named in [entry for holder in holders for key in _REPORT_LISTS for entry in _report_entries(holder, key)]:
+    _track(named.get("report_cid"), "stop_info or pass_aborted report list")
+    evidence_cids.update(_graybox_evidence_cids(artifacts, named.get("report_cid"), unreadable_reports))
   # An archived job keeps its pass report pinned for the completed anchor; the archive stub names it only here.
   for intent in job_specs.get("anchor_intents") or []:
     if isinstance(intent, dict):
