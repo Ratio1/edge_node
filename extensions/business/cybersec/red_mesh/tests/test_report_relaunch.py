@@ -1,0 +1,230 @@
+"""A node that finished a pass never scans it again by itself, however late the launcher uses its result.
+
+Every node runs the plugin's own loop (`process`), its launch decision included; only the scan thread, the clock and the
+stores are fake."""
+from contextlib import ExitStack
+import unittest
+from unittest.mock import MagicMock, patch
+
+from .test_operator_stop_report import PORTS, plugin_class
+from .test_report_stop_and_retry import A, B, PLUGIN, Scan, new_node
+
+C = "node-c"
+START = 1000
+
+
+class Nodes:
+  """The launcher `node-a` and the other nodes of one job. `scan_seconds` is how long each launch of a node scans; the
+  last value repeats."""
+
+  def __init__(self, test, *others, continuous=True, scan_seconds=None):
+    self.now, self.launches, self.scan_seconds = START, [], scan_seconds or {}
+    launcher = new_node(A, continuous=continuous)
+    self.nodes = {A: launcher}
+    for number, name in enumerate(others):
+      port = 444 + number
+      launcher.r1fs.values.setdefault(f"report-{name}", {**launcher.report, "start_port": port, "end_port": port,
+                                                         "open_ports": [port]})
+      launcher.job["workers"][name] = {"finished": False, "start_port": port, "end_port": port}
+    for name in set(PORTS) - {A, *others}:
+      del launcher.job["workers"][name]
+    for worker in launcher.job["workers"].values():
+      worker["assignment_revision"] = 1
+    for name in others:
+      self.nodes[name] = new_node(name, launcher)
+    for node in self.nodes.values():
+      node.scan_jobs, node.cfg_check_jobs_each = {}, 15
+    stack = ExitStack()
+    test.addCleanup(stack.close)
+    nothing = lambda *args, **kwargs: None
+    for name in ("_discard_drained_manual_analysis", "_maybe_retire_tenant_integration_records", "_maybe_publish_node_ip",
+                 "_publish_live_progress", "_maybe_anchor_agreements", "_maybe_cleanup_checkpoints",
+                 "_execution_denial_reason"):  # None: the next pass is allowed
+      stack.enter_context(patch.object(plugin_class(), name, nothing))
+    for name in ("scan_event_sweep", "signed_sweep", "anchor_sender_tick", "release_deleted_files"):
+      stack.enter_context(patch(f"{PLUGIN}.{name}", nothing))
+    stack.enter_context(patch(f"{PLUGIN}.get_worker_checkpoint_config", lambda owner: {"ENABLED": False}))
+    stack.enter_context(patch(f"{PLUGIN}.launch_local_jobs", self.launch))
+
+  def launch(self, owner, *, job_id, start_port, **kwargs):
+    name = owner.ee_addr
+    seconds = self.scan_seconds.get(name, [60])
+    scan = Scan(start_port, owner.report)
+    scan.ends_at = self.now + seconds[min(self.count(name), len(seconds) - 1)]
+    self.launches.append((name, self.job["job_pass"], self.job["workers"][name]["assignment_revision"]))
+    return {"w": scan}
+
+  def count(self, name):
+    return sum(launch[0] == name for launch in self.launches)
+
+  def restart(self, name):
+    """The process of the node starts again: only what the stores hold is left."""
+    down = self.nodes[name].r1fs.down
+    self.nodes[name] = new_node(name, self.nodes[A])
+    self.nodes[name].scan_jobs, self.nodes[name].cfg_check_jobs_each = {}, 15
+    self.nodes[name].r1fs.down = down
+
+  def down(self, *names, down=True):
+    for name in names:
+      self.nodes[name].r1fs.down = down
+
+  def tick(self, now, *names):
+    self.now = now
+    for name in names or [*list(self.nodes)[1:], A]:
+      node = self.nodes[name]
+      node.now = now
+      for scans in node.scan_jobs.values():
+        scans["w"].done = now >= scans["w"].ends_at
+        node.live[f"job-1:{name}"]["last_seen_at"] = now  # `_publish_live_progress`
+      node.process()
+      for upload in list(node._report_uploads.values()):
+        if upload["thread"]:
+          upload["thread"].join(10)
+
+  def run(self, stop, *names, step=5):
+    for now in range(self.now + step, stop + 1, step):
+      self.tick(now, *names)
+
+  @property
+  def job(self):
+    return self.nodes[A].job
+
+  def row(self, name):
+    return self.nodes[A].live.get(f"job-1:{name}")
+
+  def events(self, kind):
+    return [event for event in self.job["timeline"] if event["type"] == kind]
+
+
+class TestAFinishedPassIsNotScannedAgain(unittest.TestCase):
+
+  def assert_stopped_once(self, nodes, *missing):
+    self.assertEqual(nodes.job["job_status"], "STOPPED")
+    archive = nodes.nodes[A].archive
+    self.assertEqual((archive["stop_info"]["reason"], archive["stop_info"]["missing_reports"]),
+                     ("worker_error", [{"node": node, "report_cid": None} for node in missing]))
+    [report] = archive["passes"]
+    self.assertEqual((set(report["worker_reports"]), report["aborted"]), (set(nodes.nodes) - set(missing), True))
+    self.assertEqual(len(nodes.nodes[A].archives), 1)
+
+  def test_a_withheld_error_does_not_start_the_pass_again(self):
+    for names in ((A, B), (A, B, C)):
+      with self.subTest(nodes=len(names)):
+        failing = names[-2:]
+        nodes = Nodes(self, *names[1:], scan_seconds={names[-1]: [210, 60]})  # 150 s after the other one
+        nodes.down(*failing)
+        nodes.run(START + 6 * 3600, step=15)
+        self.assertEqual(sorted(nodes.launches), [(name, 1, 1) for name in names])
+        if names[0] in failing:
+          info = nodes.job["stop_info"]
+          self.assertEqual((nodes.job["job_status"], info["reason"], nodes.job["pass_reports"]),
+                           ("STOPPED", "worker_error", []))
+          self.assertEqual([entry["node"] for entry in info["missing_reports"]], [A, B])
+        else:
+          self.assert_stopped_once(nodes, *failing)
+
+  def test_the_other_report_is_kept_when_its_upload_succeeds_after_the_error(self):
+    nodes = Nodes(self, B, C, scan_seconds={C: [210, 60]})
+    nodes.down(B, C)
+    nodes.run(START + 400)
+    self.assertEqual((nodes.row(B)["error_class"], nodes.job["job_status"]), ("report_storage_failed", "RUNNING"))
+    nodes.down(B, C, down=False)
+    nodes.run(START + 1200)
+    self.assertEqual(len(nodes.launches), 3)
+    self.assert_stopped_once(nodes, B)
+
+  def test_a_pass_whose_late_uploads_succeed_ends_once_and_the_next_one_starts(self):
+    nodes = Nodes(self, B, C, scan_seconds={C: [210, 60]})
+    nodes.down(B, C)
+    nodes.run(START + 300)
+    nodes.down(B, C, down=False)
+    nodes.run(START + 460)
+    self.assertEqual((nodes.job["job_status"], len(nodes.events("pass_completed"))), ("RUNNING", 1))
+    self.assertEqual(nodes.job["job_pass"], 2)
+    self.assertEqual(sorted(nodes.launches), [(name, nr, 1) for name in (A, B, C) for nr in (1, 2)])
+
+  def test_a_report_the_launcher_has_not_used_yet_does_not_start_the_pass_again(self):
+    nodes = Nodes(self, B)
+    nodes.run(START + 60)
+    nodes.run(START + 400, B)  # the launcher is away
+    self.assertIsNotNone(nodes.row(B)["report_cid"])
+    self.assertEqual(nodes.count(B), 1)
+
+  def test_a_failed_launch_is_not_tried_again_while_its_error_is_withheld(self):
+    nodes = Nodes(self, B, C)
+    nodes.down(B)
+    launch = nodes.launch
+    refused = MagicMock(side_effect=RuntimeError("no thread"))
+    with patch(f"{PLUGIN}.launch_local_jobs",
+               lambda owner, **kwargs: (refused if owner.ee_addr == C else launch)(owner, **kwargs)):
+      nodes.run(START + 100, B, A)
+      nodes.run(START + 200)  # node-c starts late: node-b already retries its upload
+      self.assertEqual((nodes.job["job_status"], refused.call_count), ("RUNNING", 1))
+      nodes.run(START + 1200)
+    self.assertEqual((refused.call_count, nodes.count(B)), (1, 1))
+    self.assert_stopped_once(nodes, B, C)
+
+  def test_a_single_pass_job_is_scanned_once(self):
+    nodes = Nodes(self, B, C, continuous=False, scan_seconds={C: [210, 60]})
+    nodes.down(B, C)
+    nodes.run(START + 400)
+    nodes.restart(B)
+    nodes.run(START + 3600)
+    self.assertEqual(len(nodes.launches), 3)
+    self.assert_stopped_once(nodes, B, C)
+
+  def test_a_node_that_restarts_after_it_finished_does_not_start_the_pass_again(self):
+    # with its error withheld, with its upload in retry, and back after the launcher gave up on that upload
+    for case, gone, back in (("error", 400, 400), ("retry", 200, 200), ("past the bound", 100, 520)):
+      with self.subTest(case):
+        nodes = Nodes(self, B, C, scan_seconds={C: [210, 60]})
+        nodes.down(B, C)
+        nodes.run(START + gone)
+        nodes.run(START + back, A, C)
+        nodes.restart(B)
+        nodes.run(START + 3600)
+        self.assertEqual(len(nodes.launches), 3)
+        self.assert_stopped_once(nodes, B, C)
+
+  def test_a_close_that_fails_half_way_ends_the_job(self):
+    nodes = Nodes(self, B)
+    nodes.nodes[B]._redact_report = MagicMock(side_effect=ValueError("bad report"))
+    nodes.run(START + 200)
+    self.assertEqual(nodes.count(B), 1)
+    self.assert_stopped_once(nodes, B)
+
+
+class TestALaunchThatIsStillDue(unittest.TestCase):
+
+  def test_a_node_that_restarts_in_the_middle_of_a_pass_scans_it(self):
+    nodes = Nodes(self, B)
+    nodes.run(START + 30)
+    nodes.restart(B)
+    nodes.run(START + 110)
+    self.assertEqual(nodes.launches.count((B, 1, 1)), 2)
+    self.assertEqual(len(nodes.job["pass_reports"]), 1)
+
+  def test_a_higher_revision_of_the_launcher_starts_the_pass_again(self):
+    for restarted in (False, True):
+      with self.subTest(restarted=restarted):
+        nodes = Nodes(self, B)
+        nodes.run(START + 60)
+        nodes.run(START + 80, B)
+        nodes.nodes[A].live.pop(f"job-1:{B}")  # its row never reached the launcher
+        nodes.run(START + 150, A)
+        self.assertEqual(nodes.job["workers"][B]["assignment_revision"], 2)
+        if restarted:
+          nodes.restart(B)
+        nodes.run(START + 240)
+        self.assertEqual([launch for launch in nodes.launches if launch[0] == B], [(B, 1, 1), (B, 1, 2)])
+        self.assertEqual(len(nodes.job["pass_reports"]), 1)
+
+  def test_a_row_of_an_older_version_that_does_not_say_how_it_ended_does_not_block_the_pass(self):
+    nodes = Nodes(self, B)
+    nodes.nodes[A].publish(B)
+    nodes.run(START + 100)
+    self.assertEqual((nodes.count(B), len(nodes.job["pass_reports"])), (1, 1))
+
+
+if __name__ == "__main__":
+  unittest.main()

@@ -9,7 +9,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from extensions.business.cybersec.red_mesh.models import CStoreJobRunning
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
@@ -1083,6 +1083,27 @@ class TestAnEndSeenOnceIsKeptOnTheJobRecord(unittest.TestCase):
         owner = self.restarted(owner)
         self.tick(owner, 810)
         self.assertEqual((owner.job["job_status"], len(owner.job["pass_reports"])), ("STOPPED", reports))
+
+  def test_an_end_during_the_analysis_does_not_drop_a_pass_that_was_read_after_an_outage(self):
+    for discarded in (False, True):  # the end also refuses the running analysis, and its answer is dropped
+      with self.subTest(discarded=discarded):
+        owner = EngagementOwner(continuous=False)
+        service = SimpleNamespace(**vars(owner._execution_service()), engagement_stop_state=lambda *ref: {
+          "generation": 0, "stop_all_at": None, "ended": owner.reason})
+        owner._execution_service = lambda: service
+        read, owner._get_job_config = owner._get_job_config, MagicMock(side_effect=OSError("store down"))
+        for now in (100, 400, 410, 420):
+          owner.now = now
+          with self.assertRaises(OSError):
+            maybe_finalize_pass(owner)
+        self.assertEqual(owner.job["collecting"]["tries"], 3)
+        owner._get_job_config, owner.now = read, 430
+        maybe_finalize_pass(owner)
+        self.assertEqual(owner.job["job_status"], "ANALYZING")
+        owner.reason, owner.current_allowed, owner.now = "engagement_expired", not discarded, 440
+        owner.executor.run()
+        maybe_finalize_pass(owner)
+        self.assertEqual((owner.job["job_status"], len(owner.job["pass_reports"])), ("FINALIZED", 1))
 
   def test_a_restart_after_a_pass_without_a_report_was_stored_finishes_it(self):
     class Exit(Exception):

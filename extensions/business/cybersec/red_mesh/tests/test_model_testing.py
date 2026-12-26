@@ -2746,6 +2746,14 @@ class TestModelTestingPersistenceContracts(unittest.TestCase):
     self.assertEqual(worker.state["model_test_results"]["cases"][0]["status"], "evaluated")
     self.assertEqual(selected.scan_jobs, {})
 
+    # Its result is published, and the launcher has not used it yet: the test is not run again.
+    selected.model_test_jobs.clear()
+    selected.chainstore_hget.side_effect = lambda hkey, key: {
+      "instance:live": {"job-1:node-b": {"job_id": "job-1", "worker_addr": "node-b", "pass_nr": 1, "finished": True}},
+    }.get(hkey, {}).get(key)
+    PentesterApi01Plugin._maybe_launch_model_test_jobs(selected)
+    self.assertEqual(selected.model_test_jobs, {})
+
   def test_publish_model_test_progress_writes_case_metrics(self):
     mock_plugin_modules()
     from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin

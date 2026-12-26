@@ -154,6 +154,22 @@ def _matched_live_progress(job_id, worker_addr, pass_nr, assignment_revision, li
   return live, None
 
 
+def finished_row(job_specs, node, payload):
+  """The live row `payload` of this node when it says that the node finished this pass at this assignment revision, else
+  None. The row of a scan that names no report, no error and no upload in retry (an older node's) does not say how it
+  ended, and the launcher does not use it."""
+  job_id = job_specs.get("job_id")
+  entry = (job_specs.get("workers") or {}).get(node) or {}
+  row, _ = _matched_live_progress(
+    job_id, node, _safe_int(job_specs.get("job_pass", 1), 1), _safe_int(entry.get("assignment_revision", 1), 1),
+    {f"{job_id}:{node}": payload})
+  if row is None or not row.finished:
+    return None
+  told = (job_specs.get("job_type") == "model_test" or row.report_cid or row.error_class
+          or _safe_float(row.upload_pending_since) is not None)
+  return row if told else None
+
+
 def _job_repo(owner):
   getter = getattr(owner, "_get_job_state_repository", None)
   if callable(getter):
