@@ -195,6 +195,7 @@ def _render_native(default_route=None):
     method.__endpoint__ = True
     method.__http_method__ = endpoint_options[name]["method"]
     method.__require_token__ = endpoint_options[name].get("require_token", False)
+    method.__forward_accepted_status__ = endpoint_options[name].get("forward_accepted_status", False)
   instance._init_endpoints()
   template_dir = FRAMEWORK_ROOT / "business/base/uvicorn_templates"
   instance.render_args = dict(
