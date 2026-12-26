@@ -72,6 +72,9 @@ class StoppedOwner(EngagementOwner):
   def _write_job_record(self, key, value, **kwargs):
     return plugin_class()._write_job_record(self, key, value, **kwargs)
 
+  def _job_record_deleted(self, job_id):
+    return plugin_class()._job_record_deleted(self, job_id)
+
   def _build_job_archive(self, key, job_specs):
     self.archives.append(deepcopy(job_specs))
     return plugin_class()._build_job_archive(self, key, job_specs)
@@ -318,6 +321,142 @@ class TestOperatorStopKeepsThePartialReport(unittest.TestCase):
         self.assertEqual(control.purge_job(owner, "job-1")["status"], "success")
         self.assertIsNone(owner.job)
         self.assertEqual([cid for cid, value in owner.r1fs.values.items() if "pass_nr" in value], [])
+
+  def reports_in(self, *, later, stopped):
+    """Every report of the first or second pass is in; `stopped` when an operator stop cut the pass short."""
+    owner = self.second_pass() if later else StoppedOwner()
+    if stopped:
+      owner.stop()
+    for node in PORTS:
+      owner.publish(node, canceled=stopped, report_cid=f"report-{node}")
+    return owner
+
+  def on_pass_stored(self, owner, act):
+    """Another node acts right after the launcher saved the pass report, before the record names it."""
+    add, seen = owner.r1fs.add_json, []
+
+    def racing(payload, **kwargs):
+      cid = add(payload, **kwargs)
+      if not seen and "aggregated_report_cid" in payload:
+        seen.append(cid)
+        act()
+      return cid
+    owner.r1fs.add_json = racing
+    return seen
+
+  def assert_nothing_left(self, owner, before):
+    """The record is gone, nothing was archived and no file is in storage that was not there before the pass."""
+    self.assertEqual((owner.job, owner.archives), (None, []))
+    self.assertEqual(set(owner.r1fs.values) - before, set())
+
+  def test_a_purge_while_the_pass_is_stored_leaves_no_file(self):
+    for later, stopped, label in product((False, True), (False, True), DELETION_LABELS):
+      with self.subTest(later=later, stopped=stopped, label=label):
+        owner = self.reports_in(later=later, stopped=stopped)
+        owner.current_allowed = False
+        before = set(owner.r1fs.values)
+        answers = []
+        seen = self.on_pass_stored(owner, lambda: answers.append(owner.stop_and_delete(label)))
+        for now in (1010, 1400):
+          owner.tick(now)
+        self.assertEqual((len(seen), answers), (1, ["success"]))
+        self.assert_nothing_left(owner, before)
+
+  def test_a_failed_removal_after_a_purge_does_not_keep_the_other_file(self):
+    owner = self.reports_in(later=False, stopped=True)
+    before, delete, tried = set(owner.r1fs.values), owner.r1fs.delete_file, []
+
+    def purge():
+      owner.stop_and_delete(DELETION_LABELS[0])
+      owner.r1fs.delete_file = lambda cid, **kwargs: tried.append(cid) or (len(tried) > 1 and delete(cid))
+    self.on_pass_stored(owner, purge)
+    owner.tick(1010)
+    self.assertEqual(set(owner.r1fs.values) - before, {tried[0]})
+    self.assertLessEqual(set(tried), set(owner.rows["deployment:r1fs_released"]))  # every node's release tick retries
+
+  def test_a_partial_purge_while_the_pass_is_stored_keeps_the_deletion(self):
+    for later, stopped, label, deletes in product((False, True), (False, True), DELETION_LABELS, (False, True)):
+      with self.subTest(later=later, stopped=stopped, label=label, deletes=deletes):
+        owner = self.reports_in(later=later, stopped=stopped)
+        owner.current_allowed = False
+        before, delete, answers = set(owner.r1fs.values), owner.r1fs.delete_file, []
+
+        def partial_purge():
+          owner.r1fs.delete_file = lambda cid, **kwargs: False
+          answers.append(owner.stop_and_delete(label))
+          if deletes:  # storage works again when the launcher removes its files
+            owner.r1fs.delete_file = delete
+        seen = self.on_pass_stored(owner, partial_purge)
+        for now in (1010, 1400):
+          owner.tick(now)
+        self.assertEqual((len(seen), answers), (1, ["partial"]))
+        self.assertTrue(finalization.is_stopped_and_deleted(owner.job))
+        self.assertEqual((owner.job.get("job_cid"), owner.archives), (None, []))
+        self.assertEqual(seen[0] in owner.r1fs.values, not deletes)
+        owner.r1fs.delete_file = delete
+        self.assertEqual(control.purge_job(owner, "job-1")["status"], "success")
+        self.assert_nothing_left(owner, before)
+
+  def test_a_deletion_that_overwrites_the_stored_pass_is_not_archived_and_leaves_no_file(self):
+    """The other node read the record before the launcher's write `context` and stores its deletion right after it."""
+    for later, context in product((False, True), ("finalize_finalizing", "stopped_pass", "stop_confirmation")):
+      with self.subTest(later=later, context=context):
+        owner = self.reports_in(later=later, stopped=True)
+        before, delete, write, seen = set(owner.r1fs.values), owner.r1fs.delete_file, StoppedOwner._write_job_record, []
+
+        def racing(owner, key, value, **kwargs):
+          if kwargs.get("context") != context or seen:
+            return write(owner, key, value, **kwargs)
+          old = deepcopy(owner.job)
+          written = write(owner, key, value, **kwargs)
+          seen.append(context)
+          owner.job = old
+          owner.r1fs.delete_file = lambda cid, **kwargs: False
+          owner.stop_and_delete(DELETION_LABELS[0])
+          owner.r1fs.delete_file = delete
+          return written
+
+        with patch.object(StoppedOwner, "_write_job_record", racing):
+          for now in (1010, 1400):
+            owner.tick(now)
+        self.assertEqual(seen, [context])
+        self.assertTrue(finalization.is_stopped_and_deleted(owner.job))
+        self.assertEqual(control.purge_job(owner, "job-1")["status"], "success")
+        self.assert_nothing_left(owner, before)
+
+  def test_an_ordinary_stop_while_the_pass_is_stored_keeps_the_pass(self):
+    for later in (False, True):
+      with self.subTest(later=later):
+        owner = self.reports_in(later=later, stopped=False)
+        owner.current_allowed = False
+        seen = self.on_pass_stored(owner, lambda: owner.stop(now=owner.now))
+        for now in (1010, 1400):
+          owner.tick(now)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual([report["pass_nr"] for report in owner.archive["passes"]], [1, 2] if later else [1])
+        self.assertEqual(set(owner.archive["passes"][-1]["worker_reports"]), set(PORTS))
+
+  def test_a_record_that_cannot_be_read_again_does_not_lose_the_pass(self):
+    for later, listed in product((False, True), (True, False)):
+      with self.subTest(later=later, listed=listed):
+        owner = self.reports_in(later=later, stopped=True)
+
+        def unavailable(*args, **kwargs):
+          raise RuntimeError("store unavailable")
+
+        def outage():
+          owner.chainstore_hget = lambda hkey, key: None
+          if not listed:
+            owner.chainstore_hkeys = unavailable
+        seen = self.on_pass_stored(owner, outage)
+        owner.tick(1010)
+        self.assertEqual(len(seen), 1)
+        self.assertIn(seen[0], [ref["report_cid"] for ref in owner.job["pass_reports"]])
+        self.assertIn(seen[0], owner.r1fs.values)
+        del owner.__dict__["chainstore_hget"]
+        owner.__dict__.pop("chainstore_hkeys", None)
+        owner.tick(1400)
+        self.assertEqual([report["pass_nr"] for report in owner.archive["passes"]], [1, 2] if later else [1])
 
   def test_a_stop_in_a_later_pass_with_no_report_archives_the_earlier_passes(self):
     owner = self.second_pass()
