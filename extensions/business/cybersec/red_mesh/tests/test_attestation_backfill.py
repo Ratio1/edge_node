@@ -293,6 +293,31 @@ class TestPreviewAndRun(_BackfillCase):
       self.assertEqual(self.run_backfill(), {"total": len(keys) - 1, "created": len(keys) - 1, "failed": 0,
                                              "running": False})
 
+  def test_a_signed_report_that_cannot_be_read_stops_the_run_as_failed(self):
+    real, hkey = self.plugin.chainstore_hget, report_upload._hkeys(self.plugin)[1]
+
+    def unreadable(**kwargs):
+      return None if kwargs["hkey"] == hkey else real(**kwargs)
+
+    for purged in (False, True):
+      with self.subTest(purged=purged), before_anchoring():
+        tenant_id = self.plain_tenant()
+        self.run_backfill()  # the tenant's own events
+        jobs = ["job-%s%s:1:1" % (int(purged), number) for number in (1, 2)]
+        for day, key in enumerate(jobs, 20):
+          self.signed_row(tenant_id, key, uploaded_at="2026-12-%sT10:00:00+00:00" % day)
+        self.assertEqual(self.listed(), jobs)
+
+        with patch.object(self.plugin, "chainstore_hget", unreadable):
+          self.assertEqual(self.run_backfill(), {"total": 2, "created": 0, "failed": 1, "running": False,
+                                                 "stoppedOnFailure": True})
+        if purged:
+          self.plugin.chainstore_hset(hkey=hkey, key=jobs[0], value=None)
+        left = jobs[1:] if purged else jobs
+        self.assertEqual(self.listed(), left)
+        self.assertEqual(self.run_backfill(), {"total": len(left), "created": len(left), "failed": 0,
+                                               "running": False})
+
   def test_a_run_past_the_request_deadline_answers_running_and_refuses_another(self):
     release = threading.Event()
     with before_anchoring():
