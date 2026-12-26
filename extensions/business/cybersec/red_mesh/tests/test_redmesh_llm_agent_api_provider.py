@@ -966,7 +966,7 @@ class RemoteTargetSettingsTests(unittest.TestCase):
       "accounts/vendor/models/llama-v3p1-70b-instruct", "eu.vendor.model-3-5-sonnet-20241022-v2:0",
       "ft:gpt-4o-mini-2024-07-18:org-name:run:9AbCdEfG", "internationalization-model",
       "vendor/Meta-Llama-3.1-70B-Instruct-AWQ-INT4", "Llama-4-Maverick-17B-128E-Instruct-FP8",
-      "org/Nous-Hermes-2-Mixtral-8x7B-DPO.Q4_K_M.gguf", "MiniCPM-Llama3-V-2_5-int4",
+      "org/Nous-Hermes-2-Mixtral-8x7B-DPO.Q4_K_M.gguf", "MiniCPM-Llama3-V-2_5-int4", "sk-model-7b",
     ):
       for key in ("", "remote-secret"):
         with self.subTest(model=model, key=key), _stub_llm(status=404) as server:
