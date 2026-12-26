@@ -447,7 +447,8 @@ def _send_model_request(
        (session.get(url, **options) if payload is None else session.post(url, json=payload, **options)) as response:
     body = bytearray()
     try:
-      # `urllib3` from 2.6 decodes no more than the asked size in one read, so the cap holds for any encoding.
+      # `urllib3` decodes no more than the asked size in one read, so the cap holds for any encoding. Before 2.8.1
+      # that broke a gzip reply of several members.
       while chunk := response.raw.read1(65536, decode_content=True):
         body += chunk
         if len(body) > MAX_REPLY_BYTES:

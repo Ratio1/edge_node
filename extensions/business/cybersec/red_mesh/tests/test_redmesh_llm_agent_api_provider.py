@@ -1144,6 +1144,11 @@ class LlmCallTests(unittest.TestCase):
       ("gzip", "gzip", gzip.compress(plain)),
       ("x-gzip", "x-gzip", gzip.compress(plain)),
       ("two gzip members", "gzip", gzip.compress(plain[:1000]) + gzip.compress(plain[1000:])),
+      # members that end where one bounded read of the decoded reply ends
+      ("gzip members of the read size", "gzip",
+       b"".join(gzip.compress(plain[at:at + 65536]) for at in range(0, len(plain), 65536))),
+      ("gzip members with an empty one", "gzip",
+       gzip.compress(plain[:131072]) + gzip.compress(b"") + gzip.compress(plain[131072:])),
       ("zlib deflate", "deflate", zlib.compress(plain)),
       ("raw deflate", "deflate", raw_deflate.compress(plain) + raw_deflate.flush()),
     ]
