@@ -55,6 +55,8 @@ def new_node(name, shared=None, *, continuous=False):
   owner = StoppedOwner(continuous=continuous)
   fakes = {key: value for cls in reversed(StoppedOwner.__mro__[:3]) for key, value in vars(cls).items()
            if not key.startswith("__") and (key == "P" or value is not StoppedOwner.P)}
+  fakes.update(get_data_folder=lambda self: "/nonexistent",  # no checkpoint files
+               _get_instance_data_subfolder=lambda self: "node")
   node = type("Node", (plugin_class(),), fakes)()
   vars(node).update(vars(owner))
   node.ee_addr = node.ee_id = name

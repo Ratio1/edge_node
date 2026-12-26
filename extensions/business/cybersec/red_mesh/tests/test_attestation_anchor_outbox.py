@@ -36,6 +36,12 @@ class FakeOwner:
     self.logs = []
     self.bc = type("BC", (), {"eth_address": "0x" + ("ab" if addr == "0xai_node1" else "cd") * 20})()
 
+  def get_data_folder(self):
+    return "/nonexistent"  # no checkpoint files
+
+  def _get_instance_data_subfolder(self):
+    return "node"
+
   def P(self, text, **kwargs):
     self.logs.append(text)
 

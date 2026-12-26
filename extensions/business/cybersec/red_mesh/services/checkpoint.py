@@ -14,6 +14,7 @@ import stat
 import time
 from math import isfinite
 
+from ..constants import JOB_STATUS_STOPPED
 from .config import resolve_config_block
 from .reconciliation import _safe_bool, _safe_float
 from .state_machine import is_terminal_job_status
@@ -365,7 +366,8 @@ def cleanup(owner, get_job, missing_before, max_age, now=None):
   on two consecutive ticks, is terminal, is not a network job (graybox or model test, by its record), or
   this worker is `finished`. Otherwise a file goes when its pass is below the job's `job_pass` (a lagging
   replica never deletes a newer pass) or it is older than `max_age`. A stray temp file older than
-  `TMP_MIN_AGE` goes too. Markers follow the same rules as pass files.
+  `TMP_MIN_AGE` goes too. Markers follow the same rules as pass files, except that a STOPPED job keeps the marker of
+  its pass until this worker is `finished`: it may be all that names a stored report (`confirm_idle_node`).
   """
   now = time.time() if now is None else now
   files = size = 0
@@ -386,20 +388,22 @@ def cleanup(owner, get_job, missing_before, max_age, now=None):
     try:
       entries = _job_files(job_dir)
       job = get_job(job_id)
-      job_pass = 0
+      job_pass, kept_marker = 0, False
       if job is None:
         missing_now.add(job_id)
         whole = job_id in missing_before
       else:
         worker = (job.get("workers") or {}).get(owner.ee_addr)
-        whole = (is_terminal_job_status(job.get("job_status")) or job.get("job_type") == "model_test"
-                 or job.get("scan_type") == "webapp" or (isinstance(worker, dict) and bool(worker.get("finished"))))
         job_pass = job.get("job_pass") if type(job.get("job_pass")) is int else 0
+        kept_marker = (job.get("job_status") == JOB_STATUS_STOPPED and isinstance(worker, dict)
+                       and any((kind, nr) == ("final", job_pass) for _, kind, nr, _ in entries))
+        whole = ((is_terminal_job_status(job.get("job_status")) and not kept_marker) or job.get("job_type") == "model_test"
+                 or job.get("scan_type") == "webapp" or (isinstance(worker, dict) and bool(worker.get("finished"))))
     except Exception:
       continue
     for name, kind, pass_nr, st in entries:
       old = now - st.st_mtime > (TMP_MIN_AGE if kind == "tmp" else max_age)
-      if whole or old or (kind != "tmp" and pass_nr < job_pass):
+      if whole or old or (kept_marker and kind != "final") or (kind != "tmp" and pass_nr < job_pass):
         remove(os.path.join(job_dir, name), st)
     if whole:
       delete_job(owner, job_id)

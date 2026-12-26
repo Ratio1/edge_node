@@ -243,7 +243,8 @@ class TestCleanup(_Base):
       with self.subTest(status):
         self.save()
         ckpt.save_final_marker(self.owner, "job1", 1, _live_row())
-        files, _, _ = self.run_gc({"job1": self.job(status=status)})
+        # a STOPPED job keeps the marker until its worker is finished (TestStoredReportOfAJobStoppedDuringARestart)
+        files, _, _ = self.run_gc({"job1": self.job(status=status, finished=status == "STOPPED")})
         self.assertEqual(files, 2)
         self.assertEqual(self.files("job1"), [])
 
@@ -749,6 +750,81 @@ class TestMaybeCleanupCheckpoints(_Fixture):
     self.assertIn("_maybe_cleanup_checkpoints", post_init)
     process = src[src.index("  def process(self):"):]
     self.assertLess(process.index("self._maybe_close_jobs()"), process.index("_maybe_cleanup_checkpoints"))
+
+
+class TestStoredReportOfAJobStoppedDuringARestart(_Fixture):
+  """The node stored its report, then restarted without its `:live` row: only the final marker names the file."""
+
+  def setUp(self):
+    super().setUp()
+    from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
+    from extensions.business.cybersec.red_mesh.tests.test_execution_binding_models import binding_payload
+    plugin, self.store = self.plugin, {"test-instance": {}, "test-instance:live": {}}
+    plugin.chainstore_hset.side_effect = lambda hkey, key, value, **kw: (
+      self.store.setdefault(hkey, {}).__setitem__(key, value) or True)
+    plugin.chainstore_hget.side_effect = lambda hkey, key, **kw: self.store.get(hkey, {}).get(key)
+    plugin.chainstore_hgetall.side_effect = lambda hkey, **kw: dict(self.store.get(hkey, {}))
+    patcher = patch.object(self.Plugin, "_get_job_state_repository", lambda owner: JobStateRepository(owner))
+    patcher.start()
+    self.addCleanup(patcher.stop)
+    plugin.cfg_check_jobs_each = 15
+    plugin.scan_jobs, plugin.lst_completed_jobs, plugin._report_uploads = {}, [], {}
+    plugin._active_execution_identities, plugin._execution_live_meta = {}, {}
+    plugin._foreign_jobs_logged = set()
+    plugin._get_worker_entry = lambda job_id, spec: self.Plugin._get_worker_entry(plugin, job_id, spec)
+    del plugin._checkpoint_gc_at
+    del plugin._checkpoint_gc_missing
+    self.record = {
+      "job_id": "job1", "job_pass": 1, "job_status": "STOPPED", "scan_type": "network", "launcher": "node-L",
+      "launcher_alias": "rm1", "execution_binding": binding_payload(),
+      "workers": {ME: {"start_port": 1, "end_port": 10, "assignment_revision": 1}}}
+    ckpt.save_final_marker(self.owner, "job1", 1, _live_row(cid="QmStored", revision=1))
+
+  def clean(self):
+    self.plugin._checkpoint_gc_at = float("-inf")
+    self.Plugin._maybe_cleanup_checkpoints(self.plugin)
+
+  def tick(self):
+    self.plugin._PentesterApi01Plugin__last_checked_jobs = 0
+    with patch("extensions.business.cybersec.red_mesh.pentester_api_01.launch_local_jobs") as launch:
+      self.Plugin._maybe_launch_jobs(self.plugin)
+    launch.assert_not_called()
+    return self.store["test-instance:live"].get(f"job1:{ME}")
+
+  def test_a_job_seen_stopped_only_after_the_warmup_publishes_its_stored_report(self):
+    self.clean()  # no record here yet
+    self.store["test-instance"]["job1"] = self.record
+    row = self.tick()
+    self.assertEqual((row["finished"], row["report_cid"], row["pass_nr"]), (True, "QmStored", 1))
+
+  def test_a_job_already_stopped_at_the_warmup_publishes_its_stored_report_and_then_loses_the_marker(self):
+    ckpt.save(self.owner, "job1", 1, "1", _payload())
+    self.store["test-instance"]["job1"] = self.record
+    self.clean()
+    self.assertEqual(self.files("job1"), ["final_1.pkl"])
+    row = self.tick()
+    self.assertEqual((row["finished"], row["report_cid"]), (True, "QmStored"))
+    self.record["workers"][ME].update(finished=True, report_cid="QmStored")  # the launcher took the row
+    self.clean()
+    self.assertFalse(os.path.isdir(os.path.join(self.root, "job1")))
+
+  def test_the_marker_completes_a_finished_row_that_does_not_name_the_report(self):
+    self.store["test-instance"]["job1"] = self.record
+    self.store["test-instance:live"][f"job1:{ME}"] = {
+      **_live_row(cid=None, revision=1), "job_id": "job1", "worker_addr": ME, "pass_nr": 1, "progress": 100.0,
+      "phase": "done", "updated_at": 5.0, "finished": True}
+    self.assertEqual(self.tick()["report_cid"], "QmStored")
+
+  def test_the_marker_publishes_nothing_for_a_deleted_job_another_node_or_another_assignment(self):
+    self.store["test-instance"]["job1"] = self.record
+    with patch.object(self.plugin, "chainstore_hget", lambda hkey, key, **kw: None):  # deleted since the listing
+      self.assertIsNone(self.tick())
+    workers = self.record["workers"]
+    self.record["workers"] = {"node-other": workers[ME]}
+    self.assertIsNone(self.tick())
+    self.record["workers"] = {ME: {**workers[ME], "assignment_revision": 2}}
+    row = self.tick()
+    self.assertEqual((row["finished"], row["canceled"], row.get("report_cid")), (True, True, None))
 
 
 class TestStopPathsDeleteCheckpoints(_Base):

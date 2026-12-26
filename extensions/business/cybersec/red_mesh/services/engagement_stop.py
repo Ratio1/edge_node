@@ -14,7 +14,9 @@ from ..constants import (
   JOB_STATUS_RUNNING, JOB_STATUS_SCHEDULED_FOR_STOP, JOB_STATUS_STOPPED, RUN_MODE_CONTINUOUS_MONITORING,
 )
 from ..model_testing.constants import MODEL_TEST_JOB_TYPE, MODEL_TEST_PHASE_CANCELED, is_model_test_job
+from ..models import WorkerProgress
 from ..repositories import JobStateRepository
+from . import checkpoint
 from .reconciliation import _matched_live_progress, _safe_int, build_stop_info, excused_end
 
 STOP_ALL_REASON = "engagement_stop_all"
@@ -166,6 +168,9 @@ def confirm_idle_node(owner, job_specs):
   while its stop is scheduled, and only when `model_test_jobs` does not hold it: its launcher ends it on this row.
 
   An entry already marked finished is left alone: it is a confirmation, or the stop-time mark of older code.
+
+  A pass whose report was stored before a restart has a final checkpoint marker. When the row does not name that
+  report, it is published from the marker: nothing else names the file.
   """
   repo = _job_repo(owner)
   job_id, node = job_specs.get("job_id"), owner.ee_addr
@@ -176,14 +181,21 @@ def confirm_idle_node(owner, job_specs):
     return
   key = f"{job_id}:{node}"
   row = repo.get_live_progress(key)
-  if _confirmed(job_specs, node, {key: row}):
+  pass_nr, revision = _safe_int(job_specs.get("job_pass", 1), 1), _safe_int(entry.get("assignment_revision", 1), 1)
+  kept = row if isinstance(row, dict) and row.get("pass_nr") == pass_nr else {"phase": "done"}
+  marker = None if model_test or kept.get("report_cid") else checkpoint.load_final_marker(owner, job_id, pass_nr)
+  if marker is not None and marker["assignment_revision_seen"] != revision:
+    marker = None
+  if marker is None and _confirmed(job_specs, node, {key: row}):
     return
   if row is None and key in (repo.list_live_progress() or {}):
     return  # listed but unreadable: it may name a report, so it is not overwritten
   if (repo.get_job(job_id) or {}).get("job_status") != stopping:
     return  # purged meanwhile: a row now would outlive the job
-  pass_nr, now = _safe_int(job_specs.get("job_pass", 1), 1), owner.time()
-  kept = row if isinstance(row, dict) and row.get("pass_nr") == pass_nr else {"phase": "done"}
+  now = owner.time()
+  if marker is not None:
+    kept = {**{name: marker[name] for name in WorkerProgress.__dataclass_fields__ if name in marker},
+            "phase": "done", "progress": 100.0}
   if model_test:
     kept = {"model_test_summary": job_specs.get("model_test_summary"), **kept, "phase": MODEL_TEST_PHASE_CANCELED,
             "scan_type": MODEL_TEST_JOB_TYPE, "job_type": MODEL_TEST_JOB_TYPE, "error_class": entry.get("error_class"),
@@ -191,8 +203,8 @@ def confirm_idle_node(owner, job_specs):
             "progress_sequence": _safe_int((row or {}).get("progress_sequence"), 0) + 1}
   repo.put_live_progress_model({
     **kept, "job_id": job_id, "worker_addr": node, "pass_nr": pass_nr,
-    "assignment_revision_seen": _safe_int(entry.get("assignment_revision", 1), 1),
-    "finished": True, "canceled": True, "updated_at": now, "last_seen_at": now})
+    "assignment_revision_seen": revision,
+    "finished": True, "canceled": marker is None, "updated_at": now, "last_seen_at": now})
   owner.P(f"Confirmed the stop of job {job_id}: this node runs no thread of it")
 
 
