@@ -2828,7 +2828,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     self.assertEqual(job_specs["job_status"], "STOPPED")
     self.assertIsNone(job_specs.get("next_pass_at"))
     plugin._build_job_archive.assert_called_once_with(job_specs["job_id"], job_specs)
-    plugin._clear_live_progress.assert_called_once()
+    plugin._clear_live_progress.assert_not_called()  # the archive build does, once it is stored
     plugin._log_audit_event.assert_called_once_with("continuous_pass_cap_reached", {
       "job_id": job_specs["job_id"],
       "pass_nr": MAX_CONTINUOUS_PASSES,

@@ -1169,6 +1169,7 @@ class TestAnyNodeAnchors(_AnchorCase):
     self.plugin._PentesterApi01Plugin__warmup_done = True
     self.plugin.cfg_warmup_delay = 0
     self.plugin._semaphore_get_keys = lambda: []
+    self.plugin._report_uploads = {}
     others = ("_discard_drained_manual_analysis", "_maybe_retire_tenant_integration_records", "_maybe_cleanup_checkpoints")
     plain = ("_maybe_publish_node_ip", "_maybe_launch_jobs", "_maybe_launch_model_test_jobs", "_publish_live_progress",
              "_maybe_stop_canceled_jobs", "_maybe_close_jobs", "_maybe_close_model_test_jobs",
