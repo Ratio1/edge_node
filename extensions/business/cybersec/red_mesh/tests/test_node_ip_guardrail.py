@@ -58,7 +58,7 @@ class _IpCase(_ContractSetCase):
     """A draft whose pack printed `ips` for Node-A, prepared: (draft_id, request_id, tenant_id), tenant inactive."""
     draft_id = self.create()["draft_id"]
     ok(self, self.update(draft_id, {"display_name": "acme", "domain_id": "acme", "legal": dict(self.legal()),
-                                    "items": {"contract": {"effective_from": "2026-11-01"}}, "nodes": [SHARED_A]}))
+                                    "items": {"contract": {"effective_from": "2026-10-01"}}, "nodes": [SHARED_A]}))
     ok(self, self.generate(draft_id, snapshot=snapshot_with_ips([SHARED_A], ips)))
     ok(self, self.upload(draft_id))
     if ips:
@@ -73,7 +73,7 @@ class _IpCase(_ContractSetCase):
 
   def amendment(self, tenant_id, ips, nodes=(SHARED_A,)):
     contract_id = ok(self, self.contract_draft(tenant_id))["contract_id"]
-    ok(self, self.update_contract(tenant_id, contract_id, {"effective_from": "2027-01-01", "nodes": list(nodes)}))
+    ok(self, self.update_contract(tenant_id, contract_id, {"effective_from": "2026-10-01", "nodes": list(nodes)}))
     label = str(uuid4())
     ok(self, self.generate_contract(tenant_id, contract_id, snapshot=snapshot_with_ips(list(nodes), ips),
                                     raw=f"%PDF-1.7\n%generated {label}\n%%EOF\n".encode()))
@@ -140,7 +140,7 @@ class TestActivationChecksTheIp(_IpCase):
   def test_a_first_preparation_with_a_drifted_pack_ip_writes_nothing(self):
     draft_id = self.create()["draft_id"]
     ok(self, self.update(draft_id, {"display_name": "acme", "domain_id": "acme", "legal": dict(self.legal()),
-                                    "items": {"contract": {"effective_from": "2026-11-01"}}, "nodes": [SHARED_A]}))
+                                    "items": {"contract": {"effective_from": "2026-10-01"}}, "nodes": [SHARED_A]}))
     ok(self, self.generate(draft_id, snapshot=snapshot_with_ips([SHARED_A], {"Node-A": IP_A})))
     ok(self, self.upload(draft_id))
     self.publish("Node-A", IP_B)

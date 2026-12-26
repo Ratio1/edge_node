@@ -2,7 +2,6 @@ import json
 from contextlib import ExitStack, contextmanager
 
 from ..constants import (
-  JOB_STATUS_FINALIZED,
   JOB_STATUS_RUNNING,
   JOB_STATUS_SCHEDULED_FOR_STOP,
   JOB_STATUS_STOPPED,
@@ -20,12 +19,13 @@ from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy import tenancy_namespace
 from ..tenancy.effects import EffectState
 from . import checkpoint
+from .engagement_stop import OPERATOR_STOP_REASON, cut_short
 from .event_hooks import emit_lifecycle_event
 from .secrets import collect_secret_refs_from_job_config
 from .reconciliation import build_stop_info
 from .report_upload import (_anchor_row, delete_job_signed_reports, forget_confirmed_hashes, report_rows_readable,
                             signed_report_cids, unlisted_signed_rows, unreleased_none_rows)
-from .state_machine import JOB_STATUS_TRANSITIONS, is_terminal_job_status, set_job_status
+from .state_machine import JOB_STATUS_TRANSITIONS, STOP_AND_DELETE_LABEL, can_transition_job_status, is_terminal_job_status, set_job_status
 
 
 def _job_repo(owner):
@@ -208,6 +208,15 @@ def _delete_checkpoints(owner, job_id):
     owner.P(f"Could not delete checkpoints of job {job_id}: {exc}", color='y')
 
 
+# The report lists of a `stop_info`, and of the meta of a `pass_aborted` event.
+_REPORT_LISTS = ("partial_reports", "missing_reports")
+
+
+def _report_entries(holder, key):
+  entries = holder.get(key) if isinstance(holder, dict) else None
+  return [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+
+
 def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledger=None):
   """
   Stop a running job, mark it stopped, then delegate to purge_job
@@ -231,9 +240,7 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
     owner.P(f"Stopping and deleting job {job_id}.")
     for local_worker_id, job in local_workers.items():
       owner.P(f"Stopping job {job_id} on local worker {local_worker_id}.")
-      job.stop()
-    owner.P(f"Job {job_id} stopped.")
-  owner.scan_jobs.pop(job_id, None)
+      cut_short(job, OPERATOR_STOP_REASON)
   _delete_checkpoints(owner, job_id)
 
   if isinstance(job_specs, dict):
@@ -241,25 +248,32 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
     # SOC lifecycle event, the record write -- is unrecoverable by the caller.
     if ledger is not None:
       ledger.checkpoint()
-    if is_model_test_job(job_specs):
-      local_model_worker = getattr(owner, "model_test_jobs", {}).get(job_id)
-      if local_model_worker:
-        local_model_worker.stop()
-        getattr(owner, "model_test_jobs", {}).pop(job_id, None)
-    # Only this node's own entry: the other workers stop on their next poll and report it themselves.
+    local_model_worker = getattr(owner, "model_test_jobs", {}).get(job_id) if is_model_test_job(job_specs) else None
+    if local_model_worker:
+      local_model_worker.stop()  # an ended job too: a test failed at the hard cap may still run its thread
+    status = job_specs.get("job_status")
+    if is_terminal_job_status(status) and not can_transition_job_status(status, JOB_STATUS_STOPPED):  # ended: no stop
+      return purge_job(owner, job_id, ledger=ledger)
+    # Only this node's own entry, and only when no thread of the job runs here (RM-362): a stopped thread stays in
+    # `scan_jobs` or `model_test_jobs` until it exits, and its close step confirms the stop. The other workers stop on
+    # their next poll and report it themselves.
     worker_entry = (job_specs.get("workers") or {}).get(owner.ee_addr)
-    if worker_entry is not None and not worker_entry.get("finished"):
+    if worker_entry is not None and not worker_entry.get("finished") and not (local_workers or local_model_worker):
       worker_entry["finished"] = True
-      worker_entry["canceled"] = True
-      worker_entry["cancel_requested"] = True
       if is_model_test_job(job_specs):
+        worker_entry["canceled"] = True
+        worker_entry["cancel_requested"] = True
         worker_entry["error_class"] = MODEL_TEST_ERROR_CANCELED_BY_USER
+    previous = job_specs.get("stop_info")
     job_specs["stop_info"] = build_stop_info(owner, job_specs, "operator", "user")
-    stopping = job_specs.get("job_status") not in (JOB_STATUS_STOPPED, JOB_STATUS_FINALIZED)
+    for key in _REPORT_LISTS:  # a second stop keeps them: the purge below may find those CIDs nowhere else
+      if kept := _report_entries(previous, key):
+        job_specs["stop_info"][key] = kept + [e for e in _report_entries(job_specs["stop_info"], key) if e not in kept]
+    stopping = job_specs.get("job_status") != JOB_STATUS_STOPPED
     set_job_status(job_specs, JOB_STATUS_STOPPED)
     if stopping:  # PURGE-1: a transition to STOPPED is owed a HARD anchor; the purge below writes it before deleting the job
       record_stopped(owner, job_specs, stop_type="HARD", pass_nr=job_specs.get("job_pass", 1))
-    owner._emit_timeline_event(job_specs, "stopped", "Job stopped and deleted", actor_type="user")
+    owner._emit_timeline_event(job_specs, "stopped", STOP_AND_DELETE_LABEL, actor_type="user")
     if not _store_stop(owner, job_id, job_specs, "stop_and_delete", announce=True):
       return _stop_not_stored()
     # The stop is stored (other nodes' workers follow on their next poll) and the SOC has been told.
@@ -348,11 +362,13 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
     # Its secret refs are R1FS payloads too; skipping them would orphan them.
     unreadable.append(("job_config", job_specs.get("job_config_cid")))
   job_cid = job_specs.get("job_cid")
+  records = [job_specs]  # the job record and its archive: both can name reports in `stop_info` and the timeline
   if job_cid:
     _track(job_cid, "job_specs.job_cid")
     try:
       archive = artifacts.get_json(job_cid)
       if isinstance(archive, dict):
+        records.append(archive)
         owner.P(f"[PURGE] Archive fetched OK, {len(archive.get('passes', []))} passes")
         for pi, pass_data in enumerate(archive.get("passes", [])):
           _track(pass_data.get("aggregated_report_cid"), f"archive.passes[{pi}].aggregated_report_cid")
@@ -376,6 +392,13 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
     if str(key).startswith(f"{job_id}:") and isinstance(row, dict):
       _track(row.get("report_cid"), f"live[{key}].report_cid")
       evidence_cids.update(_graybox_evidence_cids(artifacts, row.get("report_cid"), unreadable_reports))
+  # RM-362: the archive cleared the rows, and a pass or a job can end without a report that only these lists name.
+  holders = [record.get("stop_info") for record in records] + [
+    event.get("meta") for record in records for event in record.get("timeline") or []
+    if isinstance(event, dict) and event.get("type") == "pass_aborted"]
+  for named in [entry for holder in holders for key in _REPORT_LISTS for entry in _report_entries(holder, key)]:
+    _track(named.get("report_cid"), "stop_info or pass_aborted report list")
+    evidence_cids.update(_graybox_evidence_cids(artifacts, named.get("report_cid"), unreadable_reports))
   # An archived job keeps its pass report pinned for the completed anchor; the archive stub names it only here.
   for intent in job_specs.get("anchor_intents") or []:
     if isinstance(intent, dict):
@@ -597,7 +620,11 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
     if rows_state == "unobservable":
       partial["tombstone_peer_unconfirmed"] = True
     return partial
-  if _delete_job_record(owner, job_id) is not True:
+  # A record written since it was read (the launcher's archive) can name files this purge never saw: keep it.
+  current = _job_repo(owner).get_job(job_id)
+  changed = isinstance(current, dict) and any(
+    (current.get(key) or 0) != (raw.get(key) or 0) for key in ("job_revision", "job_cid"))
+  if changed or _delete_job_record(owner, job_id) is not True:
     # The job survives its tombstoned signed rows: `erased` stays, so the retry counts them released.
     owner.P(f"Purge incomplete: job record of {job_id} not confirmed deleted. Progress kept.", color='r')
     return {
@@ -986,8 +1013,10 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
     try:
       if use_direct_purge:
         result = purge_job(owner, job_id)
-      else:
-        result = stop_and_delete_job(owner, job_id)
+      elif (record := _job_repo(owner).get_job(job_id)) is None:  # it was listed: the read failed, or it just went
+        result = {"error_code": "job_running", "detail": "The job record could not be read; the job was not purged."}
+      else:  # handed on: a second read could fail and answer "nothing to delete"
+        result = stop_and_delete_job(owner, job_id, checked_job=record)
     except Exception as exc:
       if raw_status in JOB_STATUS_TRANSITIONS and not use_direct_purge:
         result = {"error_code": "job_running", "detail": type(exc).__name__}  # maybe not stopped: refused below
@@ -1421,24 +1450,22 @@ def _stop_monitoring_locked(owner, job_id: str, stop_type: str = "SOFT", *, chec
         owner.P(f"Stopping model-test job {job_id} on local worker {selected_worker}.")
         local_model_worker.stop()
       set_job_status(job_specs, JOB_STATUS_SCHEDULED_FOR_STOP)
-      owner._emit_timeline_event(job_specs, "cancel_requested", "Model test cancellation requested", actor_type="user")
+      owner._emit_timeline_event(job_specs, "cancel_requested", "Model test cancellation requested", actor_type=(stop_info or ("operator", "user"))[1])
     else:
+      # RM-362: the threads stay in `scan_jobs`, so this node is confirmed by `_close_job` as every other node is.
       local_workers = owner.scan_jobs.get(job_id)
-      if local_workers:
-        for local_worker_id, job in local_workers.items():
-          owner.P(f"Stopping job {job_id} on local worker {local_worker_id}.")
-          job.stop()
-        owner.scan_jobs.pop(job_id, None)
+      for local_worker_id, job in (local_workers or {}).items():
+        owner.P(f"Stopping job {job_id} on local worker {local_worker_id}.")
+        cut_short(job, (stop_info or ("operator",))[0])
       _delete_checkpoints(owner, job_id)
 
       worker_entry = (job_specs.get("workers") or {}).get(owner.ee_addr)
-      if worker_entry is not None:  # this node scans the job: `overdue_nodes` reads the other entries
+      if worker_entry is not None and not local_workers:  # no thread of this job here: nothing left to wait for
         worker_entry["finished"] = True
-        worker_entry["canceled"] = True
 
       job_specs["stop_info"] = build_stop_info(owner, job_specs, *(stop_info or ("operator", "user")))
       set_job_status(job_specs, JOB_STATUS_STOPPED)
-      owner._emit_timeline_event(job_specs, "stopped", "Job stopped", actor_type="system" if system_meta else "user",
+      owner._emit_timeline_event(job_specs, "stopped", "Stop requested", actor_type="system" if system_meta else "user",
                                  meta=system_meta)
     owner.P(f"Hard stop for job {job_id} after {passes_completed} passes")
   else:

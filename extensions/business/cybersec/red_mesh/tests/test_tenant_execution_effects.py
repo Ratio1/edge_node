@@ -68,9 +68,10 @@ def test_real_endpoint_fresh_admission_conflict_denies_before_target_effects():
     fixture.ready()
     fixture.service.clock = lambda: datetime(2026, 10, 15, tzinfo=timezone.utc)
     from .asset_fixture import pick
+    from .engagement_fixture import legacy_engagement
     asset_id = fixture.net  # the fixture's registered network asset (`fixture.target`)
-    engagement = fixture.service.create_engagement(
-      fixture.actor, fixture.tenant, str(uuid4()), "Q4", "2026-10-01T00:00:00Z",
+    engagement = legacy_engagement(
+      fixture.service, fixture.actor, fixture.tenant, str(uuid4()), "Q4", "2026-10-01T00:00:00Z",
       "2026-10-31T00:00:00Z", {"client_name": "Example"}, [pick(asset_id)],
       [doc("1" * 64, "QmEngagementRoeRef"), doc("2" * 64, "QmEngagementAuthRef")])
     assert engagement["success"], engagement

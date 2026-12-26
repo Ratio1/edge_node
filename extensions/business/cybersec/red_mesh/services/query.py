@@ -3,6 +3,7 @@ import hashlib
 from copy import deepcopy
 from collections import deque
 
+from ..constants import JOB_STATUS_STOPPED
 from ..credential_redaction import mask_report_credentials, mask_report_object, mask_stored_report
 from ..models import JobArchive, render_legacy_llm_fields
 from ..model_test_sanitization import (
@@ -20,6 +21,7 @@ from ..tenancy.job_artifacts import (
 from ..tenancy.ports import TenantStoreError
 from ..tenancy.administration import AdministrationDenied
 from ..cve_view import build_cve_view
+from .engagement_stop import stop_confirmation
 from .reconciliation import reconcile_job_workers
 from .report_review import review_summaries
 from .triage import get_job_archive_with_triage
@@ -234,6 +236,13 @@ def _checked_live_progress(owner, job, snapshot_mode):
     raise TenantStoreError("Tenant progress is unavailable") from None
 
 
+def _now(owner):
+  try:
+    return float(owner.time())
+  except (AttributeError, TypeError, ValueError):
+    return None
+
+
 def get_job_data(owner, job_id: str, *, checked_job=_UNSET, snapshot_mode="tenant_bound"):
   """
   Retrieve job data from CStore.
@@ -266,7 +275,7 @@ def get_job_data(owner, job_id: str, *, checked_job=_UNSET, snapshot_mode="tenan
     return {
       "job_id": job_id,
       "found": True,
-      "job": mask_stored_report(job_specs),
+      "job": mask_stored_report({**job_specs, **stop_confirmation(job_specs, {}, None)}),
     }
 
   pass_reports = job_specs.get("pass_reports", [])
@@ -277,19 +286,16 @@ def get_job_data(owner, job_id: str, *, checked_job=_UNSET, snapshot_mode="tenan
 
   live_payloads = _checked_live_progress(owner, job_specs, snapshot_mode) if scoped else None
   if isinstance(job_specs.get("workers"), dict):
-    now = None
-    time_fn = getattr(owner, "time", None)
-    if callable(time_fn):
-      try:
-        now = float(time_fn())
-      except (TypeError, ValueError):
-        now = None
+    now = _now(owner)
+    if not scoped:
+      live_payloads = _job_repo(owner).list_live_progress() or {}
     job_specs["workers_reconciled"] = reconcile_job_workers(
       owner,
       job_specs,
-      live_payloads=live_payloads if scoped else _job_repo(owner).list_live_progress() or {},
+      live_payloads=live_payloads,
       now=now,
     )
+    job_specs.update(stop_confirmation(job_specs, live_payloads, now))
 
   return {
     "job_id": job_id,
@@ -616,7 +622,8 @@ def list_network_jobs(owner, *, checked_jobs=_UNSET, snapshot_mode="tenant_bound
     if normalized_key and normalized_spec:
       review_specs[normalized_key] = normalized_spec
       if normalized_spec.get("job_cid"):
-        normalized_jobs[normalized_key] = _sanitize_model_test_job_specs(normalized_spec)
+        normalized_jobs[normalized_key] = {**_sanitize_model_test_job_specs(normalized_spec),
+                                           **stop_confirmation(normalized_spec, {}, None)}
         continue
 
       normalized_jobs[normalized_key] = {
@@ -644,6 +651,13 @@ def list_network_jobs(owner, *, checked_jobs=_UNSET, snapshot_mode="tenant_bound
       }
       if scoped and snapshot_mode == "tenant_bound":
         normalized_jobs[normalized_key]["execution_binding"] = normalized_spec["execution_binding"]
+      if normalized_spec.get("job_status") == JOB_STATUS_STOPPED:  # few and not archived yet: read their rows
+        try:
+          live_rows = (_checked_live_progress(owner, normalized_spec, snapshot_mode) if scoped
+                       else _job_repo(owner).list_live_progress() or {})
+        except TenantStoreError:
+          live_rows = {}  # unreadable rows confirm nothing, and must not take the whole list down
+        normalized_jobs[normalized_key].update(stop_confirmation(normalized_spec, live_rows, _now(owner)))
   for job_id, summary in review_summaries(owner, review_specs).items():
     normalized_jobs[job_id]["review"] = summary
   return mask_stored_report(normalized_jobs)

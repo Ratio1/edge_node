@@ -37,6 +37,7 @@ WEBAPP_SCAN_TYPE = "webapp"
 SWEEP_SECONDS = 10
 SIGNED_SWEEP_SECONDS = 15
 MAX_DISPLAY_CHARS = 64  # longest displayed text (a sha256 hex is 64)
+ATTESTATION_NOT_RECORDABLE = "attestation_not_recordable"  # RM-367: the refusal code and the held-pass reason
 MAX_JOBS_PER_SWEEP = 50  # jobs examined per tick; the cursor resumes after them on the next tick
 ANCHOR_THREADS = 4  # anchor work (R1FS reads and writes) of requests and sweeps running at once on this node
 MAX_SWEEP_THREADS = 2  # of them, held by sweeps: the others stay free for requests
@@ -280,6 +281,16 @@ def _signed_report_anchors(owner, tenant_id, job_id, rows):
     found.append({"eventType": "signed_report", "eventKey": event_key, **dto, "createdAt": _iso(created),
                   "pass": int(match[1]), "revision": int(match[2])})
   return found
+
+
+def unrecordable_reason(owner):
+  """RM-367: `registry_missing` with attestation on and no registry address, else None. Configuration only: no RPC
+  and no wait, so a slow or unreachable chain never refuses. Narrow by owner ruling: a malformed address or an unset
+  `CHAIN_ID` passes, and the rows wait `queued` until the configuration is fixed."""
+  from ..services.config import get_attestation_config  # late: the services package imports this module
+  if attestation_secret(owner) is None or get_attestation_config(owner)["REGISTRY_ADDRESS"]:
+    return None
+  return "registry_missing"
 
 
 def record_intent(owner, job_specs, event_type, *parts, **fields):

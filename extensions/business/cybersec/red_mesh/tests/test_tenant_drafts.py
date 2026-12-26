@@ -42,7 +42,7 @@ def snapshot_of(plan, **extra):
 SNAPSHOT = snapshot_of(PLAN)
 # RM-127: a tenant contract's block also records the nodes the pack printed.
 GENERATED_KEYS = {"store", "ref", "filename", "mime", "uploaded_at", "uploaded_by", "sha256", "size_bytes",
-                  "snapshot_sha256", "generated_at", "generated_by", "nodes"}
+                  "snapshot_sha256", "generated_at", "generated_by", "nodes", "term"}
 
 
 def ok(case, result):

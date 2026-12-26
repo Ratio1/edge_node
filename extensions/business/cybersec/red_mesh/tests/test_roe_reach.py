@@ -11,6 +11,7 @@ from uuid import uuid4
 from extensions.business.cybersec.red_mesh.worker import transport_guard
 from .test_roe_targeting import network
 from .asset_fixture import pick
+from .engagement_fixture import legacy_plugin_engagement
 from .test_engagement_drafts import COMPLETE, _EngagementDraftCase, ok, refused
 from .signed_pdf_fixture import signed_variant
 from .test_supporting_documents import _SupportingCase
@@ -93,8 +94,8 @@ class TestAgreementClearsConditional(_SupportingCase):
     super().setUp()
     self.tenant_id, _ = self.scenario()
     self.asset = self.asset_in(self.tenant_id)
-    self.old_id = ok(self, self.plugin.create_engagement(
-      self.actor, self.tenant_id, str(uuid4()), "Q4 external", COMPLETE["valid_from"], COMPLETE["valid_until"],
+    self.old_id = ok(self, legacy_plugin_engagement(
+      self.plugin, self.actor, self.tenant_id, str(uuid4()), "Q4 external", COMPLETE["valid_from"], COMPLETE["valid_until"],
       COMPLETE["context"], [pick(self.asset, conditional=True)], []))["engagementId"]
 
   def replacement(self, agreement):

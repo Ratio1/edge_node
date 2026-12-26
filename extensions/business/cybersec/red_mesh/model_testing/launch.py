@@ -621,7 +621,14 @@ def launch_model_test(
     actor=getattr(owner, "ee_id", ""),
     actor_type="node",
   )
-  persisted_specs = _write_job_record(owner, job_id, job_specs)
+  try:
+    persisted_specs = _write_job_record(owner, job_id, job_specs)
+  except Exception:
+    # The write may have landed before it raised: the files go only when the store's listing shows no record.
+    if owner._job_record_deleted(job_id) is True:
+      for cid in (job_config_cid, secret_ref):
+        _artifact_repo(owner).delete(cid, purge=True)
+    raise
   _write_initial_progress(owner, job_id, execution_node, created_at)
   return {
     "job_specs": persisted_specs,

@@ -91,6 +91,7 @@ def test_every_event_kind_is_listed_newest_first_as_a_row_the_navigator_accepts(
     } | {("signed_report", "uploaded"), ("scan", "launched"), ("scan", "stopped"), ("scan", "completed")}
     for row in data["rows"]:
       _parses(row)
+      assert not set(row) & {"storedAt", "anchoredAt", "anchoredLater"}  # written before the row held them: unmarked
     by_key = {row["eventKey"]: row for row in data["rows"]}
     stopped = by_key["scan:job-1:stopped:SOFT:1"]
     assert (stopped["jobId"], stopped["engagementId"], stopped["display"]) == ("job-1", ENGAGEMENT, {"pass": 1, "stopType": "SOFT"})
@@ -198,8 +199,13 @@ def test_a_file_row_anchored_by_its_body_hash_before_the_ruling_shows_no_file_sh
     _bind_job(fixture, ENGAGEMENT)
     _seed(fixture, "scan:job-1:completed:1", "scan", "completed", "greybox", "job-1",
           display={"pass": 1, "reportSha256": "ab" * 32})  # its hash is the body hash
-    [row] = _call(fixture)["data"]["rows"]
-    assert "fileSha256" not in row and "fileAlreadyAttested" not in row
+    store = JobStateRepository(fixture.owner)
+    contract = _seed(fixture, f"{fixture.tenant_id}:c_9:activated:1", "agreement", "activated", "contract", "c_9")
+    store.put_attest(fixture.tenant_id, contract,
+                     {**store.get_attest(fixture.tenant_id, contract), "content_sha256": "cd" * 32})
+    rows = _call(fixture)["data"]["rows"]
+    assert [row["status"] for row in rows] == ["anchored", "anchored"]
+    assert not any("fileSha256" in row or "fileAlreadyAttested" in row for row in rows)
 
 
 def test_a_stored_display_outside_the_known_keys_and_values_is_left_out():
@@ -233,7 +239,7 @@ def test_an_owed_event_is_listed_pending_until_its_anchor_row_replaces_it():
     [row] = _call(fixture)["data"]["rows"]
     assert row == {"eventKey": key, "category": "agreement", "kind": "suspended", "itemType": "engagement",
                    "subjectId": ENGAGEMENT, "engagementId": ENGAGEMENT, "status": "pending",
-                   "createdAt": "2026-12-21T07:49:00Z"}
+                   "createdAt": "2026-12-21T07:49:00Z", "storedAt": "2026-12-21T07:49:00Z"}
     _seed(fixture, key, "agreement", "suspended", "engagement", ENGAGEMENT, created=1_797_839_340)
     [row] = _call(fixture)["data"]["rows"]
     _parses(row)

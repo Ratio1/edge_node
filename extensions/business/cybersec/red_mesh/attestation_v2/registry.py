@@ -121,15 +121,17 @@ class RegistrySink(AnchorSink):
   def __init__(self, w3, registry_address, chain_id, account, sign):
     """`account`: the attestor's `eth_account` account; `sign(types, values)`: the node's signature, 0x hex."""
     self._w3, self._chain_id, self._account, self._sign = w3, int(chain_id), account, sign
-    self._address = registry_address
+    self._address = self.registry_address = registry_address
     self._registry = w3.eth.contract(address=registry_address, abi=REGISTRY_ABI)
     self._lock = threading.Lock()
     self._nonce, self._nonce_at = None, 0.0
     self.stale = None
 
-  def attested_at(self, hash_hex, block="latest"):
-    """The block time the registry attested `hash_hex` at, as of `block`; 0 when it has not."""
-    return int(self._registry.functions.getAttestation(bytes.fromhex(hash_hex)).call(block_identifier=block)[1])
+  def attested_at(self, hash_hex, block="latest", registry=None):
+    """The block time `registry` (None: this sink's) attested `hash_hex` at, as of `block`; 0 when it has not."""
+    contract = self._registry if registry in (None, self._address) else \
+      self._w3.eth.contract(address=registry, abi=REGISTRY_ABI)
+    return int(contract.functions.getAttestation(bytes.fromhex(hash_hex)).call(block_identifier=block)[1])
 
   def send(self, hash_hex, category, event_type, item_type):
     kind = contract_kind(category, event_type, item_type)
@@ -170,14 +172,17 @@ class RegistrySink(AnchorSink):
   def landed(self, hash_hex):
     return self.attested_at(hash_hex) != 0
 
-  def find_tx(self, hash_hex):
-    """The hash of the tx that attested `hash_hex`, from its `Attested` log, or None. `attestedAt` is the block time,
+  def find_tx(self, hash_hex, registry=None):
+    """The hash of the tx that attested `hash_hex` in `registry` (None: this sink's), from its `Attested` log, or
+    None; also None when this chain has no contract at `registry`. `attestedAt` is the block time,
     so a few steps of the average block time reach that block; one log query, filtered by the record hash, covers
     `LOG_WINDOW` blocks each side of it. Bounded calls on a rate-limited RPC; errors reach the caller."""
-    attested_at = self.attested_at(hash_hex)
+    registry, eth = registry or self._address, self._w3.eth
+    if registry != self._address and not eth.get_code(registry):
+      return None
+    attested_at = self.attested_at(hash_hex, registry=registry)
     if not attested_at:
       return None
-    eth = self._w3.eth
     head = eth.get_block("latest")
     number, stamp = head["number"], head["timestamp"]
     probe = eth.get_block(max(0, number - 1000))
@@ -188,7 +193,7 @@ class RegistrySink(AnchorSink):
         break
       number = min(head["number"], max(0, number - step))
       stamp = eth.get_block(number)["timestamp"]
-    logs = eth.get_logs({"address": self._address, "topics": [ATTESTED_TOPIC, "0x" + hash_hex],
+    logs = eth.get_logs({"address": registry, "topics": [ATTESTED_TOPIC, "0x" + hash_hex],
                          "fromBlock": max(0, number - LOG_WINDOW), "toBlock": min(head["number"], number + LOG_WINDOW)})
     return _hex(logs[0]["transactionHash"]) if logs else None
 
@@ -207,6 +212,19 @@ def check_registry(w3, registry_address, chain_id, attestor_address, factory_add
     if int.from_bytes(bytes(factory.functions.idOf(registry_address).call()), "big") == 0:
       return f"registry {registry_address} was not created by factory {factory_address}"
   return None
+
+
+def wallet_balance(cfg):
+  """`{address, balanceWei}` of the attestation wallet (RM-368 preview); `balanceWei` is a decimal string (wei does not
+  fit a JSON number), None without an RPC URL. Raises on a bad key or an RPC failure."""
+  from eth_account import Account
+  address = Account.from_key(cfg["PRIVATE_KEY"].strip()).address
+  rpc_url = cfg.get("RPC_URL") or DEFAULT_RPC_URLS.get(cfg.get("CHAIN_ID"))
+  if not rpc_url:
+    return {"address": address, "balanceWei": None}
+  from web3 import Web3
+  w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 10}))
+  return {"address": address, "balanceWei": str(w3.eth.get_balance(address))}
 
 
 def build_registry_sink(owner, cfg):
