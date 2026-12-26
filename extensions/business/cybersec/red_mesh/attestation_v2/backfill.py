@@ -14,6 +14,7 @@ from datetime import timezone
 
 from ..repositories import JobStateRepository
 from ..tenancy import account_profile
+from ..tenancy.ports import TenantStoreError, TenantStoreUnavailable
 from .body import _utc, agreement_events, build_payload, file_sha256, link_hash
 from .outbox import (ANCHORED, FAILED, QUEUED, SENT, _HASH_HEX, _confirmed, _is_row, _needs_file_hash, account_erased,
                      anchor_event, is_owed, row_file_sha256)
@@ -22,6 +23,7 @@ _KINDS = ("activated", "uploaded")  # documents and their activations
 # R1FS answers None for a lost file and for most outages alike: after this many different unreadable files in a row the
 # storage is checked (`_storage_answers`), and the run stops unless it answers.
 UNREADABLE_FILES_CHECK = 3
+_DAMAGED_ROW = (TenantStoreError, AttributeError, KeyError, TypeError, ValueError)  # what using a damaged row raises
 
 
 class _UnreadableFile(Exception):
@@ -70,12 +72,15 @@ def _event(at, tenant_id, key, category, kind, item_type, subject_id, write, sha
 
 
 def plan(owner, service, certificate_tenant):
-  """`{events, transactions}`: the events that have no confirmed anchor row, oldest first, and how many transactions
-  they need (identical file bytes are attested once). Writes nothing; raises when a store cannot be read."""
+  """`{events, transactions, unreadable}`: the events that have no confirmed anchor row, oldest first, and how many
+  transactions they need (identical file bytes are attested once). Writes nothing; raises when a store cannot be read.
+  `service` reads with the lenient store. A tenant with a row that cannot be read is left out whole; an account profile
+  that cannot be read leaves out the certificates of its account only, which belong to no tenant. `unreadable` names
+  both as `{tenant_id, record_kind}`, `tenant_id` null for an account without a tenant."""
   from ..services.tenant_contract import ContractRefused, document_signer  # late: the services package imports this one
   store = JobStateRepository(owner)
   rows = store.list_all_attest()
-  events, unconfirmed = [], _unconfirmed(owner)
+  events, unconfirmed, damaged, profiles = [], _unconfirmed(owner), set(), set()  # (tenant, record kind) of each
 
   def found(tenant_id, key):
     value = rows.get(store.attest_field(tenant_id, key))
@@ -118,7 +123,7 @@ def plan(owner, service, certificate_tenant):
                             stored_at=event["stored_at"], later=True)
     return write
 
-  for tenant_id, tenant in tenants.items():
+  def add_agreements(tenant_id, tenant):
     for event in agreement_events(service.attestation_facts(tenant_id), backfill=True):
       if event["event_type"] not in _KINDS:
         continue
@@ -136,8 +141,18 @@ def plan(owner, service, certificate_tenant):
         parentId=event["spec"].get("parent_id"), name=ref.get("title") or ref.get("filename"),
         secondAnchor=True if second else None))
 
-  events += _signed_reports(owner, tenants, found, live)
-  events += _certificates(owner, service, certificate_tenant, found)
+  for tenant_id, tenant in tenants.items():
+    try:
+      add_agreements(tenant_id, tenant)
+    except TenantStoreUnavailable:
+      raise
+    except _DAMAGED_ROW:
+      damaged.add((tenant_id, "tenant"))
+  events += _signed_reports(owner, tenants, found, live, damaged)
+  damaged |= {(ids[0], kind) for kind, ids in service.store.refused}
+  skipped = {tenant_id for tenant_id, _ in damaged}
+  events = [event for event in events if event["field"][0] not in skipped]
+  events += _certificates(owner, service, certificate_tenant, found, profiles)
   events.sort(key=lambda event: event["order"])
   # a hash another row sent or will send costs nothing more; a failed row is never sent
   listed = {store.attest_field(*event["field"]) for event in events}
@@ -145,10 +160,12 @@ def plan(owner, service, certificate_tenant):
   sent = {row["hash"] for row in sending} | {row_file_sha256(row) for row in sending if _needs_file_hash(row)}
   files = {event["sha256"] for event in events if event["sha256"]}
   transactions = len(files - sent) + sum(1 for event in events if not event["sha256"])
-  return {"events": events, "transactions": transactions}
+  left_out = [{"tenant_id": tenant_id, "record_kind": kind}
+              for tenant_id, kind in sorted(damaged | profiles, key=lambda entry: (entry[0] or "", entry[1]))]
+  return {"events": events, "transactions": transactions, "unreadable": left_out}
 
 
-def _signed_reports(owner, tenants, found, live):
+def _signed_reports(owner, tenants, found, live, damaged):
   from ..services.report_upload import _hkeys  # late: the services package imports this one
   hkey = _hkeys(owner)[1]
 
@@ -173,15 +190,18 @@ def _signed_reports(owner, tenants, found, live):
   for key, row in (owner.chainstore_hgetall(hkey=hkey) or {}).items():
     if not isinstance(row, dict) or row.get("tenant_id") not in tenants or found(row["tenant_id"], str(key)) is not None:
       continue
-    events.append(_event(
-      row["uploaded_at"], row["tenant_id"], str(key), "signed_report", "uploaded", "assessment_report", str(key),
-      writer(str(key), row), row["sha256"], tenantId=row["tenant_id"],
-      tenantName=tenants[row["tenant_id"]].get("display_name"), jobId=row["job_id"], revision=row["revision"],
-      name=row.get("filename"), **{"pass": row["pass_nr"]}))
+    try:
+      events.append(_event(
+        row["uploaded_at"], row["tenant_id"], str(key), "signed_report", "uploaded", "assessment_report", str(key),
+        writer(str(key), row), row["sha256"], tenantId=row["tenant_id"],
+        tenantName=tenants[row["tenant_id"]].get("display_name"), jobId=row["job_id"], revision=row["revision"],
+        name=row.get("filename"), **{"pass": row["pass_nr"]}))
+    except _DAMAGED_ROW:
+      damaged.add((row["tenant_id"], "signed_report"))
   return events
 
 
-def _certificates(owner, service, tenant_id, found):
+def _certificates(owner, service, tenant_id, found, damaged):
   from ..services.rulebook_assessment import _submission_lock  # late: the services package imports this one
   store = JobStateRepository(owner)
 
@@ -197,7 +217,15 @@ def _certificates(owner, service, tenant_id, found):
   for account in service.accounts.list_accounts():
     if account.state == "deleting":
       continue
-    profile = account_profile.row_for(service.store.get(account_profile.KIND, account.account_id), account.created_at)
+    try:
+      row = service.store.get(account_profile.KIND, account.account_id)
+    except TenantStoreUnavailable:
+      raise
+    except TenantStoreError:
+      tenants = {membership.tenant_id for membership in account.tenant_memberships} or {None}
+      damaged |= {(tenant, account_profile.KIND) for tenant in tenants}
+      continue
+    profile = account_profile.row_for(row, account.created_at)
     for qualification in (profile or {}).get("qualifications", []):
       certificate = qualification.get("certificate")
       if not certificate:

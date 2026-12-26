@@ -4,7 +4,7 @@ Verification is a local read-back, not a distributed transaction or freshness gu
 """
 import json
 
-from ..ports import TenantStoreError
+from ..ports import TenantStoreError, TenantStoreUnavailable
 from ..nodes import validate_node_assignment
 from ..engagements import validate_engagement
 from ..drafts import validate_tenant_draft
@@ -35,14 +35,16 @@ _KINDS = frozenset({"tenant", "receipt", "domain", "tenant_node", "integration",
 
 
 class CstoreTenantAdministrationStore:
-  """`lenient` (RM-335 R8, the background anchor pass only): `list_tenants`, `list_engagements` and
+  """`lenient` (RM-335 R8, the background anchor pass and the backfill only): `list_tenants`, `list_engagements` and
   `list_supporting_documents` skip and log a row they refuse instead of failing the read, and `list_tenants` also
-  lists the tenants marked `deleting`. Every other reader, a delete included, fails closed."""
+  lists the tenants marked `deleting`. Every other reader, a delete included, fails closed. `refused` holds the
+  `(kind, ids)` of each row skipped so far."""
 
   def __init__(self, owner, namespace, lenient=False):
     self._owner = owner
     self._namespace = namespace
     self._lenient = lenient
+    self.refused = []
 
   def _rows(self, kind, fields, decode):
     for ids, raw in fields:
@@ -51,6 +53,7 @@ class CstoreTenantAdministrationStore:
       except TenantStoreError as exc:
         if not self._lenient:
           raise
+        self.refused.append((kind, ids))
         self._owner.P(f"[TENANT] refused {kind} row skipped by the anchor pass: {exc}", color='y')
         continue
       if row is not None:
@@ -74,7 +77,7 @@ class CstoreTenantAdministrationStore:
     try:
       raw = self._owner.chainstore_hget(hkey=hkey, key=key)
     except Exception as exc:
-      raise TenantStoreError("Tenant storage cannot be read") from exc
+      raise TenantStoreUnavailable("Tenant storage cannot be read") from exc
     if raw is None:
       return None
     return self._validate(raw, kind, ids)
@@ -229,9 +232,9 @@ class CstoreTenantAdministrationStore:
     try:
       records = self._owner.chainstore_hgetall(hkey=hkey)
     except Exception as exc:
-      raise TenantStoreError("Tenant storage cannot be enumerated") from exc
+      raise TenantStoreUnavailable("Tenant storage cannot be enumerated") from exc
     if not isinstance(records, dict) or len(records) > MAX_ENUMERATED_RECORDS:
-      raise TenantStoreError("Tenant storage enumeration is unavailable")
+      raise TenantStoreUnavailable("Tenant storage enumeration is unavailable")
     return records
 
   def _fields(self, kind, tenant_id=None, node_address=None):

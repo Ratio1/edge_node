@@ -475,6 +475,20 @@ class TestServingNode(unittest.TestCase):
     self.assertEqual([(details["request_id"], details["replayed"]) for event, details in owner.audit
                       if event == "engagement_stop_all"], [(data["requestId"], True)])
 
+  def test_a_replay_after_a_resume_lists_only_the_jobs_the_stop_covers(self):
+    owner = LauncherOwner(StopStateService(generation=1)).running_pass()
+    stopping = dict(owner.job, job_id="job-2", launcher="node-b", job_status="SCHEDULED_FOR_STOP")
+    jobs = [dict(owner.job, launcher="node-b"), stopping]
+    owner.chainstore_hgetall = lambda hkey: {job["job_id"]: dict(job) for job in jobs}
+    data = self.stop_all_data(owner)
+    for replayed in (False, True):
+      with self.subTest(replayed=replayed):
+        answer = serve_stop_all(owner, {**data, "replayed": replayed})
+        self.assertEqual([(job["jobId"], job["jobStatus"]) for job in answer["jobs"]],
+                         [("job-1", "RUNNING"), ("job-2", "SCHEDULED_FOR_STOP")])
+        self.assertEqual((owner.audit[-1][0], owner.audit[-1][1]["job_count"]), ("engagement_stop_all", 2))
+      jobs.append(dict(owner.job, job_id="job-3", engagement_stop_generation=1))  # launched after a resume
+
 
 class TestStopAllEndpoint(unittest.TestCase):
   """The real plugin endpoint: signature, the row write, the answer shape and one audit per stop-all."""

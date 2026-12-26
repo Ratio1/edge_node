@@ -304,24 +304,25 @@ def engagement_jobs(owner, tenant_id, engagement_id):
 
 
 def serve_stop_all(owner, data):
-  """The serving node, after the row write landed: list the engagement's jobs, audit this call, then stop the
-  jobs it launched (before the answer). `data` is the administration answer.
+  """The serving node, after the row write landed: list the jobs the stop covers, audit this call, then stop
+  the ones it launched (before the answer). `data` is the administration answer.
 
   Every serving call writes one audit event with its request id and `replayed`. The audit log is per node and in
   memory, so it cannot be exactly once: a retry shows as a duplicate `replayed: true` event, and nothing is lost
   (a first call whose read-back or serving failed is retried as a replay and audited then).
   """
   from .finalization import stop_for_stop_all  # finalization imports this module
-  jobs = engagement_jobs(owner, data["tenantId"], data["engagementId"])
+  state = {"generation": data["stopAllGeneration"], "stop_all_at": data["stopAllAt"]}
+  # A replay can come after a resume: a job launched since then is not covered by this stop.
+  jobs = [job for job in engagement_jobs(owner, data["tenantId"], data["engagementId"]) if stop_all_due(job, state)]
   listed = [{"jobId": job.get("job_id"), "launcher": job.get("launcher"), "jobStatus": job.get("job_status")}
             for job in jobs]
   owner._log_audit_event("engagement_stop_all", {
     "tenant_id": data["tenantId"], "engagement_id": data["engagementId"], "reason": data["stopAllReason"],
     "actor": data["actor"], "job_count": len(listed), "request_id": data["requestId"], "replayed": data["replayed"],
     "confirmed": data.get("confirmed", True)})
-  state = {"generation": data["stopAllGeneration"], "stop_all_at": data["stopAllAt"]}
   for job in jobs:
-    if job.get("launcher") == getattr(owner, "ee_addr", None) and stop_all_due(job, state):
+    if job.get("launcher") == getattr(owner, "ee_addr", None):
       stop_for_stop_all(owner, job, state)
   return {"engagementId": data["engagementId"], "stopAllAt": data["stopAllAt"], "replayed": data["replayed"],
           "jobs": listed}

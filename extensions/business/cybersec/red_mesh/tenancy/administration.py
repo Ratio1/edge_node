@@ -18,7 +18,7 @@ from .identity import IdentityStoreError, TenantMembership, canonical_account_id
 from .policy import (PLATFORM_ROLES, TENANT_LOCAL_ROLES, TenantPolicyContext, authorize_tenant_operation, resolve_tenant_roles,
                      resolve_operation_roles, valid_account_scope)
 from .execution import CurrentExecutionFacts, ExecutionBinding, ResolvedExecutionContext
-from .ports import TenantStoreError
+from .ports import TenantStoreError, TenantStoreUnavailable
 from .nodes import NODE_ASSIGNMENT_MODES, node_assignment_mode, valid_node_address
 from .deployment_nodes import global_ip, ip_reason, named_entry, node_readiness
 from .assets import canonical_digest, normalize_name, valid_digest
@@ -937,7 +937,7 @@ class TenantAdministrationService:
     engagement is bound to, read from the tenant, and it must be the contract in force.
     """
     if row["active"] is not True:
-      raise AdministrationDenied(400, "engagement_revoked")
+      raise AdministrationDenied(400, "engagement_revoked", **self._replacement_details(row))
     self._refuse_replaced(row)
     # RM-248: revoked, not yet valid, expired, then suspended.
     now = self.clock()
@@ -1018,6 +1018,16 @@ class TenantAdministrationService:
     # A damaged replacement row still refuses; it is named only by a valid id.
     raise AdministrationDenied(409, "engagement_replaced",
                                **({"replacedBy": replaced_by} if valid_engagement_id(replaced_by) else {}))
+
+  def _replacement_details(self, row):
+    """The details `_refuse_replaced` answers for `row`; empty when nothing replaces it or that cannot be read."""
+    try:
+      self._refuse_replaced(row)
+    except AdministrationDenied as exc:
+      return exc.details
+    except TenantStoreError:
+      pass
+    return {}
 
   def _entry_environment(self, entry):
     """RM-131: the registered asset's environment for the launch policy. The asset is locked once
@@ -1157,7 +1167,7 @@ class TenantAdministrationService:
     RM-335 R5d: a tenant marked `deleting` is listed, so its delete can settle; a missing row raises, never empty facts."""
     tenant = self.store.get("tenant", tenant_id)
     if not isinstance(tenant, dict):
-      raise TenantStoreError("Tenant row not found")
+      raise TenantStoreUnavailable("Tenant row not found")  # a failed read answers None too
     facts = {"tenantId": tenant_id, "contracts": [], "engagements": [], "supporting": []}
     listed = tenant.get("active") is True or isinstance(tenant.get("deleting"), dict)
     if not listed or tenant.get("contract") is None:

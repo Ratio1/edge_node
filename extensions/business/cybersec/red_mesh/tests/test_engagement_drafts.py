@@ -1549,13 +1549,25 @@ class TestEngagementReplacement(_EngagementDraftCase):
     self.assertEqual((launch(), running(), next_pass()), (replaced, None, replaced))
     self.assertNotIn("replacedBy", self.plugin.get_engagement_launch_nodes(self.actor, self.tenant_id, self.old_id))
 
-  def test_an_engagement_still_launches_while_its_replacement_is_a_draft_and_revoke_refuses_it_as_revoked(self):
+  def test_an_engagement_launches_while_its_replacement_is_a_draft_and_revoked_with_it_names_the_replacement(self):
     launch, running, next_pass = self.launch_gate()
     engagement_draft_id = self.replacement()
     self.assertEqual((launch(), next_pass()), (None, None))
     ok(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id, revoke_superseded=True))
-    self.assertEqual(launch(), (400, "engagement_revoked", None))
+    revoked = (400, "engagement_revoked", "en_" + engagement_draft_id[4:])
+    self.assertEqual(launch(), revoked)
+    preview = self.plugin.get_engagement_launch_nodes(self.actor, self.tenant_id, self.old_id)
+    self.assertEqual((preview["status_code"], preview["error"], preview["replacedBy"]), revoked)
     self.assertIsNone(running())
+
+  def test_a_revoked_engagement_without_a_readable_replacement_is_refused_as_revoked_and_names_none(self):
+    launch, _, _ = self.launch_gate()
+    ok(self, self.plugin.revoke_engagement(self.actor, self.tenant_id, self.old_id, "done"))
+    self.assertEqual(launch(), (400, "engagement_revoked", None))
+    self.assertNotIn("replacedBy", self.plugin.get_engagement_launch_nodes(self.actor, self.tenant_id, self.old_id))
+    undecodable = json.dumps(["engagement", "deployment", self.tenant_id, "en_x"], separators=(",", ":"))
+    self.store.data[(TENANCY_HKEY, undecodable)] = "{not json"
+    self.assertEqual(launch(), (400, "engagement_revoked", None))
 
   def test_a_second_replacement_of_the_same_engagement_is_refused(self):
     first, second = self.replacement(), self.replacement()
