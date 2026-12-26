@@ -957,9 +957,14 @@ class RemoteTargetSettingsTests(unittest.TestCase):
       "3f2b8c1d-4e5a-4b6c-8d7e-9f0a1b2c3d4e", "ms-3F2B8C1D-4E5A-4B6C-8D7E-9F0A1B2C3D4E",
       "Ab1xQ_9Zr4TmK7wLp2V-cN8sYd3HfG6jB_e5u", "sk-ab12-cd34-ef56", "0f9a8b7c6d5e4f3a2b1c0d9e.Ab12Cd34",
       "sk-Ab12Cd34Ef56", "sk-abcdefghijkl", "vendor/sk-proj-Ab12_Cd34", "sk-ant-api03-Ab12-Cd34",
+      "vendor/hf_AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEf", "key:AIzaSyAbCd-EfGhIjKl_MnOpQrSt-UvWxYzAbCd",
+      "glpat-AbCdEf-GhIjKl_Mn",
     ):
       with self.subTest(pasted=pasted):
         self.assertEqual(agent_api._shown_model(pasted), "(hidden)")
+    for named in ("hf_tiny-llm-7b", "org/AIza-7b-chat", "glpat-llm-7b-chat", "hf.co/org/Model-7B-GGUF"):
+      with self.subTest(named=named):
+        self.assertEqual(agent_api._shown_model(named), named)
 
   def test_a_reply_shows_a_short_sk_model_name_and_hides_a_key(self):
     for named, expected in (("sk-model-7b", "sk-model-7b"), ("sk-Ab12Cd34Ef56", "(hidden)")):

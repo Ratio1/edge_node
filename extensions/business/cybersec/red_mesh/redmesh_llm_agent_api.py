@@ -334,6 +334,8 @@ _KEY_LIKE_RE = re.compile("|".join((
   r"(?<![A-Za-z0-9])(?=[A-Za-z]*[0-9])(?=[0-9]*[A-Za-z])[A-Za-z0-9]{20,}",
   # a common key prefix. In a reply a shorter value is a name, such as `sk-model-7b`; the setting takes no `sk-`
   r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{12,}",
+  # prefixes of tokens that can pass the forms above
+  r"(?<![A-Za-z0-9])(?:hf_[A-Za-z0-9]{30,}|AIza[A-Za-z0-9_-]{30,}|glpat-[A-Za-z0-9_-]{16,})",
 )))
 _HIDDEN_MODEL = "(hidden)"
 _MODEL_NAME_KEYS = ("model", "model_name", "requested_model")
