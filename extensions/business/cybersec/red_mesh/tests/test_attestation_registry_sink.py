@@ -167,6 +167,13 @@ class TestRegistrySink(unittest.TestCase):
       self.sink.send("44" * 32, codes.CATEGORY["scan"], codes.EVENT_TYPE["launched"], codes.ITEM_TYPE["blackbox"])
     self.assertEqual(self.chain.sent[-1]["nonce"], 10)  # a local nonce older than LOCAL_NONCE_SECONDS yields to the RPC
 
+  def test_the_chain_time_of_a_record_is_read_from_the_named_registry(self):
+    older, address = FakeChain(), "0x" + "22" * 20
+    older.attested[HASH] = {"latest": 123}
+    contracts = {address: older.eth.contract(address, None)}
+    self.chain.eth.contract = lambda address, abi: contracts[address]
+    self.assertEqual((self.sink.attested_at(HASH, registry=address), self.sink.attested_at(HASH)), (123, 0))
+
   def test_a_not_attestor_revert_marks_the_sink_stale(self):
     self.chain.estimate_error = RevertError("0x6ae28ec9" + "00" * 32)
     with self.assertRaises(SinkTransientError):

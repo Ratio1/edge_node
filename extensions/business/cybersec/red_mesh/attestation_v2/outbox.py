@@ -15,7 +15,7 @@ from .body import ANCHORED_LATER, _utc, build_body, canonical_bytes, event_salt,
 from .sink import SinkDuplicate, SinkReverted, SinkUnmapped
 
 QUEUED, SENT, ANCHORED, FAILED = "queued", "sent", "anchored", "failed"
-ERASABLE = (QUEUED, SENT, FAILED)  # statuses whose row an account erasure removes: not on chain as far as we know
+ERASABLE = (QUEUED, SENT, FAILED)  # statuses whose row an account erasure removes, unless marked `on_chain`
 BACKFILLED = "backfilled"  # row metadata: the backfill action wrote it, so it is sent in the previewed order
 MISMATCH = "mismatch"  # read-only: an anchor whose body names another file than the item shown with it
 _HASH_HEX = re.compile(r"[0-9a-f]{64}")
@@ -324,11 +324,16 @@ def account_erased(owner, tenant_id, account_id, started):
   return isinstance(marker, dict) and started < marker.get("erased_at", float("inf"))
 
 
+def is_erasable(row):
+  """True when an account erasure may remove this anchor row: it is not on chain as far as we know."""
+  return row.get("status") in ERASABLE and not row.get("on_chain")
+
+
 def erase_person(owner, tenant_id, account_id):
   """Owner Q7: drop `account_id` from every owed event (`record_owed`) and every anchor not yet anchored, its R1FS
   body (remote copies included) and its row; the body hash would change, so the anchor is removed, not rewritten. A
-  sent row is erased too: its send is unconfirmed, and if it lands, the chain holds a salted hash no body explains.
-  Each row is read again first and skipped when it has been anchored since (its hash is on chain, so row and body
+  sent row is erased too unless it is marked `on_chain`: its send is unconfirmed, and if it lands, the chain holds a salted hash no body explains.
+  Each row is read again first and skipped when it has been confirmed or anchored since (its hash is on chain, so row and body
   stay); else it is marked failed (so no drain sends it), then the body is unpinned, then the row goes. Body first: a failed delete keeps the row, so the purge can
   repeat. Returns the number erased; raises when a delete is not confirmed (the erasure is idempotent)."""
   store, artifacts = JobStateRepository(owner), ArtifactRepository(owner)
@@ -339,11 +344,11 @@ def erase_person(owner, tenant_id, account_id):
         store.delete_attest(tenant_id, event_key)
         erased += 1
       continue
-    if not (_is_row(row) and row["status"] in ERASABLE and row.get("account_id") == account_id):
+    if not (_is_row(row) and is_erasable(row) and row.get("account_id") == account_id):
       continue
     current = store.get_attest(tenant_id, event_key)
-    if not _is_row(current) or current["status"] not in ERASABLE:
-      continue  # anchored since the listing
+    if not _is_row(current) or not is_erasable(current):
+      continue  # confirmed or anchored since the listing
     store.put_attest(tenant_id, event_key, {**current, "status": FAILED, "erasing": True})
     artifacts.delete(current["cid"], raise_on_error=True, purge=True)
     store.delete_attest(tenant_id, event_key)
@@ -440,7 +445,11 @@ def _advance(store, sink, row, lookups=None, listed=None):
   record hash (rows written before the file-hash ruling), unless its old hash is already on chain; a file hash that is
   not 64 lowercase hex fails the row (`InvalidFileHash`). A file row whose bytes another listed row sent first
   (`listed`) is anchored by that record: `duplicate` is set and the tx hash is that row's. `anchored_at` is the
-  chain's time of the record that holds the hash (a duplicate's may precede its item).
+  chain's time of the record that holds the hash (a duplicate's may precede its item), never this node's clock: a
+  confirmed row whose time is not read yet stays sent, marked `on_chain` with the registry that holds its record, asks
+  that registry again every drain and is never requeued.
+  simplicity: after a chain change the old registry cannot be read, so such a row stays sent; revisit if a deployment
+  changes chain with rows waiting.
   """
   before = dict(row)
 
@@ -494,11 +503,16 @@ def _advance(store, sink, row, lookups=None, listed=None):
   mid = dict(row)  # the row as stored after the send step
   if row["status"] == SENT:
     try:
-      if sink.confirm(row["hash"]):
-        row["anchored_at"] = sink.attested_at(row["hash"]) or int(time.time())
-        row["status"], row["last_error"] = ANCHORED, None
-        if "stored_at" in row and row["anchored_at"] - row["stored_at"] > LATE_SECONDS:
-          row[ANCHORED_LATER] = True
+      if row.get("on_chain") or sink.confirm(row["hash"]):
+        # set before the time is read: that read may fail or come from a server that is behind
+        row.setdefault("on_chain", sink.registry_address)
+        attested_at = sink.attested_at(row["hash"], registry=row["on_chain"])
+        if attested_at:
+          row["anchored_at"] = attested_at
+          row["status"], row["last_error"] = ANCHORED, None
+          del row["on_chain"]
+          if "stored_at" in row and attested_at - row["stored_at"] > LATE_SECONDS:
+            row[ANCHORED_LATER] = True
       elif time.time() - (row.get("sent_at") or 0) >= REQUEUE_SECONDS and not sink.landed(row["hash"]):
         row["status"], row["last_error"] = QUEUED, "Unconfirmed"
         row["attempts"] += 1
