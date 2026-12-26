@@ -37,7 +37,7 @@ from ..tenancy.ports import TenantStoreError
 from .control import _delete_checkpoints, stop_monitoring
 from .engagement_stop import (
   CUT_SHORT_REASONS, ENGAGEMENT_END_REASONS, OPERATOR_STOP_REASON, STOP_ALL_REASON, cut_short, engagement_stop_state,
-  overdue_nodes, stop_all_due, stop_confirmation,
+  known_end, overdue_nodes, stop_all_due, stop_confirmation,
 )
 from .engagement_ledger import port_ranges
 from .engagement_ledger_store import EngagementLedgerRecorder
@@ -48,7 +48,7 @@ from .event_hooks import (
 )
 from .llm_structured import FINAL_LLM_CODES
 from .misp_auto_push import enqueue_misp_auto_push, poll_misp_auto_push
-from .reconciliation import build_stop_info
+from .reconciliation import build_stop_info, end_give_up_info
 from .rulebook_assessment import ensure_rulebook_assessment
 from .scan_strategy import coerce_scan_type, get_scan_strategy
 from .state_machine import is_intermediate_job_status, is_terminal_job_status, set_job_status
@@ -202,6 +202,11 @@ ENGAGEMENT_END_GRACE_SECONDS = 300
 # RM-360: how long after the grace gave up on a node the saved reports are retried into a pass report. Then the job
 # ends STOPPED without one.
 ENGAGEMENT_END_COLLECT_SECONDS = 300
+# How long, and how often, the finalizer retries a saved worker report it cannot read, once the engagement of a
+# single pass has ended, before it finalizes without it. Shorter than ENGAGEMENT_END_COLLECT_SECONDS, which ends the
+# job with no pass report.
+REPORT_READ_RETRY_SECONDS = 240
+REPORT_READ_RETRY_INTERVAL_SECONDS = 30
 
 
 def _end_give_up(job_specs):
@@ -216,6 +221,34 @@ def _reports_settled(job_specs, workers):
   if _end_give_up(job_specs):
     return all(worker.get("finished") for worker in workers.values())
   return _all_workers_finished_with_reports(workers)
+
+
+def _report_reads(owner):
+  """Per job: when a saved report first could not be read (`since`), the last try (`last`), and why the
+  engagement ended (`ended`).
+  simplicity: in memory, so a restarted launcher waits the whole bound again; revisit when restarts are frequent."""
+  reads = getattr(owner, "_unread_reports", None)
+  if not isinstance(reads, dict):
+    reads = owner._unread_reports = {}
+  return reads
+
+
+def _wait_for_saved_reports(owner, job_specs, workers, node_reports, ended):
+  """True while the pass of an ended engagement must not be finalized yet: a worker saved a report that cannot be
+  read now. A pass built without it would lose the report for good, and would read as cut short although every
+  worker may have finished."""
+  unread = [address for address, worker in workers.items() if worker.get("report_cid") and address not in node_reports]
+  if not unread:
+    return False
+  reads, job_id, now = _report_reads(owner), job_specs.get("job_id"), owner.time()
+  gave_up = _end_give_up(job_specs)
+  since = (datetime.fromisoformat(gave_up["at"]).timestamp() if gave_up
+           else reads.get(job_id, {}).get("since", now))
+  reads[job_id] = {"since": since, "last": now, "ended": ended}
+  waiting = now - since < REPORT_READ_RETRY_SECONDS
+  owner.P(f"[FINALIZE] {job_id} saved reports unreadable for {unread}: "
+          f"{'retrying later' if waiting else 'finalizing without them'}", color='y')
+  return waiting
 
 
 def _stop_without_pass_report(owner, job_key, job_specs, workers, reason):
@@ -286,9 +319,7 @@ def _stop_if_engagement_ended(owner, job_specs, *, due):
       # finished, canceled and without a report: `stop_confirmation` keeps naming the node unconfirmed
       if not worker.get("finished"):
         worker["finished"] = worker["canceled"] = True
-    # Stored with the caller's next write; `progress` is None because the run was cut short.
-    job_specs["stop_info"] = {**build_stop_info(owner, job_specs, reason, "system"), "progress": None,
-                              "end_gave_up": True}
+    job_specs["stop_info"] = end_give_up_info(owner, job_specs, reason)  # stored with the caller's next write
     return False
   owner._emit_timeline_event(
     job_specs, "engagement_ended", f"Engagement ended ({reason}): job stopped",
@@ -1038,7 +1069,8 @@ def maybe_finalize_pass(owner):
         owner._build_job_archive(job_id, job_specs)
       continue
     gave_up = _end_give_up(job_specs)
-    if gave_up and owner.time() - datetime.fromisoformat(gave_up["at"]).timestamp() >= ENGAGEMENT_END_COLLECT_SECONDS:
+    if gave_up and (not any(worker.get("report_cid") for worker in workers.values()) or owner.time()
+                    - datetime.fromisoformat(gave_up["at"]).timestamp() >= ENGAGEMENT_END_COLLECT_SECONDS):
       _stop_without_pass_report(owner, job_key, job_specs, workers, gave_up["reason"])
       continue
     if is_intermediate_job_status(job_status) and not resumed_automatic_analysis:
@@ -1048,6 +1080,8 @@ def maybe_finalize_pass(owner):
         _resume_finalizing_tail(owner, job_key, job_specs, workers, ref)
         continue
       if not _is_stale_intermediate_recovery_candidate(job_specs, workers, job_status, next_pass_at):
+        continue
+      if owner.time() - _report_reads(owner).get(job_id, {}).get("last", float("-inf")) < REPORT_READ_RETRY_INTERVAL_SECONDS:
         continue
       _record_stale_intermediate_recovery(owner, job_specs, job_status, len(workers))
       set_job_status(job_specs, JOB_STATUS_COLLECTING)
@@ -1091,6 +1125,13 @@ def maybe_finalize_pass(owner):
       gave_up = _end_give_up(job_specs)
       if gave_up and not node_reports:
         continue  # the saved report cannot be read now: retried, not stored as an empty pass
+      # A report that cannot be read may be the one that says the run was cut short, so a single pass still
+      # missing one after the retries counts as cut short once its engagement has ended.
+      ended = gave_up["reason"] if gave_up else None
+      if not gave_up and run_mode != RUN_MODE_CONTINUOUS_MONITORING and set(node_reports) != set(workers):
+        ended = _report_reads(owner).get(job_id, {}).get("ended") or known_end(owner, job_specs)
+      if ended and _wait_for_saved_reports(owner, job_specs, workers, node_reports, ended):
+        continue
       worker_finding_summaries = {
         addr: owner._summarize_worker_findings(report)
         for addr, report in node_reports.items()
@@ -1132,14 +1173,8 @@ def maybe_finalize_pass(owner):
       host_triage = {}
       risk_result = None
       abort_state = _pass_abort_state(aggregated, node_reports)
-      # RM-360: a report that cannot be read may be the one that says the run was cut short, so a single pass with
-      # a missing report counts as cut short once its engagement has ended.
-      if gave_up:
-        abort_state = _cut_short_state(gave_up["reason"])
-      elif run_mode != RUN_MODE_CONTINUOUS_MONITORING and set(node_reports) != set(workers):
-        ended = (engagement_stop_state(owner, job_specs, fresh=True) or {}).get("ended")
-        if ended:
-          abort_state = _cut_short_state(ended)
+      if ended:
+        abort_state = _cut_short_state(ended)
       empty_abort = bool(abort_state and abort_state["empty"])
       if aggregated:
         # The host triage map (report-findings.md §Triage): a closed finding leaves this pass's score and a

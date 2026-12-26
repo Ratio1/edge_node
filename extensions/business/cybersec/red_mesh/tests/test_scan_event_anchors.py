@@ -1493,6 +1493,7 @@ class TestEveryStopIsRecorded(unittest.TestCase):
                                "error_class": "launch_failed", "updated_at": 100.0}}
     owner, repo = MagicMock(), MagicMock()
     owner.ee_addr, owner.cfg_attestation = "launcher-A", {"PRIVATE_KEY": "0x" + "11" * 32}
+    owner.time.return_value = 100.0
     repo.get_job.return_value = job
     owner._get_job_state_repository.return_value = repo
     owner._normalize_job_record.return_value = ("job-1", job)

@@ -355,7 +355,8 @@ class TestSinglePassJobStopsWhenTheEngagementEnds(unittest.TestCase):
     owner.job["workers"]["node-b"] = {"finished": True, "report_cid": "gone", "canceled": True}
     owner._execution_service = lambda: SimpleNamespace(engagement_stop_state=lambda *ref: {
       "generation": 0, "stop_all_at": None, "ended": "engagement_revoked"})
-    maybe_finalize_pass(owner)
+    for owner.now in (100, 340):  # the read is retried first
+      maybe_finalize_pass(owner)
     self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"]), ("STOPPED", "engagement_revoked"))
     self.assertEqual(owner.executor.submissions, [])
 
@@ -543,6 +544,146 @@ class TestAGivenUpNodeNeverLeavesTheJobOpen(unittest.TestCase):
     owner.r1fs.values["worker-report"] = saved
     self.tick(owner, 470)
     self.assert_stopped_once(owner, reports=1)
+
+
+class TestAReportThatFailsAfterTheEndKeepsTheOthers(unittest.TestCase):
+  """The engagement ended; one node cannot store its report, or the launcher cannot read a saved one."""
+
+  def two_nodes(self, ended, **node):
+    owner = EngagementOwner(continuous=False, reason=ended)
+    owner.current_allowed = False
+    owner.job["workers"]["node-b"] = {"start_port": 444, "end_port": 444, **node}
+    owner.ended = ended
+
+    def read(*ref):
+      if owner.ended == "unreadable":
+        raise TenantStoreError("down")
+      return {"generation": 0, "stop_all_at": None, "ended": owner.ended}
+
+    owner._execution_service = lambda: SimpleNamespace(engagement_stop_state=read)
+    return owner
+
+  def tick(self, owner, now):
+    owner.now = now
+    maybe_finalize_pass(owner)
+
+  def failing_upload(self, ended):
+    """node-b cannot store its report. `publish` writes a node's final `:live` row and reconciles it."""
+    owner = self.two_nodes(ended, finished=False)
+    owner.job["workers"]["node-a"] = {"finished": False, "start_port": 443, "end_port": 443}
+    live = {}
+    jobs = owner.chainstore_hgetall
+    owner.chainstore_hgetall = lambda hkey: dict(live) if hkey.endswith(":live") else jobs(hkey)
+    repo = JobStateRepository(owner)
+    owner._get_job_state_repository = lambda: repo
+
+    def publish(node, **row):
+      live[f"job-1:{node}"] = {"job_id": "job-1", "worker_addr": node, "pass_nr": 1, "finished": True, **row}
+      reconcile_workers_from_live(owner, "job-1")
+
+    return owner, publish
+
+  def assert_stopped_with_the_saved_report(self, owner):
+    self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"],
+                      owner.job["stop_info"]["unconfirmed_nodes"]), ("STOPPED", "engagement_revoked", []))
+    [ref] = owner.job["pass_reports"]
+    report = owner.r1fs.values[ref["report_cid"]]
+    self.assertEqual(report["abort_reason"], "run cut short (engagement_revoked)")
+    self.assertEqual(owner.r1fs.values[report["aggregated_report_cid"]]["open_ports"], [443])
+    self.assertEqual([event for event, _ in owner.audit if event == "job_stopped_engagement_ended"],
+                     ["job_stopped_engagement_ended"])
+
+  def test_a_failed_upload_keeps_the_report_the_other_node_saved(self):
+    rows = {"node-b": {"error_class": "report_storage_failed"}, "node-a": {"canceled": True, "report_cid": "worker-report"}}
+    for order in (("node-b", "node-a"), ("node-a", "node-b")):
+      with self.subTest(order=order):
+        owner, publish = self.failing_upload("engagement_revoked")
+        publish(order[0], **rows[order[0]])
+        self.tick(owner, 100)
+        self.assertEqual(owner.job["job_status"], "RUNNING")  # the other node is still waited for
+        publish(order[1], **rows[order[1]])
+        self.tick(owner, 110)
+        self.assert_stopped_with_the_saved_report(owner)
+
+  def test_an_engagement_read_that_fails_at_the_last_row_does_not_leave_the_job_open(self):
+    owner, publish = self.failing_upload("engagement_revoked")
+    publish("node-b", error_class="report_storage_failed")
+    owner.ended, owner.reason = "unreadable", None
+    owner._engagement_stop_reads = {}  # a restarted launcher has no earlier answer either
+    publish("node-a", canceled=True, report_cid="worker-report")
+    store, owner.r1fs.add_json = owner.r1fs.add_json, lambda *args, **kwargs: None
+    self.tick(owner, 110)
+    self.assertEqual(owner.job["job_status"], "COLLECTING")
+    owner.r1fs.add_json = store
+    self.tick(owner, 120)
+    self.assert_stopped_with_the_saved_report(owner)
+
+  def test_a_last_failed_upload_uses_the_end_the_launcher_already_saw_when_the_read_fails(self):
+    owner, publish = self.failing_upload("engagement_revoked")
+    publish("node-a", canceled=True, report_cid="worker-report")
+    self.tick(owner, 100)
+    owner.ended = "unreadable"
+    owner.now = 200
+    publish("node-b", error_class="report_storage_failed")
+    self.tick(owner, 200)
+    self.assert_stopped_with_the_saved_report(owner)
+
+  def test_every_upload_failing_after_the_end_stops_the_job_at_once_without_a_pass_report(self):
+    owner, publish = self.failing_upload("engagement_expired")
+    for node in ("node-a", "node-b"):
+      publish(node, error_class="report_storage_failed")
+    self.tick(owner, 100)
+    self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"],
+                      owner.job["stop_info"]["pass_report_unavailable"], owner.job["pass_reports"]),
+                     ("STOPPED", "engagement_expired", True, []))
+
+  def test_a_failed_upload_under_an_engagement_in_force_stays_a_worker_error(self):
+    owner, publish = self.failing_upload(None)
+    publish("node-b", error_class="report_storage_failed")
+    self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"]), ("STOPPED", "worker_error"))
+
+  def unreadable_report(self):
+    """Both nodes finished normally and saved their reports; then the revoke, and node-b's report does not read."""
+    owner = self.two_nodes("engagement_revoked", finished=True, report_cid="report-b")
+    saved = {**owner.r1fs.values["worker-report"], "start_port": 444, "end_port": 444, "open_ports": [444]}
+    return owner, saved
+
+  def test_a_clean_pass_waits_for_a_saved_report_that_cannot_be_read_yet(self):
+    for later in ("engagement_revoked", "unreadable", "engagement_not_found"):  # what the next engagement read says
+      with self.subTest(later=later):
+        owner, saved = self.unreadable_report()
+        self.tick(owner, 100)
+        owner.ended = later
+        self.tick(owner, 130)
+        self.assertEqual((owner.job["job_status"], owner.job["pass_reports"]), ("COLLECTING", []))
+        owner.r1fs.values["report-b"] = saved
+        self.tick(owner, 160)
+        self.assertEqual(owner.job["job_status"], "FINALIZED")
+        self.assertNotIn("stop_info", owner.job)
+        report = owner.r1fs.values[owner.job["pass_reports"][0]["report_cid"]]
+        self.assertEqual(set(report["worker_reports"]), {"node-a", "node-b"})
+        self.assertEqual(sorted(owner.r1fs.values[report["aggregated_report_cid"]]["open_ports"]), [443, 444])
+
+  def test_a_given_up_pass_waits_for_a_saved_report_that_cannot_be_read_yet(self):
+    owner, saved = self.unreadable_report()
+    owner.job["workers"]["node-c"] = {"finished": False, "start_port": 445, "end_port": 445}
+    for now in (100, 400):  # the grace gives up on node-c
+      self.tick(owner, now)
+    self.assertEqual((owner.job["job_status"], owner.job["pass_reports"]), ("COLLECTING", []))
+    owner.r1fs.values["report-b"] = saved
+    self.tick(owner, 430)
+    self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"]), ("STOPPED", "engagement_revoked"))
+    report = owner.r1fs.values[owner.job["pass_reports"][0]["report_cid"]]
+    self.assertEqual(sorted(owner.r1fs.values[report["aggregated_report_cid"]]["open_ports"]), [443, 444])
+
+  def test_a_report_that_stays_unreadable_ends_the_job_cut_short_at_the_bound(self):
+    owner, _ = self.unreadable_report()
+    for now in (100, 110, 130, 339):
+      self.tick(owner, now)
+      self.assertEqual((owner.job["job_status"], owner.job["pass_reports"]), ("COLLECTING", []))
+    self.assertEqual(owner.r1fs.reads.count("report-b"), 3)  # at 100, 130 and 339, not on every tick
+    self.tick(owner, 370)
+    self.assert_stopped_with_the_saved_report(owner)
 
 
 class SuspendedOwner(EngagementOwner):

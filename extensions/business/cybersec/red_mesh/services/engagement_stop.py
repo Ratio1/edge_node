@@ -98,6 +98,16 @@ def engagement_stop_state(owner, job_specs, *, fresh=False):
   return state
 
 
+def known_end(owner, job_specs):
+  """Why the job's engagement ended, or None. The recent answer comes first: a fresh read that fails or misses the
+  row must not hide an end this node already saw."""
+  for fresh in (False, True):
+    state = engagement_stop_state(owner, job_specs, fresh=fresh)
+    if state and state["ended"]:
+      return state["ended"]
+  return None
+
+
 # The reasons an engagement ends (`_end_reason` in tenancy/administration.py, `contract_expired` with RM-358). A node
 # report carries one back to the launcher, which accepts no other value.
 ENGAGEMENT_END_REASONS = ("engagement_not_found", "engagement_revoked", "engagement_expired", "contract_archived",
