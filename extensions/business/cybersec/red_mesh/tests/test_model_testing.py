@@ -2939,6 +2939,8 @@ class TestModelTestingPersistenceContracts(unittest.TestCase):
       ee_addr="worker-node",
       chainstore_hget=MagicMock(return_value=deepcopy(stored)),
     )
+    owner.chainstore_hset.side_effect = lambda hkey, key, value, **kw: (  # the stop is read back
+      setattr(owner.chainstore_hget, "return_value", value) or True)
     owner.scan_jobs = {}
     owner.model_test_jobs = {}
     owner._normalize_job_record = MagicMock(

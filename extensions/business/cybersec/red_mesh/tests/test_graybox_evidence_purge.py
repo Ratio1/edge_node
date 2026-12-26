@@ -1,4 +1,6 @@
 """RM-060 Phase F: a job purge deletes the graybox evidence blobs its worker reports point at."""
+import shutil
+import tempfile
 import threading
 import unittest
 from copy import deepcopy
@@ -6,7 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from extensions.business.cybersec.red_mesh.models.report_review import ReportReviewState
-from extensions.business.cybersec.red_mesh.services import control
+from extensions.business.cybersec.red_mesh.services import checkpoint, control
+from .test_checkpoint_gc import _live_row, _Owner as _DiskOwner
 from .test_triage_purge import _PurgeOwner, _PurgeRepo
 from .test_triage_store import TENANT_A
 
@@ -233,6 +236,41 @@ class TestPurgeDeletesReportsNamedOnce(unittest.TestCase):
     self.assertIn("job-1:node-b", self.owner.hashes["inst:live"])
     self.assertIn("job-1", self.owner.hashes["inst"])
     self.assert_deleted(control.purge_job(self.owner, "job-1"), "late")
+
+  def test_a_late_row_that_cannot_be_read_leaves_the_purge_partial_and_a_retry_deletes_its_report(self):
+    self.owner.archives["late"] = _worker_report()
+    delete, listing, live = _Repo.delete, self.owner.chainstore_hgetall, "inst:live"
+
+    def publish(repo, cid, **kwargs):
+      self.owner.hashes.setdefault(live, {})["job-1:node-b"] = {"report_cid": "late", "finished": True}
+      return delete(repo, cid, **kwargs)
+
+    def unread(hkey, **kwargs):
+      rows = listing(hkey=hkey, **kwargs)
+      return {key: None for key in rows} if hkey == live else rows
+    with patch.object(_Repo, "delete", publish), patch.object(self.owner, "chainstore_hgetall", unread):
+      result = control.purge_job(self.owner, "job-1")
+    self.assertEqual((result["status"], result.get("error_code")), ("partial", "purge_artifact_delete_failed"), result)
+    self.assertEqual(self.owner.hashes[live]["job-1:node-b"]["report_cid"], "late")
+    self.assertIn("job-1", self.owner.hashes["inst"])
+    self.assert_deleted(control.purge_job(self.owner, "job-1"), "late")
+
+  def test_a_purge_deletes_the_report_that_only_the_final_marker_of_this_node_names(self):
+    folder = tempfile.mkdtemp()
+    self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+    disk = _DiskOwner(folder)
+    for name in ("ee_addr", "get_data_folder", "_get_instance_data_subfolder", "diskapi_save_pickle_to_data",
+                 "diskapi_delete_file", "diskapi_delete_directory"):
+      setattr(self.owner, name, getattr(disk, name))
+    self.record["job_pass"] = 1
+    self.record["workers"] = {disk.ee_addr: {"assignment_revision": 1}}
+    self.owner.archives["stored"] = _worker_report()
+    checkpoint.save_final_marker(disk, "job-1", 1, _live_row(job_id="job-1", cid="stored", revision=1))
+    with patch.object(_Repo, "delete", return_value=False):
+      self.assertEqual(control.purge_job(self.owner, "job-1")["status"], "partial")
+    self.assertIsNotNone(checkpoint.load_final_marker(disk, "job-1", 1))
+    self.assert_deleted(control.purge_job(self.owner, "job-1"), "stored")
+    self.assertIsNone(checkpoint.load_final_marker(disk, "job-1", 1))
 
   def purge_with_a_last_read_of_none(self, then):
     """Purge while `then` runs with the last file delete; every read of the record after it answers None."""

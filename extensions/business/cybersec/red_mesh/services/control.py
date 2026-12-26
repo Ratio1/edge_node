@@ -56,6 +56,9 @@ def _store_stop(owner, job_id, job_specs, context, *, announce):
   written = _write_job_record(owner, job_id, job_specs, context=context)
   if not isinstance(written, dict) or written.get("job_status") != job_specs["job_status"]:
     return False
+  stored = _job_repo(owner).get_job(job_id)  # the writer answers its own payload also when the store took nothing
+  if not isinstance(stored, dict) or any(stored.get(key) != written.get(key) for key in ("job_status", "job_revision")):
+    return False
   if announce:
     soc_status = job_specs.get("soc_event_status")
     emit_lifecycle_event(
@@ -289,9 +292,6 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
       cut_short(job, OPERATOR_STOP_REASON)
   if isinstance(job_specs, dict):
     _name_stored_report(owner, job_id, job_specs)
-  _delete_checkpoints(owner, job_id)
-
-  if isinstance(job_specs, dict):
     # Contract 4 before the first irreversible act. Everything below -- worker cancellation, the
     # SOC lifecycle event, the record write -- is unrecoverable by the caller.
     if ledger is not None:
@@ -324,12 +324,15 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
     owner._emit_timeline_event(job_specs, "stopped", STOP_AND_DELETE_LABEL, actor_type="user")
     if not _store_stop(owner, job_id, job_specs, "stop_and_delete", announce=True):
       return _stop_not_stored()
+    _delete_checkpoints(owner, job_id)  # only now: until the stop is stored, the marker may be all that names a report
     # The stop is stored (other nodes' workers follow on their next poll) and the SOC has been told.
     # A later raise inside the purge must not reach the caller as "nothing happened" -- a retry would
     # stop an already-stopped job and deliver a second stop event.
     if ledger is not None:
       ledger.record(EffectState.DELIVERED)
   else:
+    if not _failed_reads(owner, owner.cfg_instance_id, [job_id]):  # a record that is there may lack the marker's report
+      _delete_checkpoints(owner, job_id)
     owner._log_audit_event("scan_stopped", {"job_id": job_id})
     return {"status": "success", "job_id": job_id, "cids_deleted": 0, "cids_total": 0}
 
@@ -395,6 +398,7 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
   workers = job_specs.get("workers", {})
   if not is_terminal_job_status(job_specs.get("job_status")):
     return {"status": "error", "error_code": "job_running", "detail": "Cannot purge a running job. Stop it first."}
+  _name_stored_report(owner, job_id, job_specs)
 
   cids = set()
   evidence_cids = set()
@@ -652,9 +656,10 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
   all_live = _job_repo(owner).list_live_progress()
   if isinstance(all_live, dict):
     prefix = f"{job_id}:"
-    if any(str(key).startswith(prefix) and isinstance(row, dict) and row.get("report_cid")
-           and row["report_cid"] not in cids | unreadable_reports for key, row in all_live.items()):
-      owner.P(f"Purge incomplete: a node of {job_id} named a report during the purge. CStore kept.", color='r')
+    if _unread_rows(owner, f"{owner.cfg_instance_id}:live", all_live, job_id) or any(
+        str(key).startswith(prefix) and isinstance(row, dict) and row.get("report_cid")
+        and row["report_cid"] not in cids | unreadable_reports for key, row in all_live.items()):
+      owner.P(f"Purge incomplete: a row of {job_id} names a new report or could not be read. CStore kept.", color='r')
       return {
         "status": "partial",
         "job_id": job_id,
@@ -662,7 +667,7 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
         "cids_failed": 1,
         "cids_total": len(cids),
         "error_code": "purge_artifact_delete_failed",
-        "detail": "A node stored a report during the purge. Retry purge later.",
+        "detail": "A progress row names a new report or could not be read. Retry purge later.",
       }
     for key in all_live:
       if key.startswith(prefix):
@@ -726,6 +731,7 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
       "detail": "The job record could not be deleted. Retry purge later.",
     }
   owner.chainstore_hset(hkey=progress_hkey, key=job_id, value=None)
+  _delete_checkpoints(owner, job_id)
 
   owner.P(f"Purged job {job_id}: {deleted}/{len(cids)} CIDs deleted.")
   owner._log_audit_event("job_purged", {"job_id": job_id, "cids_deleted": deleted, "cids_total": len(cids)})

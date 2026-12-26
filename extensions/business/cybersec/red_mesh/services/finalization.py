@@ -34,7 +34,7 @@ from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy.execution import binding_from_record
 from ..tenancy.identity import IdentityStoreError
 from ..tenancy.ports import TenantStoreError
-from .control import _delete_checkpoints, _name_stored_report, stop_monitoring
+from .control import _name_stored_report, stop_monitoring
 from .engagement_stop import (
   CUT_SHORT_REASONS, ENGAGEMENT_END_REASONS, OPERATOR_STOP_REASON, STOP_ALL_REASON, cut_short, engagement_in_force,
   engagement_stop_state, keep_end, known_end, overdue_nodes, stop_all_due, stop_confirmation,
@@ -470,8 +470,7 @@ def _stop_if_engagement_ended(owner, job_specs, *, due):
       and any(worker.get("report_cid") for worker in job_specs["workers"].values())):
     for thread in (getattr(owner, "scan_jobs", None) or {}).get(job_id, {}).values():
       cut_short(thread, reason)
-    _name_stored_report(owner, job_id, job_specs)
-    _delete_checkpoints(owner, job_id)  # as a hard stop does (RM-201)
+    _name_stored_report(owner, job_id, job_specs)  # its marker goes with the checkpoint cleanup, once this is stored
     for worker in job_specs["workers"].values():
       # finished, canceled and without a report: `stop_confirmation` keeps naming the node unconfirmed
       if not worker.get("finished"):
