@@ -14,7 +14,9 @@ from ..constants import (
   JOB_STATUS_RUNNING, JOB_STATUS_SCHEDULED_FOR_STOP, JOB_STATUS_STOPPED, RUN_MODE_CONTINUOUS_MONITORING,
 )
 from ..model_testing.constants import MODEL_TEST_JOB_TYPE, MODEL_TEST_PHASE_CANCELED, is_model_test_job
+from ..models import WorkerProgress
 from ..repositories import JobStateRepository
+from . import checkpoint
 from .reconciliation import _matched_live_progress, _safe_int, build_stop_info, excused_end
 
 STOP_ALL_REASON = "engagement_stop_all"
@@ -160,12 +162,24 @@ def _confirmed(job_specs, node, live_rows):
   return bool(live is not None and live.finished)
 
 
+def stored_report_marker(owner, job_specs):
+  """The final checkpoint marker of this node's part of the current pass, or None: it names a report this node stored."""
+  entry = (job_specs.get("workers") or {}).get(owner.ee_addr) or {}
+  marker = checkpoint.load_final_marker(owner, job_specs.get("job_id"), _safe_int(job_specs.get("job_pass", 1), 1))
+  if marker and marker["assignment_revision_seen"] == _safe_int(entry.get("assignment_revision", 1), 1):
+    return {"canceled": True, **marker}  # a marker of older code does not say it: a stopped job counts as cut short
+  return None
+
+
 def confirm_idle_node(owner, job_specs):
   """RM-362: this node runs no thread of a STOPPED job but never closed it (it restarted, or never started one), so
   it publishes its finished row here. Call it only when `scan_jobs` does not hold the job. A model test is confirmed
   while its stop is scheduled, and only when `model_test_jobs` does not hold it: its launcher ends it on this row.
 
   An entry already marked finished is left alone: it is a confirmation, or the stop-time mark of older code.
+
+  A pass whose report was stored before a restart has a final checkpoint marker. When the row does not name that
+  report, it is published from the marker: nothing else names the file.
   """
   repo = _job_repo(owner)
   job_id, node = job_specs.get("job_id"), owner.ee_addr
@@ -176,14 +190,22 @@ def confirm_idle_node(owner, job_specs):
     return
   key = f"{job_id}:{node}"
   row = repo.get_live_progress(key)
-  if _confirmed(job_specs, node, {key: row}):
+  pass_nr, revision = _safe_int(job_specs.get("job_pass", 1), 1), _safe_int(entry.get("assignment_revision", 1), 1)
+  kept = row if isinstance(row, dict) and row.get("pass_nr") == pass_nr else {"phase": "done"}
+  marker = None if model_test or kept.get("report_cid") else stored_report_marker(owner, job_specs)
+  if marker is None and _confirmed(job_specs, node, {key: row}):
     return
   if row is None and key in (repo.list_live_progress() or {}):
     return  # listed but unreadable: it may name a report, so it is not overwritten
   if (repo.get_job(job_id) or {}).get("job_status") != stopping:
     return  # purged meanwhile: a row now would outlive the job
-  pass_nr, now = _safe_int(job_specs.get("job_pass", 1), 1), owner.time()
-  kept = row if isinstance(row, dict) and row.get("pass_nr") == pass_nr else {"phase": "done"}
+  now = owner.time()
+  if marker is not None:
+    kept = {**{name: marker[name] for name in WorkerProgress.__dataclass_fields__ if name in marker},
+            "phase": "done", "progress": 100.0}
+    # As after a close: when the job is deleted meanwhile, `_maybe_drop_deleted_reports` removes the row and the file.
+    owner.completed_jobs_reports[job_id] = {"marker": {}}
+    owner._stored_report_cids[job_id] = marker["report_cid"]
   if model_test:
     kept = {"model_test_summary": job_specs.get("model_test_summary"), **kept, "phase": MODEL_TEST_PHASE_CANCELED,
             "scan_type": MODEL_TEST_JOB_TYPE, "job_type": MODEL_TEST_JOB_TYPE, "error_class": entry.get("error_class"),
@@ -191,8 +213,8 @@ def confirm_idle_node(owner, job_specs):
             "progress_sequence": _safe_int((row or {}).get("progress_sequence"), 0) + 1}
   repo.put_live_progress_model({
     **kept, "job_id": job_id, "worker_addr": node, "pass_nr": pass_nr,
-    "assignment_revision_seen": _safe_int(entry.get("assignment_revision", 1), 1),
-    "finished": True, "canceled": True, "updated_at": now, "last_seen_at": now})
+    "assignment_revision_seen": revision,
+    "finished": True, "canceled": marker is None or marker["canceled"], "updated_at": now, "last_seen_at": now})
   owner.P(f"Confirmed the stop of job {job_id}: this node runs no thread of it")
 
 
@@ -236,7 +258,10 @@ def stop_confirmation(job_specs, live_rows, now):
 
 
 def stop_all_due(job_specs, state):
-  return state is not None and state["generation"] > (job_specs.get("engagement_stop_generation") or 0)
+  """A stop-all newer than the generation the job was launched under; one stored with a wrong type counts as 0, so
+  every stop-all covers that job."""
+  launched = job_specs.get("engagement_stop_generation")
+  return state is not None and state["generation"] > (launched if type(launched) is int else 0)
 
 
 def halt_reason(job_specs, state):
@@ -304,24 +329,25 @@ def engagement_jobs(owner, tenant_id, engagement_id):
 
 
 def serve_stop_all(owner, data):
-  """The serving node, after the row write landed: list the engagement's jobs, audit this call, then stop the
-  jobs it launched (before the answer). `data` is the administration answer.
+  """The serving node, after the row write landed: list the jobs the stop covers, audit this call, then stop
+  the ones it launched (before the answer). `data` is the administration answer.
 
   Every serving call writes one audit event with its request id and `replayed`. The audit log is per node and in
   memory, so it cannot be exactly once: a retry shows as a duplicate `replayed: true` event, and nothing is lost
   (a first call whose read-back or serving failed is retried as a replay and audited then).
   """
   from .finalization import stop_for_stop_all  # finalization imports this module
-  jobs = engagement_jobs(owner, data["tenantId"], data["engagementId"])
+  state = {"generation": data["stopAllGeneration"], "stop_all_at": data["stopAllAt"]}
+  # A replay can come after a resume: a job launched since then is not covered by this stop.
+  jobs = [job for job in engagement_jobs(owner, data["tenantId"], data["engagementId"]) if stop_all_due(job, state)]
   listed = [{"jobId": job.get("job_id"), "launcher": job.get("launcher"), "jobStatus": job.get("job_status")}
             for job in jobs]
   owner._log_audit_event("engagement_stop_all", {
     "tenant_id": data["tenantId"], "engagement_id": data["engagementId"], "reason": data["stopAllReason"],
     "actor": data["actor"], "job_count": len(listed), "request_id": data["requestId"], "replayed": data["replayed"],
     "confirmed": data.get("confirmed", True)})
-  state = {"generation": data["stopAllGeneration"], "stop_all_at": data["stopAllAt"]}
   for job in jobs:
-    if job.get("launcher") == getattr(owner, "ee_addr", None) and stop_all_due(job, state):
+    if job.get("launcher") == getattr(owner, "ee_addr", None):
       stop_for_stop_all(owner, job, state)
   return {"engagementId": data["engagementId"], "stopAllAt": data["stopAllAt"], "replayed": data["replayed"],
           "jobs": listed}

@@ -894,6 +894,32 @@ class TestLaunchProofGate(unittest.TestCase):
         self.assertEqual(len(stored), 2)  # the credentials and the config that names them
         self.assertEqual(sorted(call.args[0] for call in deleted.call_args_list), stored if removed else [])
 
+  def test_an_unconfirmed_record_write_refuses_the_launch_only_when_the_record_is_provably_absent(self):
+    plugin_cls = test_api.TestPhase2PassFinalization()._get_plugin_class()
+    cases = (("present", True, ["job-gate"], False), ("absent", False, [], True),
+             ("listing fails", False, RuntimeError("store down"), False))
+    for attesting, (case, landed, keys, refused) in ((on, case) for on in (True, False) for case in cases):
+      with self.subTest(case, attesting=attesting):
+        plugin, stored, jobs = self._plugin(**({} if attesting else {"PRIVATE_KEY": "", "REGISTRY_ADDRESS": ""})), [], {}
+        plugin.r1fs.add_json.side_effect = lambda *args, **kwargs: stored.append(f"QmCID{len(stored)}") or stored[-1]
+        plugin.chainstore_hset.side_effect = lambda hkey, key, value: landed and jobs.update({key: value}) or False
+        plugin.chainstore_hget.side_effect = lambda hkey, key: deepcopy(jobs.get(key))
+        plugin.chainstore_hkeys.side_effect = [keys]
+        plugin._job_record_deleted = lambda job_id: plugin_cls._job_record_deleted(plugin, job_id)
+        type(plugin)._write_job_record = plugin_cls._write_job_record
+        with patch.object(launch_api, "emit_lifecycle_event") as emitted, \
+             patch.object(ArtifactRepository, "delete") as deleted:
+          result = test_api.TestPhase1ConfigCID()._launch_webapp(plugin)
+        self.assertEqual(len(stored), 2)  # the credentials and the config that names them
+        self.assertEqual(sorted(call.args[0] for call in deleted.call_args_list), stored if refused else [])
+        self.assertEqual((result.get("error"), result.get("status_code"), result.get("reason")),
+                         (None, None, None) if not refused else
+                         ("attestation_not_recordable", 409, "intent_not_recorded") if attesting else
+                         ("job_config_store_failed", None, None))
+        self.assertEqual(emitted.called, not refused)
+        self.assertEqual([event for event in self._audited(plugin) if event in ("scan_launched", "launch_refused")],
+                         ["scan_launched"] if not refused else ["launch_refused"] if attesting else [])
+
   def _launch_on_a_store(self, emit):
     """Launch through the real guarded record write on a store that reads back; `emit(job_specs, jobs)` stands in
     for the SOC delivery. Answers the launch result and the stored job."""

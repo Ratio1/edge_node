@@ -475,6 +475,30 @@ class TestServingNode(unittest.TestCase):
     self.assertEqual([(details["request_id"], details["replayed"]) for event, details in owner.audit
                       if event == "engagement_stop_all"], [(data["requestId"], True)])
 
+  def test_a_replay_after_a_resume_lists_only_the_jobs_the_stop_covers(self):
+    owner = LauncherOwner(StopStateService(generation=1)).running_pass()
+    stopping = dict(owner.job, job_id="job-2", launcher="node-b", job_status="SCHEDULED_FOR_STOP")
+    jobs = [dict(owner.job, launcher="node-b"), stopping]
+    owner.chainstore_hgetall = lambda hkey: {job["job_id"]: dict(job) for job in jobs}
+    data = self.stop_all_data(owner)
+    for replayed in (False, True):
+      with self.subTest(replayed=replayed):
+        answer = serve_stop_all(owner, {**data, "replayed": replayed})
+        self.assertEqual([(job["jobId"], job["jobStatus"]) for job in answer["jobs"]],
+                         [("job-1", "RUNNING"), ("job-2", "SCHEDULED_FOR_STOP")])
+        self.assertEqual((owner.audit[-1][0], owner.audit[-1][1]["job_count"]), ("engagement_stop_all", 2))
+      jobs.append(dict(owner.job, job_id="job-3", engagement_stop_generation=1))  # launched after a resume
+
+  def test_a_job_whose_stored_generation_has_a_wrong_type_is_listed_audited_and_stopped(self):
+    for generation in ("1", [1], {}, True):
+      with self.subTest(generation=generation):
+        owner = self.owner()
+        owner.job["engagement_stop_generation"] = generation
+        answer = serve_stop_all(owner, self.stop_all_data(owner))
+        self.assertEqual([job["jobId"] for job in answer["jobs"]], ["job-1", "job-2"])
+        self.assertIn("engagement_stop_all", [event for event, _ in owner.audit])
+        self.assertEqual(owner.job["job_status"], "STOPPED")
+
 
 class TestStopAllEndpoint(unittest.TestCase):
   """The real plugin endpoint: signature, the row write, the answer shape and one audit per stop-all."""

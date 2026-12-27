@@ -63,6 +63,7 @@ def _owner(**kwargs):
     "r1fs": MagicMock(),
     "chainstore_hset": MagicMock(),
     "chainstore_hgetall": MagicMock(return_value={}),
+    "_job_record_deleted": MagicMock(return_value=False),
   }
   defaults.update(kwargs)
   return SimpleNamespace(**defaults)
@@ -1269,6 +1270,20 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
           launch_model_test(owner, **_valid_launch_kwargs(), execution_context=_context())
         self.assertEqual(sorted(call.args[0] for call in removed.call_args_list),
                          ["QmConfigCID", "QmSecretCID"] if deleted else [])
+
+  def test_a_model_test_whose_record_was_not_stored_answers_an_error_and_removes_its_files(self):
+    write = "extensions.business.cybersec.red_mesh.model_testing.launch._write_job_record"
+    for deleted, answer, lost in ((True, {}, True), (False, None, True), (False, {}, False)):
+      with self.subTest(deleted=deleted, answer=answer):
+        owner = _owner(cfg_model_testing={"ENABLED": True}, _job_record_deleted=MagicMock(return_value=deleted))
+        owner.r1fs.add_json.side_effect = ["QmSecretCID", "QmConfigCID"]
+        with patch.object(ArtifactRepository, "delete") as removed, patch(write, return_value=answer):
+          result = launch_model_test(owner, **_valid_launch_kwargs(), execution_context=_context())
+        self.assertEqual(result.get("error"), "storage_error" if lost else None)
+        self.assertEqual(sorted(call.args[0] for call in removed.call_args_list),
+                         ["QmConfigCID", "QmSecretCID"] if lost else [])
+        live = [call for call in owner.chainstore_hset.call_args_list if call.kwargs["hkey"] == "instance:live"]
+        self.assertEqual(len(live), 0 if lost else 1)
 
   def test_launch_resolves_llm_evaluator_preset_secret_from_env(self):
     owner = _owner(
@@ -2924,6 +2939,8 @@ class TestModelTestingPersistenceContracts(unittest.TestCase):
       ee_addr="worker-node",
       chainstore_hget=MagicMock(return_value=deepcopy(stored)),
     )
+    owner.chainstore_hset.side_effect = lambda hkey, key, value, **kw: (  # the stop is read back
+      setattr(owner.chainstore_hget, "return_value", value) or True)
     owner.scan_jobs = {}
     owner.model_test_jobs = {}
     owner._normalize_job_record = MagicMock(

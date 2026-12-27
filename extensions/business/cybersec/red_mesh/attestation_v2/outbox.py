@@ -191,8 +191,12 @@ def row_file_sha256(row):
   return row.get("content_sha256") or display.get("reportSha256")
 
 
+class ItemReplaced(Exception):
+  """The item changed while its anchor body was stored: no row was written."""
+
+
 def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_type, item_type, payload, occurred_at,
-                 account_id=None, display=None, stored_at=None, later=False):
+                 account_id=None, display=None, stored_at=None, later=False, unchanged=None):
   """Write the anchor of one event once; returns its row once confirmed, or None when the deployment has no
   attestation key.
 
@@ -209,6 +213,8 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
   marks a row the backfill action wrote (`later`) or one written or attested over `LATE_SECONDS` after that; the
   chain's time joins it as `anchored_at` (`_advance`). Only `later` marks the body as well, and never the body of an
   event without a file: its hash is what goes on chain, so every writer must build the same one.
+
+  `unchanged()` is asked once the body is stored: False writes no row, unpins the body and raises `ItemReplaced`.
 
   A row that landed while the body was stored wins and the body this call stored is unpinned.
   simplicity: two writers that both pass that check in the same instant each pin a body (same content, its own CID)
@@ -245,6 +251,8 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
         pass  # best effort, as below
     return _confirm_anchor(owner, tenant_id, event_key, raced)
   try:
+    if unchanged is not None and not unchanged():
+      raise ItemReplaced()
     row = store.put_attest(tenant_id, event_key, {
       "hash": hash_hex, **({"body_hash": body_hash} if hash_hex != body_hash else {}), "cid": cid, "tx_hash": None, "status": QUEUED, "attempts": 0, "last_error": None,
       "tenant_id": tenant_id, "event_key": str(event_key), "subject_id": subject_id,

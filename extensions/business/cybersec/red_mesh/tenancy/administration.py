@@ -937,7 +937,7 @@ class TenantAdministrationService:
     engagement is bound to, read from the tenant, and it must be the contract in force.
     """
     if row["active"] is not True:
-      raise AdministrationDenied(400, "engagement_revoked")
+      raise AdministrationDenied(400, "engagement_revoked", **self._replacement_details(row))
     self._refuse_replaced(row)
     # RM-248: revoked, not yet valid, expired, then suspended.
     now = self.clock()
@@ -1018,6 +1018,16 @@ class TenantAdministrationService:
     # A damaged replacement row still refuses; it is named only by a valid id.
     raise AdministrationDenied(409, "engagement_replaced",
                                **({"replacedBy": replaced_by} if valid_engagement_id(replaced_by) else {}))
+
+  def _replacement_details(self, row):
+    """The details `_refuse_replaced` answers for `row`; empty when nothing replaces it or that cannot be read."""
+    try:
+      self._refuse_replaced(row)
+    except AdministrationDenied as exc:
+      return exc.details
+    except TenantStoreError:
+      pass
+    return {}
 
   def _entry_environment(self, entry):
     """RM-131: the registered asset's environment for the launch policy. The asset is locked once

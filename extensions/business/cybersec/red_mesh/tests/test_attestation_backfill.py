@@ -58,11 +58,15 @@ class _BackfillCase(_AnchorCase):
     wallet.start()
     self.addCleanup(wallet.stop)
 
-  def preview(self, actor=None):
-    return ok(self, self.plugin.preview_attestation_backfill(actor or self.actor))
+  def preview(self, actor=None, unreadable=()):
+    data = ok(self, self.plugin.preview_attestation_backfill(actor or self.actor))
+    self.assertEqual(data.pop("unreadable_tenants"), list(unreadable))
+    return data
 
-  def run_backfill(self):
-    return ok(self, self.plugin.run_attestation_backfill(self.actor))
+  def run_backfill(self, unreadable=()):
+    data = ok(self, self.plugin.run_attestation_backfill(self.actor))
+    self.assertEqual(data.pop("unreadable_tenants"), list(unreadable))
+    return data
 
   def listed(self):
     return [event["eventKey"] for event in self.preview()["events"]]
@@ -158,6 +162,206 @@ class TestPreviewAndRun(_BackfillCase):
     self.plugin.cfg_attestation = {"PRIVATE_KEY": KEY}
 
     self.assertLessEqual({"%s:c_1:activated:1" % tenant_id, activated}, set(self.listed()))
+
+  def damage(self, kind, *ids, **fields):
+    """Store the row with a wrong field; answers the call that puts it back."""
+    row = self.repo.get(kind, *ids)
+    hkey, key = self.repo._location(kind, ids)
+    self.plugin.chainstore_hset(hkey=hkey, key=key, value={**row, **fields})
+    return lambda: self.plugin.chainstore_hset(hkey=hkey, key=key, value=row)
+
+  def test_a_tenant_with_an_unreadable_row_is_skipped_and_named_and_a_later_run_anchors_it(self):
+    with before_anchoring():
+      others = [self.plain_tenant(), self.plain_tenant()]
+      tenant_id = self.plain_tenant()
+      engagement_id = ok(self, self.engagement_with(tenant_id))["engagementId"]
+      document_id = ok(self, self.add(tenant_id, engagement_id, PNG_B))["document"]["documentId"]
+      for number, tenant in enumerate((tenant_id, *others)):
+        self.signed_row(tenant, "job-%d:1:1" % number)
+      whole = self.listed()
+      rest = [event["eventKey"] for event in self.preview()["events"] if event["tenantId"] != tenant_id]
+      self.assertLess(len(rest), len(whole))
+      for kind, ids, fields in (("tenant", (tenant_id,), {"active": "yes"}),
+                                ("tenant", (tenant_id,), {"contracts": "damaged"}),
+                                ("supporting_document", (tenant_id, engagement_id, document_id), {"document_kind": 7}),
+                                ("engagement", (tenant_id, engagement_id), {"engagement_hash": "0" * 64})):
+        with self.subTest(kind=kind, fields=fields):
+          repair = self.damage(kind, *ids, **fields)
+          unreadable = [{"tenant_id": tenant_id, "record_kind": kind}]
+          self.events.clear()
+          data = self.preview(unreadable=unreadable)
+          self.assertEqual(([event["eventKey"] for event in data["events"]], data["total"]), (rest, len(rest)))
+          self.assertIn(("attestation_backfill_unreadable", {"unreadable_tenants": unreadable}), self.events)
+          if kind != "engagement":
+            repair()
+
+      self.events.clear()
+      self.assertEqual(self.run_backfill(unreadable=unreadable),
+                       {"total": len(rest), "created": len(rest), "failed": 0, "running": False})
+
+      self.assertIn(("attestation_backfill_unreadable", {"unreadable_tenants": unreadable}), self.events)
+      self.assertEqual(self.outbox(tenant_id), {})
+      repair()
+      left = len(whole) - len(rest)
+      self.assertEqual(self.run_backfill(), {"total": left, "created": left, "failed": 0, "running": False})
+      self.assertEqual(self.listed(), [])
+
+  def test_an_unreadable_account_profile_holds_back_only_the_certificates_of_its_account(self):
+    with before_anchoring():
+      self.plain_tenant()
+      key = self.certificate()["document_id"]
+      rest = [listed for listed in self.listed() if listed != key]
+      repair = self.damage("account_profile", self.actor["account_id"], qualifications="damaged")
+      unreadable = [{"tenant_id": None, "record_kind": "account_profile"}]
+
+      self.assertEqual([event["eventKey"] for event in self.preview(unreadable=unreadable)["events"]], rest)
+
+      repair()
+      self.assertIn(key, self.listed())
+
+  def two_tenants(self):
+    """Two tenants with one signed report each; `(damaged one, event keys of the other)`."""
+    tenant_id, other = self.plain_tenant(), self.plain_tenant()
+    self.signed_row(tenant_id, "job-1:1:1")
+    self.signed_row(other, "job-2:1:1")
+    return tenant_id, [event["eventKey"] for event in self.preview()["events"] if event["tenantId"] == other]
+
+  def test_a_damaged_signed_report_row_holds_back_its_tenant_only_and_is_named(self):
+    hkey = report_upload._hkeys(self.plugin)[1]
+    with before_anchoring():
+      tenant_id, rest = self.two_tenants()
+      whole = self.listed()
+      good = self.store.data[(hkey, "job-1:1:1")]
+      for fields in ({"signers": ["x"]}, {"signers": 7}, {"sha256": ["x"]}, {"sha256": "x"}, {"sha256": None},
+                     {"uploaded_at": "invalid"}, {"uploaded_at": None}):
+        with self.subTest(fields=fields):
+          self.store.data[(hkey, "job-1:1:1")] = {**good, **fields}
+          unreadable = [{"tenant_id": tenant_id, "record_kind": "signed_report"}]
+          self.assertEqual([event["eventKey"] for event in self.preview(unreadable=unreadable)["events"]], rest)
+      for row in ({**good, "tenant_id": ["x"]}, "x", None):  # nobody can tell whose row this is
+        with self.subTest(row=row):
+          self.store.data[(hkey, "job-1:1:1")] = row
+          unreadable = [{"tenant_id": None, "record_kind": "signed_report"}]
+          self.assertEqual([event["eventKey"] for event in self.preview(unreadable=unreadable)["events"]],
+                           [key for key in whole if key != "job-1:1:1"])
+      left = len(whole) - 1
+      self.assertEqual(self.run_backfill(unreadable=unreadable),
+                       {"total": left, "created": left, "failed": 0, "running": False})
+      self.store.data[(hkey, "job-1:1:1")] = good
+      self.assertEqual(self.listed(), ["job-1:1:1"])
+
+  def test_two_damaged_rows_of_one_kind_are_one_entry_of_the_tenant(self):
+    with before_anchoring():
+      tenant_id, rest = self.two_tenants()
+      for key in ("job-1:1:1", "job-3:1:1"):
+        self.signed_row(tenant_id, key, signers=["x"])
+      data = self.preview(unreadable=[{"tenant_id": tenant_id, "record_kind": "signed_report"}])
+      self.assertEqual([event["eventKey"] for event in data["events"]], rest)
+
+  def after_the_plan(self, change):
+    plan = backfill.plan
+
+    def then_changed(*args):
+      planned = plan(*args)
+      change()
+      return planned
+    return patch.object(backfill, "plan", then_changed)
+
+  def test_a_row_damaged_after_the_plan_holds_back_its_tenant_and_the_run_goes_on(self):
+    for name, change in (
+        ("signed report", lambda tenant_id: self.signed_row(tenant_id, "job-1:1:1", signers=["x"])),
+        ("tenant", lambda tenant_id: self.damage("tenant", tenant_id, schemaVersion=2)),
+        ("tenant gone", lambda tenant_id: self.store.data.pop(self.repo._location("tenant", (tenant_id,))))):
+      with self.subTest(name), before_anchoring():
+        self.store.data = {field: row for field, row in self.store.data.items() if field[0] == "deployment:auth"}
+        tenant_id, rest = self.two_tenants()
+        with self.after_the_plan(lambda: change(tenant_id)):
+          data = ok(self, self.plugin.run_attestation_backfill(self.actor))
+        self.assertEqual(data["unreadable_tenants"], [{"tenant_id": tenant_id, "record_kind": "signed_report"}])
+        self.assertEqual((data["failed"], "stoppedOnFailure" in data), (0, False))
+        self.assertLessEqual(set(rest), {row["event_key"] for row in self.all_rows().values()})
+        self.assertIn(("attestation_backfill_unreadable", {"unreadable_tenants": data["unreadable_tenants"]}), self.events)
+
+  def test_a_tenant_deleted_while_the_plan_is_made_holds_back_only_itself(self):
+    with before_anchoring():
+      tenant_id, rest = self.two_tenants()
+      hkey, key = self.repo._location("tenant", (tenant_id,))
+      real = self.plugin.chainstore_hget
+      with patch.object(self.plugin, "chainstore_hget", lambda **kwargs: None if kwargs["key"] == key else real(**kwargs)):
+        data = self.preview(unreadable=[{"tenant_id": tenant_id, "record_kind": "tenant"}])
+      self.assertEqual([event["eventKey"] for event in data["events"]], rest)
+
+  def test_a_listed_row_that_reads_none_is_named_and_a_deleted_one_is_not(self):
+    with before_anchoring():
+      tenant_id, rest = self.two_tenants()
+      engagement_id = ok(self, self.engagement_with(tenant_id))["engagementId"]
+      document_id = ok(self, self.add(tenant_id, engagement_id, PNG_B))["document"]["documentId"]
+      whole = self.listed()
+      for kind, ids in (("tenant", (tenant_id,)), ("engagement", (tenant_id, engagement_id)),
+                        ("supporting_document", (tenant_id, engagement_id, document_id))):
+        with self.subTest(kind=kind):
+          field = self.repo._location(kind, ids)
+          row, self.store.data[field] = self.store.data[field], None
+          data = self.preview(unreadable=[{"tenant_id": tenant_id, "record_kind": kind}])
+          self.assertEqual([event["eventKey"] for event in data["events"]], rest)
+          listed = [key for hkey, key in self.store.data if (hkey, key) != field]
+          with patch.object(self.plugin, "chainstore_hkeys", lambda hkey: listed):  # deleted between listing and read
+            self.preview()
+          self.store.data[field] = row
+      self.assertEqual(self.listed(), whole)
+
+  def test_a_profile_that_reads_none_or_has_an_invalid_upload_date_holds_back_its_certificates_only(self):
+    with before_anchoring():
+      self.plain_tenant()
+      key = self.certificate()["document_id"]
+      rest = [listed for listed in self.listed() if listed != key]
+      field = self.repo._location("account_profile", (self.actor["account_id"],))
+      good = self.store.data[field]
+      qualification = good["qualifications"][0]
+      invalid = {**good, "qualifications": [
+        {**qualification, "certificate": {**qualification["certificate"], "uploaded_at": "invalid"}}]}
+      for row in (None, invalid):
+        with self.subTest(row=row):
+          self.store.data[field] = row
+          data = self.preview(unreadable=[{"tenant_id": None, "record_kind": "account_profile"}])
+          self.assertEqual([event["eventKey"] for event in data["events"]], rest)
+
+  def test_a_store_that_answers_none_for_every_row_refuses_the_whole_list(self):
+    with before_anchoring():
+      self.tenant_with_engagement()
+      hkey = self.repo._location("tenant", ("any",))[0]
+      real_get, real_all = self.plugin.chainstore_hget, self.plugin.chainstore_hgetall
+      with patch.object(self.plugin, "chainstore_hget", lambda **kwargs: None if kwargs["hkey"] == hkey else real_get(**kwargs)), \
+           patch.object(self.plugin, "chainstore_hgetall", lambda **kwargs: {
+             key: None if kwargs["hkey"] == hkey else row for key, row in real_all(**kwargs).items()}):
+        for call in (self.plugin.preview_attestation_backfill, self.plugin.run_attestation_backfill):
+          refused(self, call(self.actor), 503, "unavailable")
+
+  def test_a_store_that_cannot_be_read_refuses_the_whole_list(self):
+    with before_anchoring():
+      self.tenant_with_engagement()
+      self.certificate()
+      real_get, real_all = self.plugin.chainstore_hget, self.plugin.chainstore_hgetall
+
+      def failing(real, kind, skip):
+        """`real` that raises once it is asked for a row of `kind`, after `skip` good answers."""
+        calls = []
+
+        def read(hkey, key=None):
+          if key is None or str(key).startswith('["%s"' % kind):
+            calls.append(key)
+            if len(calls) > skip:
+              raise OSError("store down")
+          return real(hkey=hkey) if key is None else real(hkey=hkey, key=key)
+        return read
+      cases = {"tenant row": ("chainstore_hget", failing(real_get, "tenant", 0)),
+               "profile row": ("chainstore_hget", failing(real_get, "account_profile", 0)),
+               "engagement listing": ("chainstore_hgetall", failing(real_all, "", 2))}
+      for name, (method, broken) in cases.items():
+        with self.subTest(name), patch.object(self.plugin, method, broken):
+          for call in (self.plugin.preview_attestation_backfill, self.plugin.run_attestation_backfill):
+            refused(self, call(self.actor), 503, "unavailable")
+      self.assertEqual(self.all_rows(), {})
 
   def test_a_second_run_on_another_node_creates_no_new_anchor(self):
     with before_anchoring():
@@ -294,7 +498,7 @@ class TestPreviewAndRun(_BackfillCase):
       self.assertEqual(self.run_backfill(), {"total": len(keys) - 1, "created": len(keys) - 1, "failed": 0,
                                              "running": False})
 
-  def test_a_signed_report_that_cannot_be_read_stops_the_run_as_failed(self):
+  def test_a_signed_report_that_cannot_be_read_holds_back_its_tenant(self):
     real, hkey = self.plugin.chainstore_hget, report_upload._hkeys(self.plugin)[1]
 
     def unreadable(**kwargs):
@@ -310,10 +514,10 @@ class TestPreviewAndRun(_BackfillCase):
         self.assertEqual(self.listed(), jobs)
 
         with patch.object(self.plugin, "chainstore_hget", unreadable):
-          self.assertEqual(self.run_backfill(), {"total": 2, "created": 0, "failed": 1, "running": False,
-                                                 "stoppedOnFailure": True})
+          self.assertEqual(self.run_backfill(unreadable=[{"tenant_id": tenant_id, "record_kind": "signed_report"}]),
+                           {"total": 2, "created": 0, "failed": 0, "running": False})
         if purged:
-          self.plugin.chainstore_hset(hkey=hkey, key=jobs[0], value=None)
+          del self.store.data[(hkey, jobs[0])]  # as ChainStore: a deleted field is not listed any more
         left = jobs[1:] if purged else jobs
         self.assertEqual(self.listed(), left)
         self.assertEqual(self.run_backfill(), {"total": len(left), "created": len(left), "failed": 0,
@@ -338,6 +542,46 @@ class TestPreviewAndRun(_BackfillCase):
         self.assertEqual(self.run_backfill(), {"total": 2, "created": 1, "failed": 0, "running": False})
       self.assertNotIn(jobs[0], {row["event_key"] for row in self.all_rows().values()})
       self.assertEqual(self.listed(), [])
+
+  def test_a_signed_report_replaced_since_the_plan_is_anchored_with_the_hash_of_the_stored_file(self):
+    key, stored = "job-1:1:1", "6b" * 32
+    with before_anchoring():
+      tenant_id = self.plain_tenant()
+      self.run_backfill()  # the tenant's own events
+      self.signed_row(tenant_id, key)
+      plan = backfill.plan
+
+      def then_replaced(*args):
+        planned = plan(*args)
+        self.signed_row(tenant_id, key, sha256=stored)  # another node filed its own upload as the same revision
+        return planned
+
+      with patch.object(backfill, "plan", then_replaced):
+        self.assertEqual(self.run_backfill(), {"total": 1, "created": 1, "failed": 0, "running": False})
+      row = self.outbox(tenant_id)[key]
+      self.assertEqual((row["hash"], row["content_sha256"]), (stored, stored))
+      self.assertEqual(self.r1fs.bodies[row["cid"]]["payload"]["file_sha256"], stored)
+
+  def test_a_signed_report_replaced_while_its_body_is_stored_is_left_for_the_next_run(self):
+    key, stored = "job-1:1:1", "6b" * 32
+    with before_anchoring():
+      tenant_id = self.plain_tenant()
+      self.run_backfill()  # the tenant's own events
+      self.signed_row(tenant_id, key)
+      add, bodies = self.r1fs.add_json, set(self.r1fs.bodies)
+      self.r1fs.delete_file = lambda cid, **kwargs: self.r1fs.bodies.pop(cid, None) is not None
+
+      def then_replaced(*args, **kwargs):
+        cid = add(*args, **kwargs)
+        self.signed_row(tenant_id, key, sha256=stored)
+        return cid
+
+      with patch.object(self.r1fs, "add_json", then_replaced):
+        self.assertEqual(self.run_backfill(), {"total": 1, "created": 0, "failed": 0, "running": False})
+      self.assertNotIn(key, self.outbox(tenant_id))
+      self.assertEqual(set(self.r1fs.bodies), bodies)  # the body of the old file is not left behind
+      self.run_backfill()
+      self.assertEqual(self.outbox(tenant_id)[key]["content_sha256"], stored)
 
   def file_events(self, count):
     """`count` tenants stored before anchoring, one signed contract each; `[(event key, file reference)]` as listed."""
