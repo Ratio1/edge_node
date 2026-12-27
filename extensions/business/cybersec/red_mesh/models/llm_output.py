@@ -82,7 +82,8 @@ _CLEAN_POSTURE_PATTERNS = (
   re.compile(r"\bnothing of concern", re.I),
 )
 
-_CVE_RE = re.compile(r"\bCVE-\d{4}-\d{3,7}\b", re.I)
+# Only a letter or digit beside an ID makes it part of a longer word: "_" is emphasis or a file name.
+_CVE_RE = re.compile(r"(?<![^\W_])CVE-\d{4}-\d{3,7}(?![^\W_])", re.I)
 # In the input, an ID followed by "..." may be the start of a longer one that a length limit cut off.
 _GIVEN_CVE_RE = re.compile(_CVE_RE.pattern + r"(?!\.\.\.|…)", re.I)
 # A URL is matched whole, so that a CVE ID inside it is passed over: with a scheme, a markdown link target, a host
@@ -1024,7 +1025,7 @@ def _sure_end(before: str) -> bool:
 
 def _ends_before_cve(before: str) -> bool:
   """True for a plain word of three characters or more that does not cite what follows it."""
-  word = re.search(r"(?<![\w.:@*])(?:\*{1,2}|`)?(\w{3,}?)(?:\*{1,2}|`)?$", before)  # bold or code around it
+  word = re.search(r"(?<!\S)[^\w\s]*(\w{3,})[^\w\s]*$", before)  # whatever punctuation is around it
   return bool(word) and word[1].strip("_").lower() not in _SHORT_FORMS | _CITING_SHORT_FORMS
 
 

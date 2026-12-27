@@ -851,6 +851,11 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       ("We scanned the **lab**. CVE-2099-0001 applies.", "We scanned the **lab**."),
       ("We scanned the _lab_. CVE-2099-0001 applies.", "We scanned the _lab_."),
       ("We scanned the `lab`. CVE-2099-0001 applies.", "We scanned the `lab`."),
+      ('We scanned the "lab". CVE-2099-0001 applies.', 'We scanned the "lab".'),
+      ("We scanned the (lab). CVE-2099-0001 applies.", "We scanned the (lab)."),
+      ("Restrict access. _CVE-2099-0001_ applies.", "Restrict access."),
+      ("Restrict access. __CVE-2099-0001__ applies.", "Restrict access."),
+      ("Restrict access. Run poc_CVE-2099-0001_x.py now.", "Restrict access."),
     ):
       with self.subTest(text=text):
         self.assertEqual(self._kept(background_draft=text).sections.background_draft, kept)
@@ -1768,6 +1773,15 @@ class TestPossibleCveLabel(unittest.TestCase):
         firm = {"severity": "HIGH", "title": f"Old server, see {clipped}", "confidence": "certain"}
         self.assertEqual(self._posture([possible, firm], "CVE-2021-1234 applies."),
                          "CVE-2021-1234 (unverified) applies.")
+
+  def test_underscores_around_a_cve_id_do_not_hide_it(self):
+    findings = [{"severity": "HIGH", "title": "Version match", "confidence": "tentative", "cve": ["CVE-2021-0002"]}]
+    for text, shown in (
+      ("_CVE-2021-0002_ applies.", "_CVE-2021-0002 (unverified)_ applies."),
+      ("__CVE-2021-0002__ applies.", "__CVE-2021-0002 (unverified)__ applies."),
+    ):
+      with self.subTest(text=text):
+        self.assertEqual(self._posture(findings, text), shown)
 
   def test_a_cve_inside_a_url_is_left_as_written(self):
     findings = [{"severity": "HIGH", "title": "Version match", "confidence": "tentative", "cve": ["CVE-2021-0002"]}]
