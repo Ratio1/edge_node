@@ -1493,7 +1493,7 @@ class TestLocalWindowSizing(unittest.TestCase):
 
   def test_one_oversized_finding_is_shortened_instead_of_dropped(self):
     finding = self._findings(1, text="漏洞泄露数据" * 60)[0]
-    window = 2600
+    window = 2300
     with self.assertRaises(AssertionError):
       self._assert_fits(build_llm_input(findings=[finding]), window)
     prepared = build_sized_local_input(findings=[finding], model_n_ctx=window)
@@ -1618,6 +1618,8 @@ class TestLocalWindowSizing(unittest.TestCase):
         with self.subTest(cve=cve, provider=provider):
           result = generate_exec_summary(llm_call=_MockLlm(replies), prepared_input=prepared, provider_path=provider)
           self.assertEqual(not result.error, known, result.validation.issues)
+          if known:  # the summary's CVEs are possible ones
+            self.assertIn(f"{cve} (unverified) needs a check.", result.sections.overall_posture)
 
   def test_the_claim_check_reads_the_same_findings_as_the_chunks(self):
     prepared = build_sized_local_input(findings=self._cve_scan(20))
@@ -1628,6 +1630,45 @@ class TestLocalWindowSizing(unittest.TestCase):
     sent = [json.loads(messages[0]["content"].split("context JSON:\n")[1].split("\n\n")[0])["findings"]
             for messages in llm.calls]
     self.assertEqual(sent, [checked] * 3)
+
+
+class TestAttackChainNeedsAFinding(unittest.TestCase):
+
+  def test_without_findings_no_chain_is_asked_for_or_kept(self):
+    for findings, asked in ((SAMPLE_FINDINGS, "(array of one or two strings)"), ([], "([])")):
+      for provider, replies in (("local", _make_valid_local_chunk_responses()),
+                                ("remote", [json.dumps(_make_valid_response_dict())])):
+        with self.subTest(findings=len(findings), provider=provider):
+          llm = _MockLlm(replies)
+          result = generate_exec_summary(llm_call=llm, findings=findings, provider_path=provider)
+          self.assertFalse(result.error, result.validation.issues)
+          self.assertEqual(bool(result.sections.attack_chain_narratives), bool(findings))
+          if provider == "local":
+            self.assertIn(f"attack_chain_narratives {asked}", llm.calls[2][0]["content"])
+
+
+class TestPossibleCveLabel(unittest.TestCase):
+
+  def test_only_a_possible_cve_is_marked_unverified_and_only_once(self):
+    findings = [
+      {"severity": "HIGH", "title": "Old server", "confidence": "certain", "cve": ["CVE-2021-0001"]},
+      {"severity": "HIGH", "title": "Version match", "confidence": "tentative",
+       "cve": ["CVE-2021-0002", "CVE-2021-0001"]},
+    ]
+    said = "CVE-2021-0001 and CVE-2021-0002; unverified CVE-2021-0002, CVE-2021-0002 (unconfirmed)."
+    shown = ("CVE-2021-0001 and CVE-2021-0002 (unverified); unverified CVE-2021-0002, "
+             "CVE-2021-0002 (unconfirmed).")
+    reply = {**_make_valid_response_dict(), "executive_headline": said,
+             "strategic_roadmap": {"near_term": [said], "mid_term": [], "long_term": []}}
+    chunks = [json.loads(chunk) for chunk in _make_valid_local_chunk_responses()]
+    chunks[0]["executive_headline"] = said
+    chunks[1]["strategic_roadmap"] = reply["strategic_roadmap"]
+    for provider, replies in (("local", [json.dumps(chunk) for chunk in chunks]), ("remote", [json.dumps(reply)])):
+      with self.subTest(provider=provider):
+        sections = generate_exec_summary(
+          llm_call=_MockLlm(replies), findings=findings, provider_path=provider).sections
+        self.assertEqual(sections.executive_headline, shown)
+        self.assertEqual(sections.strategic_roadmap["near_term"], (shown,))
 
 
 # ---------------------------------------------------------------------

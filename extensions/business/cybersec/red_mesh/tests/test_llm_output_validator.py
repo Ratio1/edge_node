@@ -321,6 +321,14 @@ class TestHallucinatedCves(unittest.TestCase):
     codes = {i.code for i in result.errors}
     self.assertIn("hallucinated_cve", codes)
 
+  def test_an_unknown_cve_is_an_error_in_headline_background_and_roadmap(self):
+    text = "See CVE-2099-99999."
+    for sections in ({"executive_headline": text}, {"background_draft": text},
+                     {"strategic_roadmap": {"mid_term": (text,)}}):
+      with self.subTest(sections=sections):
+        o = LlmReportSections(overall_posture="ok", recommendation_summary=("x",), conclusion="ok", **sections)
+        self.assertEqual([i.code for i in validate_llm_output(o, findings=[]).errors], ["hallucinated_cve"])
+
   def test_cve_in_findings_is_ok(self):
     o = LlmReportSections(
       overall_posture="CVE-2021-41773 is the most severe issue identified.",

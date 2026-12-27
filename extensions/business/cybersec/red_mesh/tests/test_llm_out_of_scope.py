@@ -56,8 +56,10 @@ class TestOutOfScope(unittest.TestCase):
     )
     chunk_prompts = [chunk.prompt for chunk in LOCAL_REPORT_CHUNKS if "coverage_gaps" in chunk.prompt]
     self.assertTrue(chunk_prompts)
-    for prompt in (LOCAL_CYBERSECQWEN_PROMPT, REMOTE_RICH_USER_PROMPT_TEMPLATE,
-                   *chunk_prompts):
+    for prompt in chunk_prompts:  # the short local wording asks it of gaps only
+      self.assertIn("out_of_scope", prompt)
+      self.assertIn("Each gap names a port, probe or protocol from the context.", prompt)
+    for prompt in (LOCAL_CYBERSECQWEN_PROMPT, REMOTE_RICH_USER_PROMPT_TEMPLATE):
       self.assertIn("out_of_scope", prompt)
       self.assertIn("coverage_gaps", prompt)
       # RM-090: job 6d342bab got "did not verify other services" and "impact on

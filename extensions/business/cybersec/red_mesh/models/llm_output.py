@@ -83,6 +83,10 @@ _CLEAN_POSTURE_PATTERNS = (
 )
 
 _CVE_RE = re.compile(r"\bCVE-\d{4}-\d{3,7}\b", re.I)
+# A CVE id the text does not already call unverified or unconfirmed, before or after it.
+_UNLABELLED_CVE_RE = re.compile(
+  r"(?<!\bunverified )(?<!\bunconfirmed )\bCVE-\d{4}-\d{3,7}\b"
+  r"(?!\s*(?:\(|,\s*|is\s+)?(?:unverified|unconfirmed))", re.I)
 
 # RM-269 B: "compromised" / "bypass" claims need a certain finding on the same port or service.
 _COMPROMISE_RE = re.compile(r"\b(compromis\w*|bypass\w*)", re.I)
@@ -649,50 +653,75 @@ def _validate_narrative_against_findings(
         ))
         break  # one finding is enough
 
-  # Hallucinated-CVE check: every CVE id mentioned in the LLM
-  # output (excluding background) must exist in the findings list
-  # or in a row of the CVE summary.
-  finding_cves: set[str] = set()
+  # Hallucinated-CVE check: every CVE id mentioned in any section of
+  # the LLM output must exist in the findings list or in a row of the
+  # CVE summary.
+  finding_cves = _summary_cves(cve_summary)
   for f in findings or []:
-    if not isinstance(f, dict):
-      continue
-    # Findings may carry the CVE either as a list (Phase 1 schema)
-    # or in the title (legacy).
-    for cve in f.get("cve", []) or []:
-      if isinstance(cve, str):
-        finding_cves.add(cve.upper())
-    title = f.get("title", "")
-    if isinstance(title, str):
-      for m in _CVE_RE.finditer(title):
-        finding_cves.add(m.group(0).upper())
-  for row in (cve_summary or {}).get("possible") or []:
-    finding_cves.update(str(top["cve_id"]).upper() for top in row["top"])
+    finding_cves |= _finding_cves(f)
 
-  llm_text_blocks = (
-    output.overall_posture,
-    " ".join(output.recommendation_summary),
-    " ".join(output.attack_chain_narratives),
-    " ".join(output.coverage_gaps),
-    " ".join(output.out_of_scope),
-    output.conclusion,
-  )
-  llm_cves: set[str] = set()
-  for block in llm_text_blocks:
-    if not isinstance(block, str):
-      continue
-    for m in _CVE_RE.finditer(block):
-      llm_cves.add(m.group(0).upper())
+  llm_cves = {
+    cve.upper()
+    for field_name in _CLAIM_CHECKED_FIELDS
+    for item in _section_items(output, field_name)
+    for cve in _CVE_RE.findall(item)
+  }
 
   hallucinated = llm_cves - finding_cves
   for cve in sorted(hallucinated):
     out.append(ValidationIssue(
       SEVERITY_ERROR, "hallucinated_cve",
       f"LLM output references {cve} but no such CVE is in the findings input",
-      field="overall_posture/recommendation_summary/attack_chain_narratives/conclusion",
+      field="/".join(_CLAIM_CHECKED_FIELDS),
     ))
 
   out.extend(_unsupported_compromise_claims(output, findings))
   return out
+
+
+def _finding_cves(finding) -> set[str]:
+  """The CVE ids of one finding, from its list (Phase 1 schema) and its title (legacy)."""
+  if not isinstance(finding, dict):
+    return set()
+  cves = {cve.upper() for cve in finding.get("cve", []) or [] if isinstance(cve, str)}
+  title = finding.get("title", "")
+  if isinstance(title, str):
+    cves.update(cve.upper() for cve in _CVE_RE.findall(title))
+  return cves
+
+
+def _summary_cves(cve_summary: dict | None) -> set[str]:
+  """The CVE ids the summary names, all of them of status `possible`."""
+  return {str(top["cve_id"]).upper() for row in (cve_summary or {}).get("possible") or [] for top in row["top"]}
+
+
+def label_unverified_cves(
+  output: LlmReportSections, findings: list[dict], cve_summary: dict | None,
+) -> LlmReportSections:
+  """Mark each possible CVE the text names as unverified, unless the text already says so.
+
+  Possible: named by the summary or a tentative finding, and by no finding of a firmer confidence.
+  """
+  possible, confirmed = _summary_cves(cve_summary), set()
+  for f in findings:
+    tentative = str(f.get("confidence", "")).lower() == "tentative"
+    (possible if tentative else confirmed).update(_finding_cves(f))
+  possible -= confirmed
+
+  def label(text):
+    return _UNLABELLED_CVE_RE.sub(
+      lambda m: f"{m[0]} (unverified)" if m[0].upper() in possible else m[0], text)
+
+  changes: dict[str, Any] = {}
+  for field_name in _CLAIM_CHECKED_FIELDS:
+    value = getattr(output, field_name)
+    if isinstance(value, str):
+      changes[field_name] = label(value)
+    elif isinstance(value, dict):
+      changes[field_name] = {bucket: tuple(map(label, items)) for bucket, items in value.items()}
+    else:
+      changes[field_name] = tuple(map(label, value))
+  return replace(output, **changes)
 
 
 def _unsupported_compromise_claims(output: LlmReportSections, findings: list[dict]) -> list[ValidationIssue]:
