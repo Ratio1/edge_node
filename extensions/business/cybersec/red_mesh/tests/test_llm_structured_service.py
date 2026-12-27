@@ -847,6 +847,10 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       ("We scanned the lab. CVE-2099-0001 applies.", "We scanned the lab."),
       ("CVE-2099-0001 applies to the app. Restrict access.", "Restrict access."),
       ("Restrict access. See ref. CVE-2099-0001.", "Restrict access."),
+      ("We scanned the **lab.** CVE-2099-0001 applies.", "We scanned the **lab.**"),
+      ("We scanned the **lab**. CVE-2099-0001 applies.", "We scanned the **lab**."),
+      ("We scanned the _lab_. CVE-2099-0001 applies.", "We scanned the _lab_."),
+      ("We scanned the `lab`. CVE-2099-0001 applies.", "We scanned the `lab`."),
     ):
       with self.subTest(text=text):
         self.assertEqual(self._kept(background_draft=text).sections.background_draft, kept)
@@ -1756,6 +1760,14 @@ class TestPossibleCveLabel(unittest.TestCase):
     ):
       with self.subTest(text=text):
         self.assertEqual(self._posture(findings, text), shown)
+
+  def test_a_clipped_cve_id_does_not_decide_the_status_of_another(self):
+    possible = {"severity": "HIGH", "title": "Version match", "confidence": "tentative", "cve": ["CVE-2021-1234"]}
+    for clipped in ("CVE-2021-1234...", "CVE-2021-1234…"):
+      with self.subTest(clipped=clipped):
+        firm = {"severity": "HIGH", "title": f"Old server, see {clipped}", "confidence": "certain"}
+        self.assertEqual(self._posture([possible, firm], "CVE-2021-1234 applies."),
+                         "CVE-2021-1234 (unverified) applies.")
 
   def test_a_cve_inside_a_url_is_left_as_written(self):
     findings = [{"severity": "HIGH", "title": "Version match", "confidence": "tentative", "cve": ["CVE-2021-0002"]}]

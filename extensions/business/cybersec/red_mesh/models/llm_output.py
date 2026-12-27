@@ -696,7 +696,7 @@ def _finding_cves(finding) -> set[str]:
   cves = {cve.upper() for cve in finding.get("cve", []) or [] if isinstance(cve, str)}
   title = finding.get("title", "")
   if isinstance(title, str):
-    cves.update(cve.upper() for cve in _CVE_RE.findall(title))
+    cves.update(cve.upper() for cve in _GIVEN_CVE_RE.findall(title))
   return cves
 
 
@@ -732,7 +732,7 @@ def label_unverified_cves(
     tentative = str(f.get("confidence", "")).lower() == "tentative"
     # anything a tentative finding names is possible; a firmer one confirms only its own CVEs
     if tentative:
-      possible.update(_cves_in(f))
+      possible.update(_cves_in(f, _GIVEN_CVE_RE))
     else:
       confirmed.update(_finding_cves(f))
   possible -= confirmed
@@ -1024,8 +1024,8 @@ def _sure_end(before: str) -> bool:
 
 def _ends_before_cve(before: str) -> bool:
   """True for a plain word of three characters or more that does not cite what follows it."""
-  word = re.search(r"(?<![\w.:@*])\w{3,}$", before)
-  return bool(word) and word[0].lower() not in _SHORT_FORMS | _CITING_SHORT_FORMS
+  word = re.search(r"(?<![\w.:@*])(?:\*{1,2}|`)?(\w{3,}?)(?:\*{1,2}|`)?$", before)  # bold or code around it
+  return bool(word) and word[1].strip("_").lower() not in _SHORT_FORMS | _CITING_SHORT_FORMS
 
 
 def _sentences(paragraph: str):
