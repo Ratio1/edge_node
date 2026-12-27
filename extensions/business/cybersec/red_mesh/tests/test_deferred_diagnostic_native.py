@@ -24,12 +24,12 @@ class _ForbiddenDiagnosticDomain:
     raise AssertionError(f"Forbidden diagnostic access {name}: {HOST} {SECRET}")
 
 
-def test_public_health_denies_without_invoking_internal_diagnostics():
+def test_public_health_denies_without_calling_the_llm_agent():
   with read_endpoint_fixture() as fixture:
-    fixture.owner._get_llm_health_status = MagicMock(return_value={"host": HOST, "error": SECRET})
+    fixture.owner._call_llm_agent_api = MagicMock(return_value={"host": HOST, "error": SECRET})
     result = fixture.Plugin.llm_health(fixture.owner)
     assert result == UNAVAILABLE
-    fixture.owner._get_llm_health_status.assert_not_called()
+    fixture.owner._call_llm_agent_api.assert_not_called()
 
 
 @pytest.mark.parametrize("response_format", ("RAW", "WRAPPED"))
@@ -37,11 +37,11 @@ def test_actual_native_health_returns_sanitized_unavailable_and_no_store(read_na
   module, _ = read_native
   install(module)
   with read_endpoint_fixture() as fixture:
-    fixture.owner._get_llm_health_status = MagicMock(return_value={"host": HOST, "error": SECRET})
+    fixture.owner._call_llm_agent_api = MagicMock(return_value={"host": HOST, "error": SECRET})
     module.eng = scheduler_comms(fixture, response_format)
     result, calls = assert_json_response(asyncio.run(request(module, ENDPOINT, {})), 503)
     assert result == UNAVAILABLE and calls == 1
-    fixture.owner._get_llm_health_status.assert_not_called()
+    fixture.owner._call_llm_agent_api.assert_not_called()
 
 
 @pytest.mark.parametrize("response_format", ("RAW", "WRAPPED"))

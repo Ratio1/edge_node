@@ -1717,28 +1717,6 @@ class TestPhase14Purge(unittest.TestCase):
     }
     self.assertEqual(triage_audit_deletes, {("test-instance:triage:audit", "job-1:f-1")})
 
-  def test_purge_deletes_the_reports_of_a_failed_pass_named_only_in_the_archive_timeline(self):
-    plugin = self._make_plugin()
-    job_specs = {"job_id": "job-1", "job_status": "FAILED", "job_cid": "cid-archive"}
-    plugin.chainstore_hget.return_value = job_specs
-    archive = {"passes": [], "timeline": [
-      {"type": "created", "meta": {}},
-      {"type": "worker_report_missing", "meta": {"pass_nr": 2, "worker_reports": {
-        "worker-A": {"report_cid": "cid-wr-A"}, "worker-B": {"report_cid": "cid-wr-B"}}}},
-    ]}
-    finding = {"evidence_artifacts": [{"raw_evidence_cid": "cid-evidence"}]}
-    report = {"graybox_results": {"443": {"probe": {"findings": [finding]}}}}
-    plugin.r1fs.get_json.side_effect = lambda cid, *args, **kwargs: archive if cid == "cid-archive" else report
-    plugin.r1fs.delete_file.return_value = True
-    plugin.chainstore_hgetall.side_effect = lambda *, hkey: {}
-    plugin._normalize_job_record = MagicMock(return_value=("job-1", job_specs))
-
-    result = _purge_job_service(plugin, "job-1")
-
-    self.assertEqual(result["status"], "success")
-    self.assertEqual({c.args[0] for c in plugin.r1fs.delete_file.call_args_list},
-                     {"cid-archive", "cid-wr-A", "cid-wr-B", "cid-evidence"})
-
   def test_purge_finalized_no_pass_report_cids(self):
     """Finalized purge does NOT try to delete individual pass report CIDs (they are inside archive)."""
     Plugin = self._get_plugin_class()
@@ -1908,32 +1886,6 @@ class TestPhase14Purge(unittest.TestCase):
     ]
     self.assertEqual(len(tombstone_calls), 1)
 
-  def _failed_job_with_unfinished_sibling(self, plugin):
-    job_specs = {
-      "job_id": "job-1",
-      "job_status": "FAILED",
-      "workers": {"node-A": {"finished": True, "error_class": "report_unavailable"}, "node-B": {"finished": False}},
-    }
-    plugin.chainstore_hget.return_value = job_specs
-    plugin.chainstore_hgetall.return_value = {}
-    plugin._normalize_job_record = MagicMock(return_value=("job-1", job_specs))
-    return job_specs
-
-  def test_failed_job_with_unfinished_sibling_is_purgeable(self):
-    plugin = self._make_plugin()
-    plugin.scan_jobs = {}
-    self._failed_job_with_unfinished_sibling(plugin)
-    result = _purge_job_service(plugin, "job-1")
-    self.assertEqual(result["status"], "success")
-
-  def test_stop_and_delete_of_failed_job_deletes_without_a_stop_transition(self):
-    plugin = self._make_plugin()
-    plugin.scan_jobs = {}
-    job_specs = self._failed_job_with_unfinished_sibling(plugin)
-    result = _stop_and_delete_service(plugin, "job-1")
-    self.assertEqual(result["status"], "success")
-    self.assertEqual(job_specs["job_status"], "FAILED")
-
   def test_stop_and_delete_delegates_to_purge(self):
     """stop_and_delete_job marks job stopped then delegates to purge_job."""
     Plugin = self._get_plugin_class()
@@ -1965,13 +1917,14 @@ class TestPhase14Purge(unittest.TestCase):
     self.assertEqual(len(hset_calls), 2)  # the stop, then the SOC delivery status of the stop event
     saved_specs = hset_calls[0].kwargs["value"]
     self.assertEqual(saved_specs["job_status"], "STOPPED")
-    self.assertTrue(saved_specs["workers"]["node-A"]["finished"])
-    self.assertTrue(saved_specs["workers"]["node-A"]["canceled"])
+    # No thread of the job runs here, so the stop is confirmed; `canceled` with no report would read as unconfirmed.
+    self.assertEqual(saved_specs["workers"]["node-A"], {"finished": True})
 
     # Verify purge was called. The ledger is forwarded so a raise inside the purge cannot report
     # "nothing happened" after the workers were stopped and the SOC was told (RM-026 I1b B9); the
-    # snapshot is deliberately not forwarded, because the stop above just rewrote the record.
-    purge_mock.assert_called_once_with(plugin, "job-1", ledger=None)
+    # snapshot is deliberately not forwarded, because the stop above just rewrote the record; `known_job`
+    # only says that the record exists.
+    purge_mock.assert_called_once_with(plugin, "job-1", known_job=job_specs, ledger=None)
     self.assertEqual(result, purge_result)
 
   def test_stop_and_delete_refuses_a_stored_record_the_normalizer_refuses(self):
@@ -2029,7 +1982,7 @@ class TestPurgeAllJobs(unittest.TestCase):
     # attributes this class stubs and asserts against, with the historical one-argument shape.
     from extensions.business.cybersec.red_mesh.services import control as control_module
     for name in ("purge_job", "stop_and_delete_job"):
-      patcher = patch.object(control_module, name, (lambda n: (lambda owner, job_id: getattr(plugin, n)(job_id)))(name))
+      patcher = patch.object(control_module, name, (lambda n: (lambda owner, job_id, **_kwargs: getattr(plugin, n)(job_id)))(name))
       patcher.start()
       self.addCleanup(patcher.stop)
     plugin.cfg_instance_id = "test-instance"

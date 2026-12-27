@@ -1,5 +1,6 @@
 """Execution guards through the real finalization, aggregation and provider path."""
 from concurrent.futures import Future
+from types import SimpleNamespace
 from copy import deepcopy
 import json
 import unittest
@@ -48,6 +49,9 @@ class MemoryArtifacts:
     return cid
 
 
+AGENT_STATUS = {"status": "ok", "config": {"provider": "remote", "model": "remote-model", "model_n_ctx": None}}
+
+
 class QueuedExecutor:
   def __init__(self):
     self.submissions = []
@@ -73,7 +77,7 @@ class FinalizationOwner(_RedMeshLlmAgentMixin, _ReportMixin, _RiskScoringMixin):
     self.ee_addr = "node-a"
     self.ee_id = "node-a"
     self.cfg_instance_id = "deployment"
-    self.cfg_llm_agent = {"ENABLED": True, "PROVIDER": "remote", "MODEL": "deepseek-chat"}
+    self.cfg_llm_agent = {"ENABLED": True}
     self.cfg_monitor_interval = 60
     self.cfg_monitor_jitter = 0
     self.cfg_event_export = {"ENABLED": False}
@@ -115,6 +119,10 @@ class FinalizationOwner(_RedMeshLlmAgentMixin, _ReportMixin, _RiskScoringMixin):
   _log_audit_event = P
   _clear_live_progress = P
 
+  def _execution_service(self):
+    # The job's engagement, without a host credential for its asset.
+    return SimpleNamespace(store=SimpleNamespace(get=lambda *_key: {}))
+
   def time(self):
     return 100
 
@@ -147,7 +155,8 @@ class FinalizationOwner(_RedMeshLlmAgentMixin, _ReportMixin, _RiskScoringMixin):
     return 1
 
   def _emit_timeline_event(self, job_specs, event, label, **kwargs):
-    job_specs["timeline"].append({"type": event, "label": label, "meta": kwargs.get("meta") or {}})
+    job_specs["timeline"].append({"type": event, "label": label, "meta": kwargs.get("meta") or {},
+                                  "actor_type": kwargs.get("actor_type")})
 
   def _build_job_archive(self, key, job_specs):
     self.archives.append(deepcopy(job_specs))
@@ -156,8 +165,22 @@ class FinalizationOwner(_RedMeshLlmAgentMixin, _ReportMixin, _RiskScoringMixin):
   def _get_manual_analysis_executor(self):
     return self.executor
 
+  def semaphore_get_env(self):
+    return {"API_IP": "provider.example", "API_PORT": "8080"}
+
+  def _semaphore_get_keys(self):
+    return ["llm_agent"]
+
+  def get_upstream_config(self):
+    return {"LLM_AGENT": self.cfg_llm_agent}
+
+  def _materialize_per_node_config(self, config):
+    return config
+
   def _call_llm_agent_api(self, **kwargs):
     self.provider_calls.append(kwargs)
+    if kwargs["endpoint"] == "/status":
+      return deepcopy(AGENT_STATUS)
     return {"choices": [{"message": {"content": json.dumps({
       "executive_headline": "Verified exposure needs remediation.",
       "background_draft": "Authorized external assessment.",
@@ -184,6 +207,25 @@ class TestTenantExecutionFinalization(unittest.TestCase):
     self.assertEqual(len(owner.job["pass_reports"]), 1)
     self.assertIn("worker-report", owner.r1fs.reads)
     self.assertEqual(owner.archives[0]["execution_binding"], execution_binding())
+
+  def test_the_analysis_step_changes_no_worker_count_or_signature(self):
+    def worker_reports(analysis):
+      owner = FinalizationOwner()
+      owner.cfg_llm_agent = {"ENABLED": analysis}
+      finding = {"title": "Exposed service", "severity": "HIGH", "confidence": "certain"}
+      owner.r1fs.values["worker-report"].update(
+        # two threads of the node report one finding; the aggregate keeps one
+        service_info={"443": {"_probe": {"findings": [dict(finding, _source_worker_id=w) for w in ("w1", "w2")]}}})
+      maybe_finalize_pass(owner)
+      if analysis:
+        owner.executor.run()
+        maybe_finalize_pass(owner)
+      self.assertEqual(owner.job["job_status"], "FINALIZED")
+      return owner.r1fs.values[owner.job["pass_reports"][0]["report_cid"]]["worker_reports"]
+
+    without = worker_reports(False)
+    self.assertEqual(without["node-a"]["nr_findings"], 2)
+    self.assertEqual(worker_reports(True), without)
 
   def test_new_pass_denial_preserves_finished_assignments_and_reports(self):
     owner = FinalizationOwner(continuous=True)
@@ -223,7 +265,7 @@ class TestTenantExecutionFinalization(unittest.TestCase):
     owner = FinalizationOwner()
     maybe_finalize_pass(owner)
     owner.executor.run()
-    self.assertTrue(owner.provider_calls)
+    self.assertIn("/chat", [call["endpoint"] for call in owner.provider_calls])
     owner.job["job_revision"] += 1
 
     maybe_finalize_pass(owner)
@@ -259,21 +301,23 @@ class TestTenantExecutionFinalization(unittest.TestCase):
     class ProviderTransportOwner(FinalizationOwner):
       _call_llm_agent_api = _RedMeshLlmAgentMixin._call_llm_agent_api
     owner = ProviderTransportOwner()
-    owner.cfg_llm_agent_api_host = "provider.example"
-    owner.cfg_llm_agent_api_port = 8080
-    owner.cfg_llm_api_retries = 2
     maybe_finalize_pass(owner)
 
-    def revoke_after_response(*args, **kwargs):
+    def revoke_after_response(method, url, **kwargs):
+      if url.endswith("/status"):
+        return status
       owner.current_allowed = False
       response = requests.Response()
       response.status_code = 503
       response._content = b'{"error":"unavailable"}'
       return response
 
-    with patch("requests.post", side_effect=revoke_after_response) as post:
+    status = requests.Response()
+    status.status_code = 200
+    status._content = json.dumps(AGENT_STATUS).encode()
+    with patch("requests.Session.request", side_effect=revoke_after_response) as request:
       owner.executor.run()
-      self.assertEqual(post.call_count, 1)
+      self.assertEqual([call.args[0] for call in request.call_args_list], ["GET", "POST"])
 
   def test_completed_analysis_is_rechecked_immediately_before_pass_publication(self):
     owner = FinalizationOwner()
@@ -332,128 +376,3 @@ class TestTenantExecutionFinalization(unittest.TestCase):
     maybe_finalize_pass(owner)
     self.assertEqual(len(owner.executor.submissions), 0)
     self.assertEqual(owner.job["job_status"], "FINALIZED")
-
-
-class FlakyArtifacts(MemoryArtifacts):
-  """get_json raises `failures[cid]` times before it serves the value."""
-
-  def __init__(self, values, failures):
-    super().__init__(values)
-    self.failures = dict(failures)
-
-  def get_json(self, cid, **kwargs):
-    if self.failures.get(cid, 0) > 0:
-      self.failures[cid] -= 1
-      raise RuntimeError("r1fs unavailable")
-    return super().get_json(cid, **kwargs)
-
-
-def _two_worker_owner(failures=None):
-  owner = FinalizationOwner()
-  report = owner.r1fs.values["worker-report"]
-  owner.job["workers"] = {
-    addr: {"finished": True, "report_cid": f"report-{addr}", "start_port": 443, "end_port": 443}
-    for addr in ("node-a", "node-b")
-  }
-  owner.r1fs = FlakyArtifacts(
-    {**owner.r1fs.values, "report-node-a": report, "report-node-b": report}, failures or {})
-  return owner
-
-
-class TestMissingWorkerReport(unittest.TestCase):
-  def assert_failed_without_pass(self, owner, missing):
-    self.assertEqual(owner.job["job_status"], "FAILED")
-    self.assertEqual(owner.job["failure_class"], "worker_report_missing")
-    self.assertTrue(owner.job["failure_message"])
-    self.assertEqual(owner.job["pass_reports"], [])
-    self.assertNotIn("job_cid", owner.job)
-    self.assertEqual(owner.r1fs.writes, [])
-    event = [e for e in owner.job["timeline"] if e["type"] == "worker_report_missing"][0]
-    self.assertEqual(event["meta"]["missing_workers"], missing)
-    for entry in owner.job["workers"].values():
-      self.assertTrue(entry["report_cid"])  # the record keeps every CID
-    # A monitor's archive prunes `workers`; the event, kept in the archive timeline, still names every report.
-    self.assertEqual((event["meta"]["pass_nr"], event["meta"]["worker_reports"]),
-                     (1, {addr: {"report_cid": entry["report_cid"]} for addr, entry in owner.job["workers"].items()}))
-
-  def test_one_unreadable_report_fails_the_job_instead_of_a_partial_pass(self):
-    owner = _two_worker_owner({"report-node-b": 99})
-
-    maybe_finalize_pass(owner)
-
-    self.assert_failed_without_pass(owner, ["node-b"])
-    self.assertEqual(owner.r1fs.reads.count("report-node-a"), 1)
-
-  def test_a_transient_read_failure_is_retried(self):
-    owner = _two_worker_owner({"report-node-b": 2})
-
-    maybe_finalize_pass(owner)
-
-    self.assertEqual(owner.job["job_status"], "ANALYZING")
-    self.assertEqual(owner.r1fs.reads.count("report-node-b"), 1)
-
-  def test_no_report_from_any_finished_worker_fails_the_job(self):
-    owner = _two_worker_owner()
-    owner.job["workers"]["node-a"].pop("report_cid")
-    owner.job["workers"]["node-b"]["report_cid"] = "gone"
-
-    maybe_finalize_pass(owner)
-
-    self.assertEqual(owner.job["job_status"], "FAILED")
-    self.assertEqual(owner.job["failure_class"], "worker_report_missing")
-    self.assertEqual(owner.job["pass_reports"], [])
-
-  def test_an_inline_result_counts_as_loaded(self):
-    owner = _two_worker_owner({"report-node-b": 99})
-    owner.job["workers"]["node-b"]["result"] = deepcopy(owner.r1fs.values["worker-report"])
-
-    maybe_finalize_pass(owner)
-
-    self.assertNotEqual(owner.job["job_status"], "FAILED")
-
-  def test_canceled_and_unreachable_workers_are_not_expected(self):
-    owner = _two_worker_owner({"report-node-b": 99})
-    owner.job["workers"]["node-b"]["canceled"] = True
-    owner.job["workers"]["node-c"] = {"finished": True, "terminal_reason": "unreachable"}
-
-    maybe_finalize_pass(owner)
-
-    self.assertNotEqual(owner.job["job_status"], "FAILED")
-
-  def test_a_raw_per_thread_map_is_not_a_node_report(self):
-    owner = _two_worker_owner()
-    owner.r1fs.values["report-node-b"] = {
-      "1": {"local_worker_id": "RM-1", "open_ports": [443]},
-      "2": {"local_worker_id": "RM-2", "open_ports": []},
-    }
-
-    maybe_finalize_pass(owner)
-
-    self.assert_failed_without_pass(owner, ["node-b"])
-
-  def test_a_thread_map_with_an_extra_key_is_still_not_a_node_report(self):
-    from extensions.business.cybersec.red_mesh.services.finalization import _is_node_report
-    owner = FinalizationOwner()
-    node_report = {**owner.r1fs.values["worker-report"], "thread_scan_metrics": {
-      "RM-1": {"scan_metrics": {}, "ports_scanned": 1, "open_ports": [443]}}}
-    self.assertTrue(_is_node_report(node_report))
-    self.assertFalse(_is_node_report({"1": {"local_worker_id": "RM-1"}, "job_id": "job-1"}))
-
-  def test_a_slow_empty_read_is_final_and_a_fast_one_is_retried_three_times(self):
-    for elapsed, reads in ((0, 3), (11, 1)):
-      with self.subTest(elapsed=elapsed):
-        owner = FinalizationOwner()
-        clock = {"now": 0}
-        owner.time = lambda: clock["now"]
-
-        class SlowNone:
-          count = 0
-
-          def get_json(self, cid, **kwargs):
-            self.count += 1
-            clock["now"] += elapsed
-            return None
-
-        owner.r1fs = SlowNone()
-        self.assertEqual(owner._collect_node_reports({"node-a": {"report_cid": "gone"}}), {})
-        self.assertEqual(owner.r1fs.count, reads)

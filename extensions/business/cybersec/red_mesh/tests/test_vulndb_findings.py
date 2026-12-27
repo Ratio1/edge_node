@@ -11,8 +11,8 @@ from unittest.mock import patch
 from extensions.business.cybersec.red_mesh import cve_db
 from extensions.business.cybersec.red_mesh.cve_view import build_cve_view
 from extensions.business.cybersec.red_mesh.findings import _finding_to_jsonable
+from extensions.business.cybersec.red_mesh.llm_input_builder import build_llm_input
 from extensions.business.cybersec.red_mesh.mixins.report import _dedup_finding_list
-from extensions.business.cybersec.red_mesh.mixins.redmesh_llm_agent import _RedMeshLlmAgentMixin
 from extensions.business.cybersec.red_mesh.mixins.report import _dedup_finding_list
 from extensions.business.cybersec.red_mesh.vulndb.reader import load_vulndb
 
@@ -198,24 +198,17 @@ class FindingFieldTests(unittest.TestCase):
     eol = [_finding_to_jsonable(f) for f in cve_db.check_cves("oldprod", "1.5") if not f.cve][0]
     self.assertEqual(len(_dedup_finding_list([dict(eol), dict(eol, vulndb_build_id="vulndb-other")])), 1)
 
-  def test_the_live_llm_payload_carries_the_view_under_generated_only(self):
-    class Host(_RedMeshLlmAgentMixin):
-      cfg_llm_agent = {"ENABLED": True, "TIMEOUT": 5, "AUTO_ANALYSIS_TYPE": "security_assessment"}
+  def test_the_llm_input_carries_the_view_under_generated_only(self):
     base = {"severity": "HIGH", "port": 80, "vulndb_build_id": "b", "confidence": "firm", "title": "t", "evidence": "e",
             "description": "apache 1.5 is vulnerable to CVE-2030-1. x", "cvss": []}
     findings = [dict(base, finding_id="a", cve=["CVE-2030-1"], kev=True, finding_signature="s1", title="CVE-2030-1: x"),
                 dict(base, finding_id="b", cve=["CVE-2030-2"], kev=False, finding_signature="s2", title="CVE-2030-2: y")]
-    def payload(items):
-      report = {"nr_open_ports": 1, "ports_scanned": 1, "open_ports": [80], "correlation_findings": items}
-      return Host()._build_llm_analysis_payload("j", report, {"scan_type": "network", "target": "t"}, "security_assessment")
-    generated = payload(findings)
+    generated = build_llm_input(findings=findings).scan_summary
     self.assertEqual(generated["cve_view"]["counts"]["rolled_up"], 1)
     self.assertEqual(generated["cve_view"]["rollups"][0]["cve_count"], 1)
-    self.assertEqual(generated["findings_summary"]["by_severity"], {"HIGH": 2})  # raw
-    self.assertEqual(generated["findings_summary"]["cve_view_counts"]["listed"], 1)
-    static = payload([dict(f, vulndb_build_id=None) for f in findings])
+    self.assertEqual(generated["cve_view"]["counts"]["listed"], 1)
+    static = build_llm_input(findings=[dict(f, vulndb_build_id=None) for f in findings]).scan_summary
     self.assertNotIn("cve_view", static)
-    self.assertNotIn("cve_view_counts", static["findings_summary"])
 
   def test_the_view_names_the_unsupported_finding_outside_raw(self):
     eol = {"finding_id": "eol1", "port": 80, "vulndb_build_id": "b", "tags": ["vulndb_eol", "apache"]}
@@ -224,18 +217,6 @@ class FindingFieldTests(unittest.TestCase):
     view = build_cve_view([cve, eol])
     self.assertEqual((view["services"][0]["unsupported"], view["counts"]["raw"]), ("eol1", 1))
     self.assertIsNone(build_cve_view([eol]))
-
-  def test_llm_top_findings_send_listed_cves_only(self):
-    class Host(_RedMeshLlmAgentMixin):
-      def _extract_report_findings(self, report):
-        return report["findings"]
-    base = {"severity": "HIGH", "port": 80, "vulndb_build_id": "b", "confidence": "firm", "title": "t",
-            "description": "apache 1.5 is vulnerable to CVE-2030-1. x", "evidence": "e"}
-    findings = [dict(base, finding_id="a", cve=["CVE-2030-1"], kev=True, cvss=[], finding_signature="s1"),
-                dict(base, finding_id="b", cve=["CVE-2030-2"], kev=False, cvss=[], finding_signature="s2")]
-    compact, meta = Host()._build_llm_top_findings({"findings": findings}, "security_assessment")
-    self.assertEqual([c["cve"] for c in compact], [["CVE-2030-1"]])
-    self.assertEqual(meta["total_findings"], 2)
 
   def test_supported_version_and_product_without_eol_row_have_no_eol_findings(self):
     self.use()

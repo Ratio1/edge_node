@@ -119,6 +119,14 @@ class TestPurgeAdmission(PurgeAdmissionCase):
       self.call("purge_all_redmesh_data")
     self.assertEqual(purge.call_args.kwargs["tenant_id"], self.tenant_id)
 
+  def test_a_purge_hands_on_the_admitted_record_so_a_later_failed_read_is_not_job_not_found(self):
+    self.as_role("super_tenant_admin")
+    import sys
+    module = sys.modules[self.Plugin.__module__]
+    with patch.object(module, "purge_job", return_value={"status": "success"}) as purge:
+      self.call("purge_job")
+    self.assertEqual(purge.call_args.kwargs["known_job"]["job_id"], "job-1")
+
   def test_every_other_tenant_role_is_refused(self):
     for role in ("super_pentester", "tenant_admin", "tenant_pentester", "tenant_user"):
       for name in NAMES:
@@ -301,6 +309,19 @@ class TestPerItemOutcomes(unittest.TestCase):
     result, _calls = self._run(jobs, {"legacy": {"status": "unexpected"}})
     outcomes = {row["job_id"]: row for row in result["outcomes"]}
     self.assertEqual(outcomes["legacy"]["outcome"], "force_purged", result)
+
+  def test_a_running_job_whose_record_cannot_be_read_is_refused_and_not_counted_as_purged(self):
+    jobs = {name: {"job_id": name, "job_status": "RUNNING", "launcher": "node-a"} for name in ("read", "lost")}
+    owner = self._owner(jobs)
+    owner.scan_jobs = {}
+    owner.chainstore_hget.side_effect = lambda *, hkey, key: jobs[key] if key == "read" else None
+    with patch.object(self.control, "stop_and_delete_job", return_value={"status": "success"}) as stop:
+      result = self.control.purge_all_jobs(owner, checked_jobs=jobs)
+    stop.assert_called_once_with(owner, "read", checked_job=jobs["read"])  # not read a second time, so no new gap
+    self.assertEqual({row["job_id"]: row["outcome"] for row in result["outcomes"]},
+                     {"read": "purged", "lost": "refused"}, result)
+    self.assertEqual((result["jobs_succeeded"], result["jobs_failed"], result["jobs_force_purged"]), (1, 1, 0))
+    self.assertIn("could not be read", result["errors"][0]["detail"])
 
   def test_a_finished_job_another_node_launched_is_purged(self):
     for status in ("FINALIZED", "STOPPED", "FAILED"):

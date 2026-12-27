@@ -13,6 +13,7 @@ def launch_fixture():
   """A real admission service and the real `_admit_execution`; the launch audit is a recording mock."""
   from .contract_fixture import CONTRACT_SHA256  # noqa: F401
   from .asset_fixture import pick
+  from .engagement_fixture import legacy_engagement
   from .test_api import TestPhase1ConfigCID
   from .test_tenant_execution import TestTenantExecution
   from .test_tenant_engagements import doc
@@ -22,8 +23,8 @@ def launch_fixture():
   try:
     fixture.ready()
     fixture.service.clock = lambda: datetime(2026, 10, 15, tzinfo=timezone.utc)
-    engagement = fixture.service.create_engagement(
-      fixture.actor, fixture.tenant, str(uuid4()), "Q4", "2026-10-01T00:00:00Z",
+    engagement = legacy_engagement(
+      fixture.service, fixture.actor, fixture.tenant, str(uuid4()), "Q4", "2026-10-01T00:00:00Z",
       "2026-10-31T00:00:00Z", {"client_name": "Example"}, [pick(fixture.net)],
       [doc("1" * 64, "QmEngagementRoeRef"), doc("2" * 64, "QmEngagementAuthRef")])
     assert engagement["success"], engagement
@@ -117,6 +118,19 @@ def test_an_archived_contract_launch_is_audited():
     result = launch(fixture)
     assert result["error"] == "contract_archived" and result["status_code"] == 409, result
     assert [row["reason"] for row in rows(fixture.owner_plugin)] == ["contract_archived"]
+
+
+def test_launches_outside_the_contract_term_or_under_a_replaced_engagement_are_audited():
+  # RM-358, RM-359: the refusals themselves are proven in test_contract_in_force.py and test_engagement_drafts.py.
+  from extensions.business.cybersec.red_mesh.tenancy.administration import AdministrationDenied
+  codes = ["contract_not_yet_effective", "contract_expired", "engagement_replaced"]
+  with launch_fixture() as fixture:
+    for code in codes:
+      def deny(*args, code=code):
+        raise AdministrationDenied(409, code)
+      fixture.service._resolve_execution_admission_for_account = deny
+      assert launch(fixture)["error"] == code
+    assert [row["reason"] for row in rows(fixture.owner_plugin)] == codes
 
 
 def test_target_is_truncated():

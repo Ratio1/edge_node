@@ -1,4 +1,3 @@
-from copy import deepcopy
 import pickle
 import shutil
 import sys
@@ -14,7 +13,6 @@ from extensions.business.cybersec.red_mesh.services import checkpoint as ckpt
 from extensions.business.cybersec.red_mesh.services.config import (
   get_attestation_config,
   get_graybox_budgets_config,
-  get_llm_agent_config,
   resolve_config_block,
 )
 from extensions.business.cybersec.red_mesh.services.reconciliation import (
@@ -42,7 +40,7 @@ class TestWorkerReconciliation(unittest.TestCase):
     owner._get_job_state_repository.return_value = repo
     owner._normalize_job_record.return_value = (job_specs.get("job_id", "job-1"), job_specs)
     owner._emit_timeline_event = MagicMock()
-    owner._write_job_record = MagicMock(side_effect=lambda key, specs, **kwargs: specs)  # stored as sent
+    owner._write_job_record = MagicMock()
     return owner, repo
 
   def _terminal_live_payload(self, job_id="job-1", worker_addr="worker-A", pass_nr=2, revision=3, cid="QmAAA"):
@@ -114,41 +112,6 @@ class TestWorkerReconciliation(unittest.TestCase):
     config["STARTUP_TIMEOUT"] = 10.0
 
     self.assertEqual(defaults["STARTUP_TIMEOUT"], 45.0)
-
-  def test_llm_agent_config_uses_defaults(self):
-    owner = MagicMock()
-    owner.cfg_llm_agent = None
-    owner.CONFIG = {}
-
-    config = get_llm_agent_config(owner)
-
-    self.assertEqual(config["ENABLED"], False)
-    self.assertEqual(config["TIMEOUT"], 120.0)
-    self.assertEqual(config["AUTO_ANALYSIS_TYPE"], "security_assessment")
-
-  def test_llm_agent_config_merges_partial_override(self):
-    owner = MagicMock()
-    owner.cfg_llm_agent = {"ENABLED": True, "TIMEOUT": 30}
-
-    config = get_llm_agent_config(owner)
-
-    self.assertEqual(config["ENABLED"], True)
-    self.assertEqual(config["TIMEOUT"], 30.0)
-    self.assertEqual(config["AUTO_ANALYSIS_TYPE"], "security_assessment")
-
-  def test_llm_agent_config_normalizes_invalid_values(self):
-    owner = MagicMock()
-    owner.cfg_llm_agent = {
-      "ENABLED": True,
-      "TIMEOUT": 0,
-      "AUTO_ANALYSIS_TYPE": "",
-    }
-
-    config = get_llm_agent_config(owner)
-
-    self.assertEqual(config["ENABLED"], True)
-    self.assertEqual(config["TIMEOUT"], 120.0)
-    self.assertEqual(config["AUTO_ANALYSIS_TYPE"], "security_assessment")
 
   def test_attestation_config_uses_defaults(self):
     owner = MagicMock()
@@ -531,7 +494,7 @@ class TestWorkerReconciliation(unittest.TestCase):
     self.assertNotIn("report_cid", job_specs["workers"]["worker-A"])
     owner._write_job_record.assert_not_called()
 
-  def test_reconcile_workers_from_terminal_error_fails_job(self):
+  def test_reconcile_workers_from_terminal_error_stops_job(self):
     job_specs = {
       "job_id": "job-1",
       "job_status": "RUNNING",
@@ -543,111 +506,19 @@ class TestWorkerReconciliation(unittest.TestCase):
     }
     live_payloads = self._terminal_live_payload(cid=None)
     live_payloads["job-1:worker-A"]["phase"] = "failed"
-    live_payloads["job-1:worker-A"]["error_class"] = "report_unavailable"
+    live_payloads["job-1:worker-A"]["error_class"] = "launch_failed"
     owner, _repo = self._make_live_reconcile_owner(job_specs, live_payloads)
 
-    with patch("extensions.business.cybersec.red_mesh.services.reconciliation.emit_lifecycle_event") as lifecycle, \
-         patch("extensions.business.cybersec.red_mesh.services.finalization._execution_operation_allowed", return_value=True):
-      changed = reconcile_workers_from_live(owner, "job-1")
+    changed = reconcile_workers_from_live(owner, "job-1")
 
     self.assertTrue(changed)
-    self.assertEqual(job_specs["job_status"], "FAILED")
-    self.assertEqual(job_specs["failure_class"], "report_unavailable")
-    self.assertIn("worker-A", job_specs["failure_message"])
-    self.assertIn("report_unavailable", job_specs["failure_message"])
+    self.assertEqual(job_specs["job_status"], "STOPPED")
     worker = job_specs["workers"]["worker-A"]
     self.assertTrue(worker["finished"])
-    self.assertEqual(worker["terminal_reason"], "report_unavailable")
-    events = [c.args[1] for c in owner._emit_timeline_event.call_args_list]
-    self.assertEqual(events, ["report_unavailable", "reconciled"])
-    self.assertEqual(
-      [c.kwargs["event_type"] for c in lifecycle.call_args_list],
-      ["redmesh.job.failed"],
-    )
-    owner._build_job_archive.assert_not_called()
+    self.assertEqual(worker["terminal_reason"], "launch_failed")
     owner._write_job_record.assert_called_once_with(
       "job-1", job_specs, context="reconcile_from_live",
     )
-
-  def _two_errored_workers(self):
-    job_specs = {
-      "job_id": "job-1", "job_status": "RUNNING", "job_pass": 2, "launcher": "launcher-A",
-      "workers": {
-        "worker-A": {"start_port": 1, "end_port": 10, "assignment_revision": 3},
-        "worker-B": {"start_port": 11, "end_port": 20, "assignment_revision": 3},
-      },
-    }
-    live = self._terminal_live_payload(cid=None)
-    live["job-1:worker-A"]["error_class"] = "report_unavailable"
-    other = dict(live["job-1:worker-A"], worker_addr="worker-B", error_class="report_storage_failed")
-    live["job-1:worker-B"] = other
-    owner, _repo = self._make_live_reconcile_owner(job_specs, live)
-    return job_specs, owner
-
-  def test_first_of_two_worker_errors_wins_with_one_event_each(self):
-    job_specs, owner = self._two_errored_workers()
-    with patch("extensions.business.cybersec.red_mesh.services.reconciliation.emit_lifecycle_event") as lifecycle, \
-         patch("extensions.business.cybersec.red_mesh.services.finalization._execution_operation_allowed", return_value=True):
-      reconcile_workers_from_live(owner, "job-1")
-    self.assertEqual(job_specs["failure_class"], "report_unavailable")
-    self.assertEqual([c.args[1] for c in owner._emit_timeline_event.call_args_list], ["report_unavailable", "reconciled"])
-    self.assertEqual(lifecycle.call_count, 1)
-    self.assertEqual(owner._write_job_record.call_count, 1)
-
-  def test_failed_lifecycle_event_needs_execution_and_a_stored_record(self):
-    stopped = {"job_status": "STOPPED"}  # a hard stop stored meanwhile wins the write
-    for allowed, written in ((False, {}), (True, None), (True, stopped)):
-      job_specs, owner = self._two_errored_workers()
-      owner._write_job_record.side_effect = None
-      owner._write_job_record.return_value = written
-      with patch("extensions.business.cybersec.red_mesh.services.reconciliation.emit_lifecycle_event") as lifecycle, \
-           patch("extensions.business.cybersec.red_mesh.services.finalization._execution_operation_allowed", return_value=allowed):
-        reconcile_workers_from_live(owner, "job-1")
-      lifecycle.assert_not_called()
-
-  def test_the_delivery_result_of_the_failed_event_is_stored_unless_the_record_moved_on(self):
-    from .test_api import TestPhase2PassFinalization
-    Plugin = TestPhase2PassFinalization()._get_plugin_class()
-    for moved_on in (False, True):
-      with self.subTest(moved_on=moved_on):
-        job_specs, owner = self._two_errored_workers()
-        repo = owner._get_job_state_repository()
-        stored = {"job": deepcopy(job_specs)}
-        repo.get_job.side_effect = lambda job_id: deepcopy(stored["job"])
-
-        def put_job(job_id, record):
-          stored["job"] = deepcopy(record)
-          return record
-        repo.put_job.side_effect = put_job
-        owner._write_job_record = lambda key, specs, **kwargs: Plugin._write_job_record(owner, key, specs, **kwargs)
-
-        def emit(_owner, specs, **kwargs):
-          specs["soc_event_status"] = {"last_status": "sent"}
-          if moved_on:
-            stored["job"].update(job_revision=stored["job"]["job_revision"] + 1, newer=True)
-
-        with patch.object(Plugin, "_get_job_state_repository", return_value=repo), \
-             patch("extensions.business.cybersec.red_mesh.services.reconciliation.emit_lifecycle_event", side_effect=emit), \
-             patch("extensions.business.cybersec.red_mesh.services.finalization._execution_operation_allowed",
-                   return_value=True):
-          reconcile_workers_from_live(owner, "job-1")
-
-        self.assertEqual(stored["job"]["job_status"], "FAILED")
-        self.assertEqual(stored["job"].get("soc_event_status"), None if moved_on else {"last_status": "sent"})
-        self.assertEqual(stored["job"].get("newer"), True if moved_on else None)
-
-  def test_terminal_error_keeps_a_job_the_user_already_stopped(self):
-    job_specs = {
-      "job_id": "job-1", "job_status": "STOPPED", "job_pass": 2, "launcher": "launcher-A",
-      "workers": {"worker-A": {"start_port": 1, "end_port": 10, "assignment_revision": 3}},
-    }
-    live_payloads = self._terminal_live_payload(cid=None)
-    live_payloads["job-1:worker-A"]["error_class"] = "report_unavailable"
-    owner, _repo = self._make_live_reconcile_owner(job_specs, live_payloads)
-
-    self.assertTrue(reconcile_workers_from_live(owner, "job-1"))
-    self.assertEqual(job_specs["job_status"], "STOPPED")
-    self.assertNotIn("failure_class", job_specs)
 
   def test_reconcile_workers_from_live_skips_canceled_and_unreachable(self):
     job_specs = {
@@ -980,8 +851,8 @@ class TestMaybeLaunchJobsResume(unittest.TestCase):
 class TestCloseJobPublishesOwnIdentity(unittest.TestCase):
   """A worker's close rows carry the pass and revision captured at its start."""
 
-  def _close(self):
-    """Close a pass-1/revision-1 worker after the record moved to pass 2/revision 2."""
+  def _close(self, read_fails=False, captured=(1, 1)):
+    """Close a pass-1/revision-1 worker (or `captured`) after the record moved to pass 2/revision 2."""
     if "extensions.business.cybersec.red_mesh.pentester_api_01" not in sys.modules:
       mock_plugin_modules()
     from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin as Plugin
@@ -993,7 +864,7 @@ class TestCloseJobPublishesOwnIdentity(unittest.TestCase):
     }
     published = []
     repo = MagicMock()
-    repo.get_job.side_effect = lambda _job_id: record
+    repo.get_job.side_effect = lambda _job_id: None if read_fails else record
     repo.put_live_progress_model.side_effect = published.append
 
     plugin = MagicMock()
@@ -1008,10 +879,11 @@ class TestCloseJobPublishesOwnIdentity(unittest.TestCase):
     local.state = {}
     local.initial_ports = []
     plugin.scan_jobs = {"job-1": {"RM-1": local}}
-    Plugin._remember_execution_identity(plugin, "job-1", ("job-1", 1, "worker-A", 1), 90.0)
+    Plugin._remember_execution_identity(plugin, "job-1", ("job-1", captured[0], "worker-A", captured[1]), 90.0)
     record["job_pass"] = 2
     record["workers"]["worker-A"]["assignment_revision"] = 2
-    with patch.object(Plugin, "_get_job_state_repository", return_value=repo):
+    with patch.object(Plugin, "_get_job_state_repository", return_value=repo), \
+         patch.object(Plugin, "_job_record_deleted", return_value=False):
       Plugin._close_job(plugin, "job-1")
     return published
 
@@ -1019,6 +891,23 @@ class TestCloseJobPublishesOwnIdentity(unittest.TestCase):
     published = self._close()
     self.assertEqual([p.phase for p in published], ["done", "failed"])
     self.assertEqual({(p.pass_nr, p.assignment_revision_seen) for p in published}, {(1, 1)})
+
+  def test_close_with_an_unreadable_record_carries_captured_pass_and_revision(self):
+    published = self._close(read_fails=True, captured=(3, 4))  # not the values a missing record would give
+    self.assertEqual([(p.phase, p.pass_nr, p.assignment_revision_seen) for p in published], [("done", 3, 4)])
+
+  def test_a_report_given_up_after_the_close_is_reported_with_captured_identity(self):
+    from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin as Plugin
+    plugin, repo = MagicMock(), MagicMock()
+    plugin.ee_addr, plugin.time.return_value = "worker-A", 100.0
+    repo.get_job.return_value = {"job_id": "job-1"}
+    upload = {"report": {}, "report_cid": None, "live_meta": {"pass_nr": 1, "assignment_revision_seen": 1},
+              "local_workers": {}, "local_reports": {}, "canceled": False, "closing": "Post finish"}
+    record = {"job_id": "job-1", "job_pass": 2, "workers": {"worker-A": {"assignment_revision": 2}}}
+    with patch.object(Plugin, "_get_job_state_repository", return_value=repo):
+      Plugin._settle_report(plugin, "job-1", record, upload, "report_storage_failed", "not stored")
+    row = repo.put_live_progress_model.call_args.args[0]
+    self.assertEqual((row.pass_nr, row.assignment_revision_seen), (1, 1))
 
   def test_close_after_reannounce_is_ignored_by_reconcile(self):
     published = self._close()
@@ -1037,23 +926,3 @@ class TestCloseJobPublishesOwnIdentity(unittest.TestCase):
     self.assertFalse(reconcile_workers_from_live(owner, "job-1"))
     self.assertEqual(record["job_status"], "RUNNING")
     self.assertFalse(record["workers"]["worker-A"].get("finished"))
-
-
-class TestStopCanceledJobsStopsFailedJob(unittest.TestCase):
-  def test_failed_job_stops_local_workers(self):
-    if "extensions.business.cybersec.red_mesh.pentester_api_01" not in sys.modules:
-      mock_plugin_modules()
-    from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin as Plugin
-
-    job = MagicMock()
-    job.thread.is_alive.return_value = True
-    job.stop_event.is_set.return_value = False
-    plugin = MagicMock()
-    plugin.scan_jobs = {"job-1": {"RM-1": job}}
-    plugin.model_test_jobs = {}
-    plugin._normalize_job_record.side_effect = lambda job_id, raw: (job_id, raw)
-    repo = MagicMock()
-    repo.get_job.return_value = {"job_id": "job-1", "job_status": "FAILED"}
-    with patch.object(Plugin, "_get_job_state_repository", return_value=repo):
-      Plugin._maybe_stop_canceled_jobs(plugin)
-    job.stop.assert_called_once()

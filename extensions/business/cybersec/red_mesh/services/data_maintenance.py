@@ -22,7 +22,7 @@ import subprocess
 import tempfile
 
 from ..attestation_v2.body import activation_key, document_key, is_v2
-from ..attestation_v2.outbox import ERASABLE, attestation_secret, is_owed, known_anchor
+from ..attestation_v2.outbox import attestation_secret, is_erasable, is_owed, known_anchor
 from ..constants import JOB_STATUS_FAILED, JOB_STATUS_FINALIZED, JOB_STATUS_STOPPED
 from ..repositories import JobStateRepository
 from ..tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
@@ -144,7 +144,7 @@ def erasable(value):
   """RM-335 A4: an outbox value `erase_person` could have removed: an owed record or an unanchored row naming an
   account."""
   return isinstance(value, dict) and value.get("account_id") is not None and (
-    is_owed(value) or value.get("status") in ERASABLE)
+    is_owed(value) or is_erasable(value))
 
 
 def row_sha256(value):

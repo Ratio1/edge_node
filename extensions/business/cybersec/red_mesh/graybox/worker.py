@@ -1209,4 +1209,5 @@ class GrayboxLocalWorker(BaseLocalWorker):
     "graybox_assignment",  # this node's assignment, a per-job constant on the node
     "local_worker_id",     # replaced by `local_worker_ids` after the merge
     "progress",            # live display value, not a report field
+    "engagement_halt",     # only on a cut-short thread; one stop gives every thread the same reason
   })

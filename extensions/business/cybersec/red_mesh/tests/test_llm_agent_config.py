@@ -16,111 +16,34 @@ _config = _load_config_module()
 
 
 class LlmAgentConfigTests(unittest.TestCase):
-  def test_default_model_provenance_is_local_cybersecqwen(self):
-    owner = MagicMock()
-    owner.cfg_llm_agent = None
-    owner.CONFIG = {}
-
-    config = _config.get_llm_agent_config(owner)
-
-    self.assertEqual(config["MODEL"], "CyberSecQwen-4B.Q4_K_M.gguf")
-    self.assertEqual(config["PROVIDER"], "local")
-    self.assertEqual(config["PROMPT_PROFILE"], "auto")
-    self.assertEqual(config["LOCAL_PROMPT_PROFILE"], "local_cybersecqwen_quota_v1")
-    self.assertEqual(config["REMOTE_PROMPT_PROFILE"], "remote_rich_v1")
-    self.assertEqual(config["STRUCTURED_MAX_FINDINGS"], 6)
-    self.assertEqual(config["STRUCTURED_MAX_TOKENS"], 2048)
-
-  def test_model_override_is_preserved(self):
-    owner = MagicMock()
-    owner.cfg_llm_agent = {
-      "ENABLED": True,
-      "MODEL": "custom-local-model",
-    }
-
-    config = _config.get_llm_agent_config(owner)
-
-    self.assertEqual(config["MODEL"], "custom-local-model")
-
-  def test_local_llm_model_alias_is_preserved(self):
-    owner = MagicMock()
-    owner.cfg_llm_agent = {
-      "ENABLED": True,
-      "LOCAL_LLM_MODEL": "alias-local-model",
-    }
-
-    config = _config.get_llm_agent_config(owner)
-
-    self.assertEqual(config["MODEL"], "alias-local-model")
-
-  def test_prompt_profile_and_remote_provider_overrides_are_preserved(self):
-    owner = MagicMock()
-    owner.cfg_llm_agent = {
-      "ENABLED": True,
-      "PROVIDER": "remote",
-      "MODEL": "deepseek-chat",
-      "PROMPT_PROFILE": "remote_rich_v1",
-      "STRUCTURED_MAX_FINDINGS": 12,
-      "STRUCTURED_MAX_TOKENS": 3072,
-      "STRUCTURED_TEMPERATURE": "0.25",
-    }
-
-    config = _config.get_llm_agent_config(owner)
-
-    self.assertEqual(config["PROVIDER"], "remote")
-    self.assertEqual(config["MODEL"], "deepseek-chat")
-    self.assertEqual(config["PROMPT_PROFILE"], "remote_rich_v1")
-    self.assertEqual(config["STRUCTURED_MAX_FINDINGS"], 12)
-    self.assertEqual(config["STRUCTURED_MAX_TOKENS"], 3072)
-    self.assertEqual(config["STRUCTURED_TEMPERATURE"], 0.25)
-
-  def test_deepseek_provider_name_is_not_preserved(self):
-    owner = MagicMock()
-    owner.cfg_llm_agent = {
-      "ENABLED": True,
-      "PROVIDER": "deepseek",
-      "MODEL": "deepseek-chat",
-    }
-
-    config = _config.get_llm_agent_config(owner)
-
-    self.assertEqual(config["PROVIDER"], "local")
-    self.assertEqual(config["MODEL"], "deepseek-chat")
-
-  def test_local_structured_chunk_timeout_defaults_to_270(self):
-    owner = MagicMock()
-    owner.cfg_llm_agent = None
-    owner.CONFIG = {}
-
-    config = _config.get_llm_agent_config(owner)
-
-    self.assertEqual(config["LOCAL_STRUCTURED_CHUNK_TIMEOUT"], 270)
-
-  def test_local_structured_chunk_timeout_override_is_preserved(self):
-    owner = MagicMock()
-    owner.cfg_llm_agent = {"ENABLED": True, "LOCAL_STRUCTURED_CHUNK_TIMEOUT": "400"}
-
-    config = _config.get_llm_agent_config(owner)
-
-    self.assertEqual(config["LOCAL_STRUCTURED_CHUNK_TIMEOUT"], 400)
-
-  def test_invalid_local_structured_chunk_timeout_falls_back_to_default(self):
-    for value in ("soon", None, 0, -5, "nan", "inf"):
+  def test_enabled_is_the_only_setting_and_a_typed_false_is_false(self):
+    for value, expected in ((None, False), (True, True), ("true", True), ("false", False), ("False ", False), ("0", False)):
       with self.subTest(value=value):
         owner = MagicMock()
-        owner.cfg_llm_agent = {"ENABLED": True, "LOCAL_STRUCTURED_CHUNK_TIMEOUT": value}
+        owner.cfg_llm_agent = {
+          "ENABLED": value, "PROVIDER": "remote", "MODEL": "x", "TIMEOUT": 5, "STRUCTURED_MAX_FINDINGS": 3}
+        self.assertEqual(_config.get_llm_agent_config(owner), {"ENABLED": expected})
 
-        config = _config.get_llm_agent_config(owner)
-
-        self.assertEqual(config["LOCAL_STRUCTURED_CHUNK_TIMEOUT"], 270)
-
-  def test_local_structured_chunk_timeout_is_capped(self):
+  def test_a_missing_block_is_disabled(self):
     owner = MagicMock()
-    owner.cfg_llm_agent = {"ENABLED": True, "LOCAL_STRUCTURED_CHUNK_TIMEOUT": 99999}
+    owner.cfg_llm_agent = None
+    owner.CONFIG = {}
+    self.assertEqual(_config.get_llm_agent_config(owner), {"ENABLED": False})
 
-    config = _config.get_llm_agent_config(owner)
+  def test_every_other_llm_key_of_the_card_is_named_and_no_value_is(self):
+    card = {
+      "LLM_AGENT": {"ENABLED": True, "TIMEOUT": 600, "MODEL": "secret-value"},
+      "LLM_AGENT_API_HOST": "10.0.0.1", "LLM_API_RETRIES": 3, "REMOTE_LLM_API_KEY": "secret-value",
+      "MODEL_N_CTX": 8192, "SEMAPHORED_KEYS": ["llm_agent"], "PORT": 5082,
+    }
+    self.assertEqual(_config.ignored_llm_keys(card), [
+      "LLM_AGENT.MODEL", "LLM_AGENT.TIMEOUT", "LLM_AGENT_API_HOST", "LLM_API_RETRIES", "MODEL_N_CTX",
+      "REMOTE_LLM_API_KEY"])
 
-    self.assertEqual(config["LOCAL_STRUCTURED_CHUNK_TIMEOUT"], 1800)
+  def test_an_unusable_card_names_nothing(self):
+    for card in (None, [], {}, {"LLM_AGENT": None}, {"LLM_AGENT": "on"}):
+      with self.subTest(card=card):
+        self.assertEqual(_config.ignored_llm_keys(card), [])
 
 
 if __name__ == "__main__":

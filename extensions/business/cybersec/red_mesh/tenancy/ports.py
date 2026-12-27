@@ -6,6 +6,10 @@ class TenantStoreError(RuntimeError):
   """A surfaced storage/configuration failure. Core reads can also fail silently as None."""
 
 
+class TenantStoreUnavailable(TenantStoreError):
+  """The store itself could not be read; any other `TenantStoreError` of a read is about the row."""
+
+
 class DocumentStoreError(TenantStoreError):
   """A document backend failure. A TenantStoreError, so administration endpoints answer 503."""
 

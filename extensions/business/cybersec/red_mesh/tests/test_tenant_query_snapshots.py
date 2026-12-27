@@ -1,6 +1,8 @@
 """Checked snapshot projections must never recover through global or local state."""
 from copy import deepcopy
 from collections import deque
+import hashlib
+import json
 import unittest
 from unittest.mock import patch
 
@@ -119,6 +121,28 @@ class TestTenantQuerySnapshots(unittest.TestCase):
     self.assertEqual(result["execution_binding"], self.job["execution_binding"])
     self.assertEqual(result["report"]["open_ports"], [443])
     self.assertEqual(reads, [("pass", False), ("worker", False)])
+
+  def test_reads_mask_model_text_and_leave_the_stored_bytes_alone(self):
+    text = "The password is Velvet99x."
+    stored = {"pass_nr": 1, "llm_analysis": text, "quick_summary": text,
+              "llm_report_sections": {"conclusion": text}}
+    self.owner.artifacts["pass"] = stored
+    self.owner.get_json = lambda cid, *, pin=False: self.owner.artifacts[cid]
+    digest = hashlib.sha256(json.dumps(stored).encode()).hexdigest()
+    inline = {**self.job, "pass_reports": [{"pass_nr": 1, "report_cid": "pass"}], "quick_summary": text}
+    archive = {"job_id": "job-1", "archive": {"passes": [deepcopy(stored)],
+                                              "ui_aggregate": {"latest_quick_summary": text}}}
+    reads = (query.get_job_report(self.owner, "job-1", "pass", checked_job=inline),
+             query.get_job_data(self.owner, "job-1", checked_job=inline),
+             query.list_network_jobs(self.owner, checked_jobs={"job-1": {**inline, "job_cid": "archive"}}))
+    with patch.object(query, "get_job_archive_with_triage", return_value=archive):
+      reads += (query.get_job_archive(self.owner, "job-1"),
+                query.get_job_archive(self.owner, "job-1", summary_only=True))
+    for read in reads:
+      self.assertNotIn("Velvet99x", json.dumps(read))
+      self.assertIn("***", json.dumps(read))
+    self.assertEqual(hashlib.sha256(json.dumps(stored).encode()).hexdigest(), digest)
+    self.assertEqual((inline["quick_summary"], archive["archive"]["passes"][0]), (text, stored))
 
   def test_data_uses_checked_copy_and_only_assigned_progress_keys(self):
     self.job["pass_reports"] = [{"pass_nr": n} for n in range(7)]

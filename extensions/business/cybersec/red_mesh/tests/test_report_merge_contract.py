@@ -328,9 +328,11 @@ class TestEveryStatusKeyHasARule(unittest.TestCase):
     pentest = _make_pentest_worker()
     pentest.state.update(  # keys only emitted when non-empty
       response_evidence={"x": 1}, catch_all_withheld={"x": 1},
-      cves_not_applicable={"x": 1}, resume_events=[{"resumed_at": 1.0}],
+      cves_not_applicable={"x": 1}, resume_events=[{"resumed_at": 1.0}], engagement_halt="operator",
     )
-    for cls, worker in ((PentestLocalWorker, pentest), (GrayboxLocalWorker, _make_worker())):
+    graybox = _make_worker()
+    graybox.state["engagement_halt"] = "operator"
+    for cls, worker in ((PentestLocalWorker, pentest), (GrayboxLocalWorker, graybox)):
       worker.transport_policy = TransportPolicy("127.0.0.1", rate={"per_target": 10, "node_share": 5})
       registry = set(cls.get_worker_specific_result_fields())
       first_wins = set(cls.FIRST_WINS_RESULT_FIELDS)

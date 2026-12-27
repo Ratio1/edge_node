@@ -119,6 +119,9 @@ ENDPOINT_FIRST_ARGS = {
   'create_engagement': 'actor',
   'list_engagements': 'actor',
   'list_attestation_log': 'actor',
+  # RM-368: the backfill action, deployment-wide Super-Tenant Admin only.
+  'preview_attestation_backfill': 'actor',
+  'run_attestation_backfill': 'actor',
   'get_engagement': 'actor',
   'revoke_engagement': 'actor',
   'suspend_engagement': 'actor',
