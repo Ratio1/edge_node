@@ -61,6 +61,32 @@ PROBE_LEVEL_SKIP_OWASP = {
 # GrayboxAbort lives in graybox.safety (the HTTP gate raises it); re-exported here.
 
 
+def _container_rule(func):
+  """Mark an aggregation rule that merges list or dict values itself (read by `_get_aggregated_report`)."""
+  func.merges_containers = True
+  return func
+
+
+@_container_rule
+def _sum_per_key(values):
+  """Aggregation helper: sum each numeric key of the dicts in values."""
+  total = {}
+  for value in values:
+    if not isinstance(value, dict):
+      raise TypeError("cannot sum a value that is not a dict")  # a non-number count fails on the addition
+    for key, count in value.items():
+      total[key] = total.get(key, 0) + count
+  return total
+
+
+@_container_rule
+def _concatenate(values):
+  """Aggregation helper: join the lists in values, keeping repeated entries."""
+  if not all(isinstance(value, list) for value in values):
+    raise TypeError("cannot concatenate a value that is not a list")
+  return [item for value in values for item in value]
+
+
 class GrayboxLocalWorker(BaseLocalWorker):
   PHASE_PLAN = (
     ("preflight", "_run_preflight_phase"),
@@ -1168,4 +1194,20 @@ class GrayboxLocalWorker(BaseLocalWorker):
       "detected_apps": list,
       **ABORT_RESULT_FIELDS,
       **TRANSPORT_RESULT_FIELDS,
+      # Vary by thread and lose information first-wins (RM-215). The two
+      # functions merge containers too: sum per key, concatenate (journal
+      # entries of different threads can be equal, so no dedup).
+      "scenario_stats": _sum_per_key,
+      "rollback_journal": _concatenate,
+      "canceled": any,
+      "done": all,
     }
+
+  # Fields kept first-wins on purpose: per-job constants and the live display value.
+  FIRST_WINS_RESULT_FIELDS = frozenset({
+    "job_id", "initiator", "target", "scan_type", "target_url", "auth_mode",  # per-job constants
+    "graybox_assignment",  # this node's assignment, a per-job constant on the node
+    "local_worker_id",     # replaced by `local_worker_ids` after the merge
+    "progress",            # live display value, not a report field
+    "engagement_halt",     # only on a cut-short thread; one stop gives every thread the same reason
+  })

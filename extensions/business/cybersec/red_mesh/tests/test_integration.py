@@ -769,6 +769,7 @@ class TestPhase12LiveProgress(unittest.TestCase):
     job_specs = {
       "job_id": "job-1",
       "target": "10.0.0.1",
+      "job_status": "RUNNING",
       "job_pass": 2,
       "launcher": "node-launcher",
       "launcher_alias": "rm1",
@@ -832,6 +833,7 @@ class TestPhase12LiveProgress(unittest.TestCase):
       "job_id": "job-1",
       "target": "10.0.0.1",
       "scan_type": "network",
+      "job_status": "RUNNING",
       "job_pass": 1,
       "launcher": "node-launcher",
       "launcher_alias": "rm1",
