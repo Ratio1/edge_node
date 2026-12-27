@@ -842,6 +842,23 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
         self.assertIn("highest severity", sections.executive_headline)
         self.assertIn(("overall_posture", "CVE-2099-0001 applies."), _removed(result))
 
+  def test_only_the_sentence_with_the_unknown_cve_goes_after_a_short_word(self):
+    for text, kept in (
+      ("We scanned the lab. CVE-2099-0001 applies.", "We scanned the lab."),
+      ("CVE-2099-0001 applies to the app. Restrict access.", "Restrict access."),
+      ("Restrict access. See ref. CVE-2099-0001.", "Restrict access."),
+    ):
+      with self.subTest(text=text):
+        self.assertEqual(self._kept(background_draft=text).sections.background_draft, kept)
+
+  def test_a_cve_id_cut_off_by_the_description_limit_is_not_known(self):
+    lead = "See CVE-2021-1111. "
+    limit = llm_structured.STRUCTURED_FINDING_TEXT_CHARS
+    description = lead + "x" * (limit - len(lead) - len(" CVE-2025-1234")) + " CVE-2025-12345"
+    findings = [{**self.FINDINGS[0], "description": description}]
+    result = self._kept(findings, overall_posture="Investigate CVE-2025-1234. Patch CVE-2021-1111.")
+    self.assertEqual(result.sections.overall_posture, "Patch CVE-2021-1111.")
+
   def test_a_cve_the_model_was_given_in_a_description_or_the_scope_stays(self):
     findings = [{**self.FINDINGS[0], "confidence": "tentative", "description": "Related to\nCVE-2021-1111."}]
     said = "CVE-2021-1111 and CVE-2021-2222 were in scope."
@@ -1649,7 +1666,7 @@ class TestLocalWindowSizing(unittest.TestCase):
     left_out = [cve for cve in ids(build_llm_input(findings=findings).scan_summary["cve_view"]) if cve not in shown]
     summary_only = next(cve for cve in shown if cve not in sent_findings)
     omitted = next(cve for cve in left_out if cve not in sent_findings)
-    for cve, known in ((summary_only, True), (omitted, False), ("CVE-1999-99999", False)):
+    for cve, known in ((summary_only, True), (omitted, False)):
       chunks = _make_valid_local_chunk_responses()
       first = json.loads(chunks[0])
       first["overall_posture"] += f" {cve} needs a check."
@@ -1736,6 +1753,21 @@ class TestPossibleCveLabel(unittest.TestCase):
       (f"Old Exim ({cve}) runs.", f"Old Exim (unverified {cve}) runs."),
       (f"Flaws (CVE-2021-0003, {cve}).", f"Flaws (CVE-2021-0003, unverified {cve})."),
       (f"{cve} allows possible code execution.", f"{cve} (unverified) allows possible code execution."),
+    ):
+      with self.subTest(text=text):
+        self.assertEqual(self._posture(findings, text), shown)
+
+  def test_a_cve_inside_a_url_is_left_as_written(self):
+    findings = [{"severity": "HIGH", "title": "Version match", "confidence": "tentative", "cve": ["CVE-2021-0002"]}]
+    url = "https://nvd.nist.gov/vuln/detail/CVE-2021-0002"
+    for text, shown in (
+      (f"[NVD]({url})", f"[NVD]({url})"),
+      (f"[CVE-2021-0002]({url}).", f"[CVE-2021-0002 (unverified)]({url})."),
+      (f"See {url} for CVE-2021-0002.", f"See {url} for CVE-2021-0002 (unverified)."),
+      ("Read nvd.nist.gov/vuln/CVE-2021-0002 first.", "Read nvd.nist.gov/vuln/CVE-2021-0002 first."),
+      ("Open (/vuln/CVE-2021-0002) first.", "Open (/vuln/CVE-2021-0002) first."),
+      # an unknown CVE takes its whole sentence, the URL with it
+      ("Restrict access. See https://example.org/CVE-2099-0001 now.", "Restrict access."),
     ):
       with self.subTest(text=text):
         self.assertEqual(self._posture(findings, text), shown)

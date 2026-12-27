@@ -83,6 +83,13 @@ _CLEAN_POSTURE_PATTERNS = (
 )
 
 _CVE_RE = re.compile(r"\bCVE-\d{4}-\d{3,7}\b", re.I)
+# In the input, an ID followed by "..." may be the start of a longer one that a length limit cut off.
+_GIVEN_CVE_RE = re.compile(_CVE_RE.pattern + r"(?!\.\.\.|…)", re.I)
+# A URL is matched whole, so that a CVE ID inside it is passed over: with a scheme, a markdown link target, a host
+# name with a path, or a path alone.
+_URL_OR_CVE_RE = re.compile(
+  r"(?P<url>(?:(?<![\w+.-])[a-z][a-z0-9+.-]*://|(?<=\]\()|(?<![\w.-])(?:[\w-]+\.)+[a-z]{2,}(?::\d+)?/|(?<![^\s(\[<])/(?=\w))"
+  r"[^\s<>\"]+)|" + _CVE_RE.pattern, re.I)
 # The text already says that a CVE is not established, just before it or just after it. "unverified CVE-..." after it
 # speaks of the next CVE.
 _CVE_NOUN = r"(?:(?:vulnerability|issue|flaw|weakness)\s+)?"
@@ -693,19 +700,19 @@ def _finding_cves(finding) -> set[str]:
   return cves
 
 
-def _cves_in(value: Any) -> set[str]:
+def _cves_in(value: Any, pattern: re.Pattern = _CVE_RE) -> set[str]:
   """The CVE ids written anywhere in a text, a list or a dict."""
   if isinstance(value, str):
-    return {cve.upper() for cve in _CVE_RE.findall(value)}
+    return {cve.upper() for cve in pattern.findall(value)}
   if isinstance(value, dict):
     value = value.values()
   elif not isinstance(value, (list, tuple)):
     return set()
-  return set().union(*map(_cves_in, value))
+  return set().union(*(_cves_in(item, pattern) for item in value))
 
 
 def _known_cves(findings: list[dict] | None, cve_summary: dict | None, other_input: Any) -> set[str]:
-  return _summary_cves(cve_summary) | _cves_in(findings or []) | _cves_in(other_input)
+  return _summary_cves(cve_summary) | _cves_in([findings or [], other_input], _GIVEN_CVE_RE)
 
 
 def _summary_cves(cve_summary: dict | None) -> set[str]:
@@ -731,6 +738,8 @@ def label_unverified_cves(
   possible -= confirmed
 
   def mark(m):
+    if m["url"]:
+      return m[0]
     before = m.string[max(0, m.start() - 200):m.start()]
     if (m[0].upper() not in possible or _HEDGED_BEFORE_RE.search(before)
         or _HEDGED_AFTER_RE.match(m.string, m.end())):
@@ -739,7 +748,7 @@ def label_unverified_cves(
     return f"unverified {m[0]}" if re.search(r"\([^()]*$", before) else f"{m[0]} (unverified)"
 
   def label(text):
-    return _CVE_RE.sub(mark, text)
+    return _URL_OR_CVE_RE.sub(mark, text)
 
   changes: dict[str, Any] = {}
   for field_name in _CLAIM_CHECKED_FIELDS:
@@ -889,6 +898,10 @@ _SHORT_FORMS = frozenset((
 _BEFORE_CAPITAL_SHORT_FORM_RE = re.compile(rf"(?<![\w./-])(?:admin|config|assoc){_CLOSERS}$", re.I)
 # The short ones, which also keep a sentence open across a blank line. Other short words may end a paragraph.
 _TINY_SHORT_FORMS = frozenset(("al", "ca", "cf", "no", "nr", "str", "vs"))
+# Three-letter short forms that may stand before what they cite, read only beside a CVE ID.
+# simplicity: a fixed list; after an unlisted one the words before a removed CVE sentence stay. Revisit when a report
+# shows one.
+_CITING_SHORT_FORMS = frozenset(("fig", "max", "min", "ref", "sec", "ver"))
 _PAIRED_MARKS = (("\\(", "\\)"), ("\\[", "\\]"), ("“", "”"), ("«", "»"), (r"(?<!\w)['‘](?=[\w\"“(\[*_`])", r"(?<=[^\s(\[])['’](?!\w)"))
 # A sentence that opens like this speaks of the one before it, so it goes when that one goes.
 _POINTS_BACK_RE = re.compile(
@@ -1009,10 +1022,18 @@ def _sure_end(before: str) -> bool:
                             and not (word.istitle() and len(word) <= 5))
 
 
+def _ends_before_cve(before: str) -> bool:
+  """True for a plain word of three characters or more that does not cite what follows it."""
+  word = re.search(r"(?<![\w.:@*])\w{3,}$", before)
+  return bool(word) and word[0].lower() not in _SHORT_FORMS | _CITING_SHORT_FORMS
+
+
 def _sentences(paragraph: str):
   """Yield `(separator_before, text)` per sentence, cut only at certain ends, outside quotes, brackets, code and
   bold."""
   cuts, counted, counts = [], 0, [0] * (4 + 2 * len(_PAIRED_MARKS))
+  # With a CVE to judge and no compromise claim to keep whole, a short word such as "lab." may end a sentence too.
+  names_cve = bool(_CVE_RE.search(paragraph)) and not _COMPROMISE_RE.search(paragraph)
   for stop in () if '""' in paragraph else _STOP_RE.finditer(paragraph):
     if not (stop.group(1).isupper() or stop.group(1).isdigit()):
       continue
@@ -1020,7 +1041,7 @@ def _sentences(paragraph: str):
     before = paragraph[max(0, stop.start() - _STOP_CONTEXT_CHARS):stop.start()]
     if _ENDS_IN_MASK_RE.search(before) and _GOES_ON_RE.match(paragraph, stop.end()):
       continue
-    if not _sure_end(before) or stop.group(1).isupper() and _BEFORE_CAPITAL_SHORT_FORM_RE.search(before):
+    if not (_sure_end(before) or names_cve and _ends_before_cve(before)) or stop.group(1).isupper() and _BEFORE_CAPITAL_SHORT_FORM_RE.search(before):
       continue
     end = len(paragraph[:stop.end()].rstrip())
     # The marks of the sentence so far, counted over what is new since the last stop, for the same reason.
