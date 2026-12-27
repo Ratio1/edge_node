@@ -83,10 +83,14 @@ _CLEAN_POSTURE_PATTERNS = (
 )
 
 _CVE_RE = re.compile(r"\bCVE-\d{4}-\d{3,7}\b", re.I)
-# A CVE id the text does not already call unverified or unconfirmed, before or after it.
-_UNLABELLED_CVE_RE = re.compile(
-  r"(?<!\bunverified )(?<!\bunconfirmed )\bCVE-\d{4}-\d{3,7}\b"
-  r"(?!\s*(?:\(|,\s*|is\s+)?(?:unverified|unconfirmed))", re.I)
+# The text already says that a CVE is not established, just before it or just after it. "unverified CVE-..." after it
+# speaks of the next CVE.
+_CVE_NOUN = r"(?:(?:vulnerability|issue|flaw|weakness)\s+)?"
+_HEDGED_BEFORE_RE = re.compile(rf"\b(?:unverified|unconfirmed|potential|possible)\s+{_CVE_NOUN}$", re.I)
+_HEDGED_AFTER_RE = re.compile(
+  r"\s*[\[(,:–—-]?\s*(?:(?:is|was|has|remains)\s+)?"
+  rf"(?:(?:unverified|unconfirmed|not\s+(?:been\s+)?(?:verified|confirmed))\b(?!\s+{_CVE_NOUN}CVE-)"
+  r"|(?:potential|possible)[\])])", re.I)
 
 # RM-269 B: "compromised" / "bypass" claims need a certain finding on the same port or service.
 _COMPROMISE_RE = re.compile(r"\b(compromis\w*|bypass\w*)", re.I)
@@ -180,6 +184,7 @@ _EMPTY_SECTION_TEXT = {
 }
 
 UNSUPPORTED_COMPROMISE_CLAIM = "unsupported_compromise_claim"
+UNKNOWN_CVE = "hallucinated_cve"
 UNSUPPORTED_CLAIM_REMOVED = "unsupported_claim_removed"
 SECTION_EMPTIED_BY_REMOVAL = "section_emptied_by_removal"
 SECTION_VALUE_DROPPED = "section_value_dropped"
@@ -482,6 +487,7 @@ def validate_llm_output(
   *,
   findings: list[dict] | None = None,
   cve_summary: dict | None = None,
+  other_input: Any = None,
   required_sections: tuple[str, ...] = (
     "overall_posture", "recommendation_summary", "conclusion",
   ),
@@ -499,6 +505,8 @@ def validate_llm_output(
   cve_summary : dict | None
       The CVE summary as the LLM was given it. The CVEs its rows name are known to
       the hallucinated-CVE check; the claim check does not read them.
+  other_input : Any
+      What else the LLM was given, such as the scope text. A CVE written there is known too.
   required_sections : tuple[str, ...]
       Section names that, if empty, produce an error-severity
       issue (forcing an LLM retry). Defaults to the three sections
@@ -611,7 +619,7 @@ def validate_llm_output(
 
   # 4. Narrative / data contradiction checks (only when findings provided)
   if findings is not None:
-    issues.extend(_validate_narrative_against_findings(output, findings, cve_summary))
+    issues.extend(_validate_narrative_against_findings(output, findings, cve_summary, other_input))
 
   return ValidationResult(issues=tuple(issues))
 
@@ -625,6 +633,7 @@ def _validate_narrative_against_findings(
   output: LlmReportSections,
   findings: list[dict],
   cve_summary: dict | None = None,
+  other_input: Any = None,
 ) -> list[ValidationIssue]:
   """Detect cases where the narrative output contradicts the structured
   findings the LLM was given as input."""
@@ -654,12 +663,7 @@ def _validate_narrative_against_findings(
         break  # one finding is enough
 
   # Hallucinated-CVE check: every CVE id mentioned in any section of
-  # the LLM output must exist in the findings list or in a row of the
-  # CVE summary.
-  finding_cves = _summary_cves(cve_summary)
-  for f in findings or []:
-    finding_cves |= _finding_cves(f)
-
+  # the LLM output must stand somewhere in what the LLM was given.
   llm_cves = {
     cve.upper()
     for field_name in _CLAIM_CHECKED_FIELDS
@@ -667,10 +671,9 @@ def _validate_narrative_against_findings(
     for cve in _CVE_RE.findall(item)
   }
 
-  hallucinated = llm_cves - finding_cves
-  for cve in sorted(hallucinated):
+  for cve in sorted(llm_cves - _known_cves(findings, cve_summary, other_input)):
     out.append(ValidationIssue(
-      SEVERITY_ERROR, "hallucinated_cve",
+      SEVERITY_ERROR, UNKNOWN_CVE,
       f"LLM output references {cve} but no such CVE is in the findings input",
       field="/".join(_CLAIM_CHECKED_FIELDS),
     ))
@@ -690,6 +693,21 @@ def _finding_cves(finding) -> set[str]:
   return cves
 
 
+def _cves_in(value: Any) -> set[str]:
+  """The CVE ids written anywhere in a text, a list or a dict."""
+  if isinstance(value, str):
+    return {cve.upper() for cve in _CVE_RE.findall(value)}
+  if isinstance(value, dict):
+    value = value.values()
+  elif not isinstance(value, (list, tuple)):
+    return set()
+  return set().union(*map(_cves_in, value))
+
+
+def _known_cves(findings: list[dict] | None, cve_summary: dict | None, other_input: Any) -> set[str]:
+  return _summary_cves(cve_summary) | _cves_in(findings or []) | _cves_in(other_input)
+
+
 def _summary_cves(cve_summary: dict | None) -> set[str]:
   """The CVE ids the summary names, all of them of status `possible`."""
   return {str(top["cve_id"]).upper() for row in (cve_summary or {}).get("possible") or [] for top in row["top"]}
@@ -698,19 +716,30 @@ def _summary_cves(cve_summary: dict | None) -> set[str]:
 def label_unverified_cves(
   output: LlmReportSections, findings: list[dict], cve_summary: dict | None,
 ) -> LlmReportSections:
-  """Mark each possible CVE the text names as unverified, unless the text already says so.
+  """Mark each possible CVE the text names as unverified, unless the text beside it already says so.
 
   Possible: named by the summary or a tentative finding, and by no finding of a firmer confidence.
   """
   possible, confirmed = _summary_cves(cve_summary), set()
   for f in findings:
     tentative = str(f.get("confidence", "")).lower() == "tentative"
-    (possible if tentative else confirmed).update(_finding_cves(f))
+    # anything a tentative finding names is possible; a firmer one confirms only its own CVEs
+    if tentative:
+      possible.update(_cves_in(f))
+    else:
+      confirmed.update(_finding_cves(f))
   possible -= confirmed
 
+  def mark(m):
+    before = m.string[max(0, m.start() - 200):m.start()]
+    if (m[0].upper() not in possible or _HEDGED_BEFORE_RE.search(before)
+        or _HEDGED_AFTER_RE.match(m.string, m.end())):
+      return m[0]
+    # inside parentheses the word goes first, so that no parentheses nest and each CVE of a list keeps its own
+    return f"unverified {m[0]}" if re.search(r"\([^()]*$", before) else f"{m[0]} (unverified)"
+
   def label(text):
-    return _UNLABELLED_CVE_RE.sub(
-      lambda m: f"{m[0]} (unverified)" if m[0].upper() in possible else m[0], text)
+    return _CVE_RE.sub(mark, text)
 
   changes: dict[str, Any] = {}
   for field_name in _CLAIM_CHECKED_FIELDS:
@@ -829,7 +858,7 @@ def _claim_is_backed(clause: str, certain: list[dict]) -> bool:
 
 
 # ---------------------------------------------------------------------
-# Removal of unsupported claims
+# Removal of unsupported claims and unknown CVEs
 # ---------------------------------------------------------------------
 
 # Removal drops whole units: a list item (with its indented lines), an entry of an inline numbered list, a table row,
@@ -1118,21 +1147,33 @@ def _spread_cuts(units: list[tuple[int, str, str]], cut: list[bool]) -> None:
     cut[i] = bool(below) and all(below)
 
 
+def _severity_headline(findings: list[dict]) -> str:
+  """The headline when removal empties it. The highest severity stays true when the input was cut to fit."""
+  given = {str(f.get("severity", "")).upper() for f in findings if isinstance(f, dict)}
+  for severity in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"):
+    if severity in given:
+      return f"The highest severity among the findings in this report is {severity}."
+  return _EMPTY_SECTION_TEXT["overall_posture"]
+
+
 def remove_unsupported_compromise_claims(
-  output: LlmReportSections, findings: list[dict],
+  output: LlmReportSections, findings: list[dict], cve_summary: dict | None = None, other_input: Any = None,
 ) -> tuple[LlmReportSections, tuple[ValidationIssue, ...]]:
-  """Drop every unit holding a rejected claim, and return the warnings that record the cuts.
+  """Drop every unit holding a rejected claim or a CVE the model was not given, and return the warnings that record
+  the cuts.
 
   One pass: units that become neighbours can form one unit the check rejects, so the caller validates again and
   repeats.
   """
   certain = _certain_findings(findings)
+  known = _known_cves(findings, cve_summary, other_input)
   changes: dict[str, Any] = {}
   warnings: list[ValidationIssue] = []
   for field_name in _CLAIM_CHECKED_FIELDS:
     items = _section_items(output, field_name)
     units = _field_units(output, field_name)
-    cut = [_rejected_clause(text, certain, field_name) is not None for _, _, text in units]
+    cut = [_rejected_clause(text, certain, field_name) is not None or not _cves_in(text) <= known
+           for _, _, text in units]
     if not any(cut):
       continue
     _spread_cuts(units, cut)
@@ -1161,6 +1202,8 @@ def remove_unsupported_compromise_claims(
       ))
       if field_name in _EMPTY_SECTION_TEXT:  # a required section: a report is not lost to the claim rule
         kept = [_EMPTY_SECTION_TEXT[field_name]]
+      elif field_name == "executive_headline":
+        kept = [_severity_headline(findings)]
     value = getattr(output, field_name)
     if isinstance(value, dict):  # each bucket keeps what is left of its own entries
       remaining, at = iter(kept), 0

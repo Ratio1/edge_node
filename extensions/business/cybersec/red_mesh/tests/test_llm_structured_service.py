@@ -298,7 +298,7 @@ class TestCompromiseClaimRejection(unittest.TestCase):
   def test_provider_path_removes_the_claim_from_the_retry_reply(self):
     bad = _make_valid_response_dict()
     bad["conclusion"] = "The FTP service on port 21 is compromised."
-    for first in ("not JSON", dict(bad, coverage_gaps=["CVE-2099-0001 was not tested."])):
+    for first in ("not JSON", dict(bad, recommendation_summary=[])):
       with self.subTest(first=str(first)[:8]):
         llm, result = self._provider(first, bad)
         self.assertFalse(result.error, result.validation.errors)
@@ -308,7 +308,8 @@ class TestCompromiseClaimRejection(unittest.TestCase):
 
   def test_provider_path_retries_a_reply_that_also_fails_another_check(self):
     bad = _make_valid_response_dict()
-    bad["conclusion"] = "The FTP service on port 21 is compromised. CVE-2099-0001 applies."
+    bad["conclusion"] = "The FTP service on port 21 is compromised."
+    del bad["recommendation_summary"]
     llm, result = self._provider(bad, bad)
     self.assertTrue(result.error)
     self.assertEqual(len(llm.calls), 2)
@@ -802,18 +803,60 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
     claim = "The host is exposed to full compromise."
     result = self._kept(executive_headline=claim, overall_posture="Risk is high.\nAct now.",
                         attack_chain_narratives=[claim])
-    self.assertEqual(result.sections.executive_headline, "")
+    headline = "The highest severity among the findings in this report is CRITICAL."
+    self.assertEqual(result.sections.executive_headline, headline)
     self.assertEqual(result.sections.attack_chain_narratives, ())
     self.assertEqual(_emptied(result), ["executive_headline", "attack_chain_narratives"])
-    self.assertEqual(render_legacy_llm_fields(result.sections)[1], "Risk is high.")
+    self.assertEqual(render_legacy_llm_fields(result.sections)[1], headline)
 
   def test_removal_does_not_hide_an_error_of_another_check(self):
-    for claim, code in (
-      ("CVE-2099-0001 allows a full authentication bypass.", "hallucinated_cve"),
-      ("There are no significant vulnerabilities, but attackers can bypass login.", "posture_data_mismatch"),
-    ):
-      with self.subTest(code=code):
-        self.assertIn(code, self._failed_codes(overall_posture=f"Risk is high. {claim} Act now."))
+    claim = "There are no significant vulnerabilities, but attackers can bypass login."
+    findings = [{**self.FINDINGS[0], "severity": "HIGH"}]
+    _, result = _run_local(findings, overall_posture=f"Risk is high. {claim} Act now.")
+    self.assertTrue(result.error)
+    self.assertIn("posture_data_mismatch", {i.code for i in result.validation.errors})
+
+  def test_a_sentence_or_item_naming_an_unknown_cve_is_removed_and_the_report_kept(self):
+    said = "Risk is high. CVE-2099-0001 applies. Act now."
+    items = ["Patch CVE-2099-0001.", "Restrict access."]
+    reply = {**_make_valid_response_dict(), "executive_headline": "CVE-2099-0001 is critical.",
+             "background_draft": said, "overall_posture": said, "conclusion": said,
+             "recommendation_summary": items, "attack_chain_narratives": items, "coverage_gaps": items,
+             "out_of_scope": items, "strategic_roadmap": {"near_term": items, "mid_term": [], "long_term": []}}
+    chunks = [json.loads(chunk) for chunk in _make_valid_local_chunk_responses()]
+    for chunk in chunks:
+      chunk.update({key: reply[key] for key in {*chunk, "out_of_scope"} & set(reply)
+                    if key in chunk or "coverage_gaps" in chunk})
+    for provider, replies in (("local", [json.dumps(chunk) for chunk in chunks]), ("remote", [json.dumps(reply)])):
+      with self.subTest(provider=provider):
+        llm = _MockLlm(replies)
+        result = generate_exec_summary(llm_call=llm, findings=self.FINDINGS, provider_path=provider)
+        self.assertFalse(result.error, result.validation.errors)
+        self.assertEqual(len(llm.calls), len(replies))  # no retry
+        sections = result.sections
+        for value in (sections.background_draft, sections.overall_posture, sections.conclusion):
+          self.assertEqual(value, "Risk is high. Act now.")
+        for value in (sections.recommendation_summary, sections.attack_chain_narratives, sections.coverage_gaps,
+                      sections.out_of_scope, sections.strategic_roadmap["near_term"]):
+          self.assertEqual(value, ("Restrict access.",))
+        self.assertIn("highest severity", sections.executive_headline)
+        self.assertIn(("overall_posture", "CVE-2099-0001 applies."), _removed(result))
+
+  def test_a_cve_the_model_was_given_in_a_description_or_the_scope_stays(self):
+    findings = [{**self.FINDINGS[0], "confidence": "tentative", "description": "Related to\nCVE-2021-1111."}]
+    said = "CVE-2021-1111 and CVE-2021-2222 were in scope."
+    chunks = [json.loads(chunk) for chunk in _make_valid_local_chunk_responses()]
+    chunks[0]["overall_posture"] = said
+    for provider, replies in (("local", [json.dumps(chunk) for chunk in chunks]),
+                              ("remote", [json.dumps({**_make_valid_response_dict(), "overall_posture": said})])):
+      with self.subTest(provider=provider):
+        result = generate_exec_summary(
+          llm_call=_MockLlm(replies), findings=findings, provider_path=provider,
+          engagement={"scope_rationale": "Retest of CVE-2021-2222."})
+        self.assertFalse(result.error, result.validation.errors)
+        # the description is a tentative finding's, so its CVE is a possible one
+        self.assertEqual(result.sections.overall_posture,
+                         "CVE-2021-1111 (unverified) and CVE-2021-2222 were in scope.")
 
   def test_credentials_in_a_removed_sentence_are_masked_over_the_whole_sentence(self):
     for claim, stored in (
@@ -1341,10 +1384,9 @@ class TestMaskedReplyInTheClaimCheck(unittest.TestCase):
     for claim in (f"Attackers bypass the login where the password is {pattern_secret} on port 22.",
                   f"Attackers bypass the login of port 22 knowing {job_secret} well."):
       # a second error keeps the report failed, so the claim is quoted or withheld in the validation
-      reply = f"{claim} CVE-2099-0001 applies."
-      responses = _make_valid_local_chunk_responses()
-      responses = [json.dumps({**json.loads(r), **({"overall_posture": reply} if "overall_posture" in r else {})})
-                   for r in responses]
+      changed = {"overall_posture": claim, "recommendation_summary": []}
+      responses = [json.dumps({key: changed.get(key, value) for key, value in json.loads(r).items()})
+                   for r in _make_valid_local_chunk_responses()]
       result = generate_exec_summary(
         findings=[], llm_call=_MockLlm(responses), provider_path=PROVIDER_PATH_LOCAL,
         secrets=config_secrets({"official_password": job_secret}),
@@ -1617,7 +1659,8 @@ class TestLocalWindowSizing(unittest.TestCase):
       ):
         with self.subTest(cve=cve, provider=provider):
           result = generate_exec_summary(llm_call=_MockLlm(replies), prepared_input=prepared, provider_path=provider)
-          self.assertEqual(not result.error, known, result.validation.issues)
+          self.assertFalse(result.error, result.validation.issues)
+          self.assertEqual(cve in result.sections.overall_posture, known)
           if known:  # the summary's CVEs are possible ones
             self.assertIn(f"{cve} (unverified) needs a check.", result.sections.overall_posture)
 
@@ -1646,6 +1689,15 @@ class TestAttackChainNeedsAFinding(unittest.TestCase):
           if provider == "local":
             self.assertIn(f"attack_chain_narratives {asked}", llm.calls[2][0]["content"])
 
+  def test_without_findings_a_local_reply_may_omit_the_chain(self):
+    chunks = [json.loads(chunk) for chunk in _make_valid_local_chunk_responses()]
+    del chunks[2]["attack_chain_narratives"]
+    for findings, kept in (([], True), (SAMPLE_FINDINGS, False)):
+      with self.subTest(findings=len(findings)):
+        result = generate_exec_summary(
+          llm_call=_MockLlm([json.dumps(chunk) for chunk in chunks]), findings=findings, provider_path="local")
+        self.assertEqual(not result.error, kept, result.validation.issues)
+
 
 class TestPossibleCveLabel(unittest.TestCase):
 
@@ -1669,6 +1721,31 @@ class TestPossibleCveLabel(unittest.TestCase):
           llm_call=_MockLlm(replies), findings=findings, provider_path=provider).sections
         self.assertEqual(sections.executive_headline, shown)
         self.assertEqual(sections.strategic_roadmap["near_term"], (shown,))
+
+  def test_a_cve_the_text_already_hedges_is_not_marked_again(self):
+    findings = [{"severity": "HIGH", "title": "Version match", "confidence": "tentative", "cve": ["CVE-2021-0002"]}]
+    cve = "CVE-2021-0002"
+    for text in (
+      f"The unverified vulnerability {cve} applies.", f"A potential {cve} applies.", f"{cve} [unverified] applies.",
+      f"{cve} - unverified.", f"{cve} remains unverified.", f"{cve} has not been verified.", f"{cve} (potential).",
+    ):
+      with self.subTest(text=text):
+        self.assertEqual(self._posture(findings, text), text)
+    for text, shown in (
+      (f"{cve}, unverified CVE-2021-0003.", f"{cve} (unverified), unverified CVE-2021-0003."),
+      (f"Old Exim ({cve}) runs.", f"Old Exim (unverified {cve}) runs."),
+      (f"Flaws (CVE-2021-0003, {cve}).", f"Flaws (CVE-2021-0003, unverified {cve})."),
+      (f"{cve} allows possible code execution.", f"{cve} (unverified) allows possible code execution."),
+    ):
+      with self.subTest(text=text):
+        self.assertEqual(self._posture(findings, text), shown)
+
+  def _posture(self, findings, text):
+    other = {"severity": "LOW", "title": "Other", "confidence": "certain", "cve": ["CVE-2021-0003"]}
+    reply = {**_make_valid_response_dict(), "overall_posture": text}
+    return generate_exec_summary(
+      llm_call=_MockLlm([json.dumps(reply)]), findings=[*findings, other], provider_path="remote",
+    ).sections.overall_posture
 
 
 # ---------------------------------------------------------------------

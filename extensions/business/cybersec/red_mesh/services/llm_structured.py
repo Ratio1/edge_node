@@ -32,7 +32,7 @@ import json
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -47,6 +47,7 @@ from ..models.llm_output import (
   ROADMAP_LONG_TERM,
   ROADMAP_MID_TERM,
   ROADMAP_NEAR_TERM,
+  UNKNOWN_CVE,
   UNSUPPORTED_COMPROMISE_CLAIM,
   ValidationResult,
   label_unverified_cves,
@@ -575,10 +576,12 @@ def generate_exec_summary(
       model_n_ctx=model_n_ctx,
     )
 
+  other_input = [llm_input.engagement_summary, llm_input.scan_summary]
   raw, sections, validation, elapsed = _attempt_once(
     llm_call, messages, max_tokens, temperature,
     findings_for_validation=compact_findings,
     cve_summary=llm_input.scan_summary.get("cve_view"),
+    other_input=other_input,
   )
 
   if validation.ok:
@@ -625,6 +628,7 @@ def generate_exec_summary(
     llm_call, messages_retry, max_tokens, temperature,
     findings_for_validation=compact_findings,
     cve_summary=llm_input.scan_summary.get("cve_view"),
+    other_input=other_input,
   )
   if validation2.ok:
     return StructuredLlmResult(
@@ -848,7 +852,9 @@ def _generate_local_chunked_exec_summary(
       messages,
       chunk_max_tokens,
       temperature,
-      chunk=chunk,
+      # without a finding the chain is discarded below, so a reply may leave it out
+      chunk=chunk if compact_findings else replace(
+        chunk, required_keys=tuple(k for k in chunk.required_keys if k != "attack_chain_narratives")),
     )
     raw_response = raw
     if not validation.ok:
@@ -877,8 +883,10 @@ def _generate_local_chunked_exec_summary(
     composed.pop("attack_chain_narratives", None)
   sections = LlmReportSections.from_dict(composed)
   cve_summary = llm_input.scan_summary.get("cve_view")
-  validation = validate_llm_output(sections, findings=compact_findings, cve_summary=cve_summary)
-  sections, validation = _drop_unsupported_claims(sections, validation, compact_findings, cve_summary)
+  other_input = [llm_input.engagement_summary, llm_input.scan_summary]
+  validation = validate_llm_output(
+    sections, findings=compact_findings, cve_summary=cve_summary, other_input=other_input)
+  sections, validation = _drop_unsupported_claims(sections, validation, compact_findings, cve_summary, other_input)
   if validation.ok:
     return StructuredLlmResult(
       sections=_stamp(label_unverified_cves(sections, compact_findings, cve_summary),
@@ -917,26 +925,27 @@ def _drop_unsupported_claims(
   validation: ValidationResult,
   findings: list[dict],
   cve_summary: dict | None,
+  other_input: list,
 ) -> tuple[LlmReportSections, ValidationResult]:
-  """Remove the text the claim check rejects, so that one claim does not cost the whole report.
+  """Remove the text the claim and CVE checks reject, so that one sentence does not cost the whole report.
 
-  Applies only when unsupported claims are the sole errors: removed text could otherwise hide what
+  Applies only when unsupported claims and unknown CVEs are the sole errors: removed text could otherwise hide what
   another check found in it. A required section that ends up empty gets a fixed sentence. When removal does not
-  give a valid report, the input comes back unchanged and the stored cause stays the claim.
+  give a valid report, the input comes back unchanged and the stored cause stays the rejected text.
   """
   if validation.ok:
     return sections, validation
   kept, current = sections, validation
   removals: tuple = ()
   while not current.ok:
-    if any(issue.code != UNSUPPORTED_COMPROMISE_CLAIM for issue in current.errors):
+    if any(issue.code not in (UNSUPPORTED_COMPROMISE_CLAIM, UNKNOWN_CVE) for issue in current.errors):
       return sections, validation
     previous = kept
-    kept, removed = remove_unsupported_compromise_claims(previous, findings)
+    kept, removed = remove_unsupported_compromise_claims(previous, findings, cve_summary, other_input)
     if kept == previous:
       return sections, validation
     removals += removed
-    current = validate_llm_output(kept, findings=findings, cve_summary=cve_summary)
+    current = validate_llm_output(kept, findings=findings, cve_summary=cve_summary, other_input=other_input)
   return kept, ValidationResult(issues=current.issues + removals)
 
 
@@ -1114,6 +1123,7 @@ def _attempt_once(
   *,
   findings_for_validation: list[dict],
   cve_summary: dict | None,
+  other_input: list,
 ) -> tuple[str, LlmReportSections, ValidationResult, float]:
   start = time.monotonic()
   try:
@@ -1149,9 +1159,11 @@ def _attempt_once(
   if not findings_for_validation:  # no finding, no attack chain
     parsed_dict.pop("attack_chain_narratives", None)
   parsed = LlmReportSections.from_dict(parsed_dict)
-  validation = validate_llm_output(parsed, findings=findings_for_validation, cve_summary=cve_summary)
-  # A reply whose only errors are unsupported claims is kept without them, and needs no retry.
-  parsed, validation = _drop_unsupported_claims(parsed, validation, findings_for_validation, cve_summary)
+  validation = validate_llm_output(
+    parsed, findings=findings_for_validation, cve_summary=cve_summary, other_input=other_input)
+  # A reply whose only errors are unsupported claims or unknown CVEs is kept without them, and needs no retry.
+  parsed, validation = _drop_unsupported_claims(
+    parsed, validation, findings_for_validation, cve_summary, other_input)
   return raw, parsed, validation, elapsed
 
 
