@@ -477,7 +477,7 @@ class AgentHttpTests(unittest.TestCase):
     self.assertEqual(self.status_reads, 1)
     self.assertEqual([body["provider"] for body in self.posts], ["local"] * 3)
     self.assertEqual([body["max_tokens"] for body in self.posts], [1024, 1536, 1536])
-    contexts = {body["messages"][0]["content"].split("context JSON:\n")[1] for body in self.posts}
+    contexts = {body["messages"][0]["content"].split("context JSON:\n")[1].split("\n\n")[0] for body in self.posts}
     self.assertEqual(len(contexts), 1)
     self.assertEqual(out["model"], "engine-model")
 
