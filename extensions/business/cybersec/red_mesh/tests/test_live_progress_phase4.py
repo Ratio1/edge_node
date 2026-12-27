@@ -254,10 +254,6 @@ class TestProbeBreakdownMergeOrderIndependence(unittest.TestCase):
     self.assertEqual(result, "skipped:disabled")
 
 
-if __name__ == '__main__':
-  unittest.main()
-
-
 class TestPublishersUseCapturedPass(unittest.TestCase):
   """The record's pass moves on (next pass); a worker still publishes its own."""
 
@@ -292,3 +288,7 @@ class TestPublishersUseCapturedPass(unittest.TestCase):
     _LiveProgressMixin._publish_live_progress_final(plugin, "job-1", "QmAAA", local_workers=plugin.scan_jobs["job-1"])
     row = self._published(plugin)
     self.assertEqual((row["pass_nr"], row["assignment_revision_seen"]), (1, 1))
+
+
+if __name__ == '__main__':
+  unittest.main()

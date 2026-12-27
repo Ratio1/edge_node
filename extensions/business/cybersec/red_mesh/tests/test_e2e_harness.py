@@ -369,11 +369,3 @@ def test_pass_coverage_flags_findings_dropped_from_the_pass():
   assert assert_pass_coverage(archive) == ["aggregate lists no findings but node reports count 2"]
   archive["passes"][0]["findings"] = [{"finding_id": "f1", "severity": "LOW"}]
   assert assert_pass_coverage(archive) == []
-
-
-def test_pass_coverage_skips_thread_count_checks_with_port_exceptions():
-  archive = _coverage_archive(**{"job_config/nr_local_workers": 3})
-  assert len(assert_pass_coverage(archive)) == 2  # 1 thread metrics, 3 expected, on both nodes
-  archive["job_config"]["exceptions"] = [80, 443]
-  del archive["passes"][0]["worker_scan_metrics"]["node-B"]
-  assert assert_pass_coverage(archive) == []

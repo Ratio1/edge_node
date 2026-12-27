@@ -381,9 +381,7 @@ def assert_pass_coverage(archive: dict) -> list[str]:
   assigned = set((archive.get("job_config") or {}).get("selected_peers") or [])  # a node missing from both maps
   failures += [f"{addr}: assigned but no node report" for addr in sorted(assigned - set(nodes) - set(threads_by_node))]
   requested = (archive.get("job_config") or {}).get("nr_local_workers")  # a thread missing from both sides
-  # Port exceptions can empty a batch, and an empty batch launches no thread: the thread-count checks do not apply.
-  has_exceptions = bool((archive.get("job_config") or {}).get("exceptions"))
-  if isinstance(requested, int) and not has_exceptions:
+  if isinstance(requested, int):
     for a, t in sorted(threads_by_node.items()):
       ports = (nodes.get(a) or {}).get("ports_scanned")
       nr_ports = len(ports) if isinstance(ports, list) else ports
@@ -392,7 +390,7 @@ def assert_pass_coverage(archive: dict) -> list[str]:
         failures.append(f"{a}: {len(t)} thread metrics, {expected} threads expected")
   for addr, node in sorted(nodes.items()):
     threads = threads_by_node.get(addr)
-    if not threads and isinstance(requested, int) and not has_exceptions:
+    if not threads and isinstance(requested, int):
       failures.append(f"{addr}: node report but no thread metrics")
       continue
     if not threads:
