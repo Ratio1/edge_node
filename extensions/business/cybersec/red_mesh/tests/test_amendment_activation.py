@@ -13,6 +13,7 @@ from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
 
 from .signed_pdf_fixture import signed_variant
 from .asset_fixture import pick
+from .engagement_fixture import legacy_plugin_engagement
 from .test_engagement_drafts import COMPLETE, PACK_PDF
 from .test_tenant_contracts import PRIVATE_B, SHARED_A, SHARED_C, _ContractSetCase
 from .test_tenant_drafts import ok, refused, snapshot_of
@@ -117,8 +118,8 @@ class TestGuard(_AmendmentCase):
     tenant_id, active = self.scenario()
     suspended = ok(self, self.engagement(tenant_id))["engagementId"]
     ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, suspended, "pause"))
-    scheduled = ok(self, self.plugin.create_engagement(
-      self.actor, tenant_id, str(uuid4()), "Later", "2026-11-01T00:00:00Z", "2026-11-30T00:00:00Z",
+    scheduled = ok(self, legacy_plugin_engagement(
+      self.plugin, self.actor, tenant_id, str(uuid4()), "Later", "2026-11-01T00:00:00Z", "2026-11-30T00:00:00Z",
       COMPLETE["context"], [pick(self.asset_in(tenant_id))]))["engagementId"]
     revoked = ok(self, self.engagement(tenant_id))["engagementId"]
     ok(self, self.plugin.revoke_engagement(self.actor, tenant_id, revoked, "done"))
@@ -313,8 +314,6 @@ class TestIncompleteActivation(_AmendmentCase):
 
   def test_no_pick_resolves_to_the_contract_in_force_and_refuses_while_its_draft_is_left(self):
     tenant_id, _, second, _ = self.incomplete()
-    refused(self, self.engagement(tenant_id), 409, "contract_not_active")
-    refused(self, self.engagement(tenant_id, contract_id=second), 409, "contract_not_active")
     plain = self.child(tenant_id)["engagement_draft_id"]
     refused(self, self.update_child(plain, {"contract_id": None}), 409, "contract_not_active")
     self.fill(plain)

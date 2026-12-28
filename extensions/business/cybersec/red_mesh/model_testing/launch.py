@@ -621,7 +621,23 @@ def launch_model_test(
     actor=getattr(owner, "ee_id", ""),
     actor_type="node",
   )
-  persisted_specs = _write_job_record(owner, job_id, job_specs)
+  def remove_files():
+    for cid in (job_config_cid, secret_ref):
+      _artifact_repo(owner).delete(cid, purge=True)
+
+  try:
+    persisted_specs = _write_job_record(owner, job_id, job_specs)
+  except Exception:
+    # The write may have landed before it raised: the files go only when the store's listing shows no record.
+    if owner._job_record_deleted(job_id) is True:
+      remove_files()
+    raise
+  if persisted_specs is None or owner._job_record_deleted(job_id) is True:  # not stored, as for a scan launch
+    remove_files()
+    return {
+      "error": "storage_error",
+      "detail": "Failed to store the model test job record",
+    }
   _write_initial_progress(owner, job_id, execution_node, created_at)
   return {
     "job_specs": persisted_specs,

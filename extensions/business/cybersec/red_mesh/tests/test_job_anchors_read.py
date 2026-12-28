@@ -53,14 +53,14 @@ def _seed_report(fixture, key, sha, *, stored=None, status="anchored", tx_hash="
                                 value={"tenant_id": tenant_id, "sha256": stored or sha})
 
 
-def test_signed_report_revisions_follow_the_verdicts_by_pass_then_revision():
+def test_signed_report_revisions_follow_the_scan_anchors_by_pass_then_revision():
   with read_endpoint_fixture() as fixture:
     _seed_report(fixture, "job-1:1:10", "a" * 64, status="queued", tx_hash=None)
     _seed_report(fixture, "job-1:2:1", "b" * 64)
     _seed_report(fixture, "job-1:1:2", "c" * 64)
-    _seed(fixture, "job-1", "scan:job-1:verdict:2:1", "verdict", {"job_id": "job-1", "pass": 2, "verdict": "approved", "revision": 1})
-    verdict, *reports = _call(fixture)["scanAnchors"]
-    assert verdict["eventType"] == "verdict"
+    _seed(fixture, "job-1", "scan:job-1:completed:2", "completed", {"job_id": "job-1", "pass": 2, "report_cid": "QmR2", "report_sha256": "d" * 64})
+    completed, *reports = _call(fixture)["scanAnchors"]
+    assert completed["eventType"] == "completed"
     assert [(r["pass"], r["revision"]) for r in reports] == [(1, 2), (1, 10), (2, 1)]
     assert reports[0] == {"eventType": "signed_report", "eventKey": "job-1:1:2", "status": "anchored", "hash": "c" * 64,
                           "txHash": "0xrep", "createdAt": "2026-12-22T10:00:00Z", "pass": 1, "revision": 2,
@@ -128,8 +128,6 @@ def test_only_the_jobs_own_signed_report_upload_rows_are_listed():
 def test_own_tenant_job_lists_its_scan_anchors_in_order_with_body_fields():
   with read_endpoint_fixture() as fixture:
     # stored out of order on purpose; another job of the same tenant must not leak in
-    verdict = _seed(fixture, "job-1", "scan:job-1:verdict:2:2", "verdict", {"job_id": "job-1", "pass": 2, "verdict": "rejected", "revision": 2})
-    verdict10 = _seed(fixture, "job-1", "scan:job-1:verdict:2:10", "verdict", {"job_id": "job-1", "pass": 2, "verdict": "approved", "revision": 10})
     completed2 = _seed(fixture, "job-1", "scan:job-1:completed:2", "completed", {"job_id": "job-1", "pass": 2, "report_cid": "QmR2", "report_sha256": "b" * 64}, status="sent", tx_hash="0xtx")
     stopped = _seed(fixture, "job-1", "scan:job-1:stopped:SOFT:1", "stopped", {"job_id": "job-1", "pass": 1, "stop_type": "SOFT"})
     completed1 = _seed(fixture, "job-1", "scan:job-1:completed:1", "completed", {"job_id": "job-1", "pass": 1, "report_cid": "QmR1", "report_sha256": "a" * 64})
@@ -146,10 +144,10 @@ def test_own_tenant_job_lists_its_scan_anchors_in_order_with_body_fields():
     assert result["job_id"] == "job-1"
     anchors = result["scanAnchors"]
     assert [(a["eventType"], a.get("pass"), a.get("revision")) for a in anchors] == [
-      ("launched", None, None), ("stopped", 1, None), ("completed", 1, None), ("completed", 2, None), ("verdict", 2, 2), ("verdict", 2, 10)]
+      ("launched", None, None), ("stopped", 1, None), ("completed", 1, None), ("completed", 2, None)]
     by_hash = {a["hash"]: a for a in anchors}
     assert foreign_subject not in by_hash and foreign_prefix not in by_hash
-    assert set(by_hash) == {launched, stopped, completed1, completed2, verdict, verdict10}
+    assert set(by_hash) == {launched, stopped, completed1, completed2}
     assert by_hash[launched]["status"] == "queued" and "txHash" not in by_hash[launched]
     assert by_hash[launched]["eventKey"] == "scan:job-1:launched"
     assert by_hash[launched]["createdAt"] == "2026-12-20T10:00:00Z"
@@ -158,7 +156,6 @@ def test_own_tenant_job_lists_its_scan_anchors_in_order_with_body_fields():
     assert by_hash[completed2]["reportCid"] == "QmR2"  # Navigator's raw-download link
     assert "reportCid" not in by_hash[completed1] and by_hash[completed1]["reportSha256"] == "a" * 64
     assert result["execution_binding"] == fixture.job["execution_binding"]
-    assert by_hash[verdict]["verdict"] == "rejected" and by_hash[verdict]["revision"] == 2
 
 
 def test_job_without_anchors_has_an_empty_list():

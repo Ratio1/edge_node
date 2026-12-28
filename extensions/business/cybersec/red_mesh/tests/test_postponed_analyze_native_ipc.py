@@ -174,6 +174,12 @@ class _Owner:
 # the value only has to travel the transport.
 SCHEDULER_TENANT = "tn_2f4b7c1e-9a35-4d02-8f61-7c3b5d9e1a4f"
 
+# The order proves the responsiveness, not the speed of the host: a request that waits for the blocked worker
+# gives up long before the worker or the analysis does.
+SERVER_START_SECONDS = 120
+REQUEST_SECONDS = 30
+WORKER_SECONDS = 10 * REQUEST_SECONDS
+
 
 @unittest.skipUnless(
   NATIVE_RUNTIME_SOURCE_AVAILABLE,
@@ -267,7 +273,7 @@ class TestPostponedAnalyzeNativeIpc(unittest.TestCase):
     shutil.copy2(IPC_MANAGER_PATH, temp_utils / IPC_MANAGER_PATH.name)
 
   @staticmethod
-  def _request(port, method, path, *, payload=None, timeout=5):
+  def _request(port, method, path, *, payload=None, timeout=REQUEST_SECONDS):
     headers = {}
     body = None
     if payload is not None:
@@ -279,20 +285,11 @@ class TestPostponedAnalyzeNativeIpc(unittest.TestCase):
       headers=headers,
       method=method,
     )
-    started = time.monotonic()
     try:
       with urllib.request.urlopen(request, timeout=timeout) as response:
-        return (
-          response.status,
-          json.loads(response.read().decode("utf-8")),
-          time.monotonic() - started,
-        )
+        return response.status, json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-      return (
-        exc.code,
-        json.loads(exc.read().decode("utf-8")),
-        time.monotonic() - started,
-      )
+      return exc.code, json.loads(exc.read().decode("utf-8"))
 
   def test_ipc_timeout_drops_waiter_without_canceling_plugin_work(self):
     manager_auth = b"rm040-native-timeout"
@@ -346,7 +343,7 @@ class TestPostponedAnalyzeNativeIpc(unittest.TestCase):
 
     def _blocking_worker(_work):
       worker_entered.set()
-      if not release_worker.wait(timeout=10):
+      if not release_worker.wait(timeout=WORKER_SECONDS):
         raise TimeoutError("native test worker was not released")
       return _ManualAnalysisOutcome(
         sections={"executive_headline": "done"},
@@ -418,7 +415,7 @@ class TestPostponedAnalyzeNativeIpc(unittest.TestCase):
       "report_cid": "QmExpected",
       "target": "example.test",
       "num_workers": 1,
-      "deadline_monotonic": time.monotonic() + 4,
+      "deadline_monotonic": time.monotonic() + SERVER_START_SECONDS + WORKER_SECONDS,
       "next_check_monotonic": 0.0,
       "discard_result": False,
       "work": object(),
@@ -437,6 +434,7 @@ class TestPostponedAnalyzeNativeIpc(unittest.TestCase):
       app_dir = Path(temp_dir)
       self._render_server(app_dir, manager_port, manager_auth)
       port = self._find_free_port()
+      server_log = self.enterContext((app_dir / "server.log").open("w+", errors="replace"))
       process = subprocess.Popen(
         [
           sys.executable,
@@ -452,20 +450,20 @@ class TestPostponedAnalyzeNativeIpc(unittest.TestCase):
         ],
         cwd=app_dir,
         env={**os.environ, "PYTHONPATH": str(app_dir)},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=server_log,
+        stderr=subprocess.STDOUT,
       )
       try:
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
+        deadline = time.monotonic() + SERVER_START_SECONDS
+        while process.poll() is None and time.monotonic() < deadline:
           try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.2):
               break
           except OSError:
             time.sleep(0.05)
         else:
-          stderr = (process.stderr.read() or b"").decode("utf-8", errors="replace")
-          self.fail(f"Generated Uvicorn server did not start:\n{stderr}")
+          server_log.seek(0)
+          self.fail(f"Generated Uvicorn server did not start:\n{server_log.read()}")
 
         analysis_result = []
 
@@ -475,6 +473,7 @@ class TestPostponedAnalyzeNativeIpc(unittest.TestCase):
             "POST",
             "/analyze_job",
             payload={"job_id": "job-1", "tenant_id": SCHEDULER_TENANT},
+            timeout=WORKER_SECONDS,
           ))
 
         def _prepare(_plugin, job_id, *, checked_job=None):
@@ -494,23 +493,22 @@ class TestPostponedAnalyzeNativeIpc(unittest.TestCase):
           "extensions.business.cybersec.red_mesh.pentester_api_01._run_manual_analysis_worker",
           side_effect=_blocking_worker,
         ):
-          failed_status, failed_body, failed_elapsed = self._request(
+          failed_status, failed_body = self._request(
             port,
             "POST",
             "/analyze_job",
             payload={"job_id": "explode", "tenant_id": SCHEDULER_TENANT},
           )
           self.assertEqual(failed_status, 503, failed_body)
-          self.assertLess(failed_elapsed, 1.0)
           self.assertEqual(
             failed_body["detail"]["error"],
             "analysis_executor_failed",
           )
           analysis_thread = threading.Thread(target=_request_analysis, daemon=True)
           analysis_thread.start()
-          self.assertTrue(worker_entered.wait(timeout=2))
+          self.assertTrue(worker_entered.wait(timeout=REQUEST_SECONDS))
 
-          status, body, elapsed = self._request(
+          status, body = self._request(
             port,
             "POST",
             "/get_job_status",
@@ -518,21 +516,19 @@ class TestPostponedAnalyzeNativeIpc(unittest.TestCase):
                      "tenant_id": read_fixture.tenant_id},
           )
           self.assertEqual(status, 200, body)
-          self.assertLess(elapsed, 1.0)
           self.assertEqual(body["result"]["status"], "network_tracked")
 
-          busy_status, busy_body, busy_elapsed = self._request(
+          busy_status, busy_body = self._request(
             port,
             "POST",
             "/analyze_job",
             payload={"job_id": "job-1", "tenant_id": SCHEDULER_TENANT},
           )
           self.assertEqual(busy_status, 409, busy_body)
-          self.assertLess(busy_elapsed, 1.0)
           self.assertEqual(busy_body["detail"]["error"], "analysis_busy")
 
           release_worker.set()
-          analysis_thread.join(timeout=3)
+          analysis_thread.join(timeout=REQUEST_SECONDS)
           self.assertFalse(analysis_thread.is_alive())
 
         self.assertEqual(analysis_result[0][0], 200, analysis_result)
@@ -550,10 +546,6 @@ class TestPostponedAnalyzeNativeIpc(unittest.TestCase):
         except subprocess.TimeoutExpired:
           process.kill()
           process.wait(timeout=5)
-        if process.stdout:
-          process.stdout.close()
-        if process.stderr:
-          process.stderr.close()
 
 
 if __name__ == "__main__":

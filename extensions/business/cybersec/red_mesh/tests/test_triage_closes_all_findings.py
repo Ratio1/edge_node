@@ -4,7 +4,6 @@ import unittest
 
 from extensions.business.cybersec.red_mesh.cve_view import drop_closed
 from extensions.business.cybersec.red_mesh.llm_input_builder import build_llm_input
-from extensions.business.cybersec.red_mesh.mixins.redmesh_llm_agent import _RedMeshLlmAgentMixin
 from extensions.business.cybersec.red_mesh.services.triage import _merge_triage_into_archive_dict
 from .test_cve_view import _Host
 
@@ -20,11 +19,6 @@ def compute(triage=None):
             "service_info": {"80": {"_service_info_http": {"findings": [dict(WEB), dict(OTHER)]}}}}
   risk, flat = _Host()._compute_risk_and_findings(report, triage)
   return risk, flat
-
-
-class _Llm(_RedMeshLlmAgentMixin):
-  def _extract_report_findings(self, report):
-    return report["findings"]
 
 
 class TestClosedNonCveFindings(unittest.TestCase):
@@ -61,22 +55,12 @@ class TestClosedNonCveFindings(unittest.TestCase):
     self.assertEqual(drop_closed(findings, {}), findings)
     self.assertEqual(drop_closed(findings, None), findings)
 
-  def test_llm_top_findings_drop_a_closed_webapp_finding(self):
-    findings = [dict(WEB, finding_id="a", finding_signature="s1"), dict(OTHER, finding_id="b", finding_signature="s2")]
-    compact, _ = _Llm()._build_llm_top_findings({"findings": findings}, "security_assessment",
-                                                {"a": {"status": "false_positive"}})
-    self.assertEqual(len(compact), 1)
-    self.assertIn(OTHER["title"], compact[0]["title"])
-    both, _ = _Llm()._build_llm_top_findings(
-      {"findings": findings}, "security_assessment", {"a": {"status": "accepted_risk", "review_at": 1.0}})
-    self.assertEqual(len(both), 2)
-    none, _ = _Llm()._build_llm_top_findings({"findings": findings}, "security_assessment", {})
-    self.assertEqual(len(none), 2)
-
   def test_llm_input_builder_drops_a_closed_webapp_finding(self):
     findings = [dict(WEB, finding_id="a"), dict(OTHER, finding_id="b")]
     out = build_llm_input(findings=findings, aggregated_report={}, triage={"a": {"status": "false_positive"}})
     self.assertEqual([f["title"] for f in out.findings], [OTHER["title"]])
+    expired = {"a": {"status": "accepted_risk", "review_at": 1.0}}
+    self.assertEqual(len(build_llm_input(findings=findings, aggregated_report={}, triage=expired).findings), 2)
     embedded = [dict(WEB, finding_id="a", triage={"status": "false_positive"}), dict(OTHER, finding_id="b")]
     self.assertEqual(len(build_llm_input(findings=embedded, aggregated_report={}).findings), 2)
     open_both = [dict(WEB, finding_id="a"), dict(OTHER, finding_id="b")]

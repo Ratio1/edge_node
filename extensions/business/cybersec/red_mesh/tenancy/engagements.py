@@ -763,13 +763,17 @@ def _host_credential_public_valid(value):
             and _HOST_KEY_SHA256.fullmatch(value["host_key_sha256"]) is not None)))
 
 
+# The secrets a host credential can hold; the model-input mask must learn each (`llm_secret_mask`).
+HOST_SECRET_FIELDS = ("password", "private_key")
+
+
 def normalize_host_credential_request(value):
   """A host credential request, `{kind, username, password | private_key, host_key_sha256?}`, split into the
   public part the row stores and the secret payload the secret store takes. Every refusal is
   `host_credential_invalid` and names no value. A private key is SSH only and looks like a PEM or OpenSSH key."""
-  if not isinstance(value, dict) or not set(value) <= {*_HOST_CREDENTIAL_PUBLIC, "password", "private_key"}:
+  if not isinstance(value, dict) or not set(value) <= {*_HOST_CREDENTIAL_PUBLIC, *HOST_SECRET_FIELDS}:
     raise EngagementInvalid("host_credential_invalid")
-  secrets = [key for key in ("password", "private_key") if key in value]
+  secrets = [key for key in HOST_SECRET_FIELDS if key in value]
   if len(secrets) != 1 or not _host_credential_public_valid(value):
     raise EngagementInvalid("host_credential_invalid")
   secret = value[secrets[0]]

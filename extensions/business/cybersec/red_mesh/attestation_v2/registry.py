@@ -30,15 +30,14 @@ SEEK_STEPS = 4  # block-time steps towards the block whose time is `attestedAt` 
 
 # Our (category, event type) -> the contract's category (catalog of the handoff, section 5, registered on Base Sepolia
 # 2026-12-20): 1 agreement_uploaded, 2 signed_report_uploaded, 3 qualification_uploaded, 4 scan_launched,
-# 5 scan_stopped, 6 scan_completed, 7 report_reviewed (items 1 approved, 2 rejected). Agreement revoked, suspended,
-# resumed and withdrawn have no catalog pair yet (a request to the contract owner): their rows stay queued. A verdict
-# row queued before its item was the verdict (blackbox, greybox) stays queued for the same reason.
+# 5 scan_stopped, 6 scan_completed. Category 7 (report review) stays registered on chain, unused: never reuse it.
+# Agreement revoked, suspended, resumed and withdrawn have no catalog pair yet (a request to the contract owner): their
+# rows stay queued.
 _CONTRACT_CATEGORY = {
   ("agreement", "activated"): 1, ("agreement", "uploaded"): 1,
   ("signed_report", "uploaded"): 2,
   ("qualification", "uploaded"): 3,
   ("scan", "launched"): 4, ("scan", "stopped"): 5, ("scan", "completed"): 6,
-  ("review", "verdict"): 7,
 }
 _SCAN_ITEMS = {"blackbox": 1, "greybox": 2}
 # The contract's item codes per contract category. Our `third_party_consent` item covers consent and elevated-risk
@@ -49,7 +48,6 @@ _CONTRACT_ITEM = {
   2: {"assessment_report": 1},
   3: {"qualification_certificate": 1},
   4: _SCAN_ITEMS, 5: _SCAN_ITEMS, 6: _SCAN_ITEMS,
-  7: {"approved": 1, "rejected": 2},
 }
 _NAMES = {table_id: {code: name for name, code in table.items()}
           for table_id, table in (("c", codes.CATEGORY), ("e", codes.EVENT_TYPE), ("i", codes.ITEM_TYPE))}
@@ -123,15 +121,17 @@ class RegistrySink(AnchorSink):
   def __init__(self, w3, registry_address, chain_id, account, sign):
     """`account`: the attestor's `eth_account` account; `sign(types, values)`: the node's signature, 0x hex."""
     self._w3, self._chain_id, self._account, self._sign = w3, int(chain_id), account, sign
-    self._address = registry_address
+    self._address = self.registry_address = registry_address
     self._registry = w3.eth.contract(address=registry_address, abi=REGISTRY_ABI)
     self._lock = threading.Lock()
     self._nonce, self._nonce_at = None, 0.0
     self.stale = None
 
-  def attested_at(self, hash_hex, block="latest"):
-    """The block time the registry attested `hash_hex` at, as of `block`; 0 when it has not."""
-    return int(self._registry.functions.getAttestation(bytes.fromhex(hash_hex)).call(block_identifier=block)[1])
+  def attested_at(self, hash_hex, block="latest", registry=None):
+    """The block time `registry` (None: this sink's) attested `hash_hex` at, as of `block`; 0 when it has not."""
+    contract = self._registry if registry in (None, self._address) else \
+      self._w3.eth.contract(address=registry, abi=REGISTRY_ABI)
+    return int(contract.functions.getAttestation(bytes.fromhex(hash_hex)).call(block_identifier=block)[1])
 
   def send(self, hash_hex, category, event_type, item_type):
     kind = contract_kind(category, event_type, item_type)
@@ -172,14 +172,17 @@ class RegistrySink(AnchorSink):
   def landed(self, hash_hex):
     return self.attested_at(hash_hex) != 0
 
-  def find_tx(self, hash_hex):
-    """The hash of the tx that attested `hash_hex`, from its `Attested` log, or None. `attestedAt` is the block time,
+  def find_tx(self, hash_hex, registry=None):
+    """The hash of the tx that attested `hash_hex` in `registry` (None: this sink's), from its `Attested` log, or
+    None; also None when this chain has no contract at `registry`. `attestedAt` is the block time,
     so a few steps of the average block time reach that block; one log query, filtered by the record hash, covers
     `LOG_WINDOW` blocks each side of it. Bounded calls on a rate-limited RPC; errors reach the caller."""
-    attested_at = self.attested_at(hash_hex)
+    registry, eth = registry or self._address, self._w3.eth
+    if registry != self._address and not eth.get_code(registry):
+      return None
+    attested_at = self.attested_at(hash_hex, registry=registry)
     if not attested_at:
       return None
-    eth = self._w3.eth
     head = eth.get_block("latest")
     number, stamp = head["number"], head["timestamp"]
     probe = eth.get_block(max(0, number - 1000))
@@ -190,7 +193,7 @@ class RegistrySink(AnchorSink):
         break
       number = min(head["number"], max(0, number - step))
       stamp = eth.get_block(number)["timestamp"]
-    logs = eth.get_logs({"address": self._address, "topics": [ATTESTED_TOPIC, "0x" + hash_hex],
+    logs = eth.get_logs({"address": registry, "topics": [ATTESTED_TOPIC, "0x" + hash_hex],
                          "fromBlock": max(0, number - LOG_WINDOW), "toBlock": min(head["number"], number + LOG_WINDOW)})
     return _hex(logs[0]["transactionHash"]) if logs else None
 
@@ -209,6 +212,19 @@ def check_registry(w3, registry_address, chain_id, attestor_address, factory_add
     if int.from_bytes(bytes(factory.functions.idOf(registry_address).call()), "big") == 0:
       return f"registry {registry_address} was not created by factory {factory_address}"
   return None
+
+
+def wallet_balance(cfg):
+  """`{address, balanceWei}` of the attestation wallet (RM-368 preview); `balanceWei` is a decimal string (wei does not
+  fit a JSON number), None without an RPC URL. Raises on a bad key or an RPC failure."""
+  from eth_account import Account
+  address = Account.from_key(cfg["PRIVATE_KEY"].strip()).address
+  rpc_url = cfg.get("RPC_URL") or DEFAULT_RPC_URLS.get(cfg.get("CHAIN_ID"))
+  if not rpc_url:
+    return {"address": address, "balanceWei": None}
+  from web3 import Web3
+  w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 10}))
+  return {"address": address, "balanceWei": str(w3.eth.get_balance(address))}
 
 
 def build_registry_sink(owner, cfg):

@@ -98,10 +98,16 @@ from extensions.utils.private_inference import (
   private_serving_params,
 )
 
+import math
+
 from copy import deepcopy
 
 from typing import Any, Dict, List, Optional, Tuple
 
+
+# Same values as in llama_cpp_base.py, which cannot be imported here because it loads llama_cpp.
+MODEL_N_CTX_MIN_VALUE = 512
+MODEL_N_CTX_DEFAULT_VALUE = 4096
 
 _CONFIG = {
   **BasePlugin.CONFIG,
@@ -246,6 +252,33 @@ class LLMInferenceApiPlugin(BasePlugin):
     effective_params['REDACT_CONTENT_LOGS'] = True
     effective_params['VERBOSE_MODEL_LOGS'] = False
     return materialized
+
+  def _get_model_n_ctx(self):
+    """Return the context window, in tokens, configured by this instance's startup params.
+
+    An instance with several engines reports the smallest of their windows, so
+    that a prompt sized for it fits whichever engine serves the request.
+    """
+    ai_engine = self.cfg_ai_engine
+    windows = []
+    for engine in configured_engines(ai_engine) or ['']:
+      params = startup_params_for_engine(ai_engine, engine, self.cfg_startup_ai_engine_params)
+      # The engine accepts its startup keys in any letter case.
+      n_ctx = {str(key).upper(): value for key, value in params.items()}.get('MODEL_N_CTX')
+      if not isinstance(n_ctx, (int, float)) or (isinstance(n_ctx, float) and not math.isfinite(n_ctx)):
+        n_ctx = MODEL_N_CTX_DEFAULT_VALUE
+      windows.append(max(MODEL_N_CTX_MIN_VALUE, int(n_ctx)))
+    return min(windows)
+
+  def _setup_semaphore_env(self):
+    """Publish the context window next to the API address for paired plugins.
+
+    The default is published too: clearing a semaphore keeps its variables, so
+    skipping it would leave the value of an earlier configuration in place.
+    """
+    super(LLMInferenceApiPlugin, self)._setup_semaphore_env()
+    self.semaphore_set_env('MODEL_N_CTX', str(self._get_model_n_ctx()))
+    return
 
   @staticmethod
   def _model_ids_from_params(params):
