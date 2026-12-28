@@ -18,6 +18,7 @@ from naeural_core.business.business_manager import BusinessManager
 from naeural_core.config.runtime_dauth_credentials import DAUTH_CREDENTIALS_KEY, RuntimeDauthCredentials
 from naeural_core.serving.serving_manager import ServingManager
 
+from extensions.business.container_apps.runner_security import RUNNER_SECURITY_VERSION
 from extensions.business.container_apps.tests.support import make_lifecycle_runner, read_config_like_a_node
 from extensions.business.cybersec.edgeguard.edgeguard_api import EdgeguardApiPlugin
 from extensions.business.cybersec.red_mesh.services.secrets import R1fsSecretStore
@@ -241,7 +242,23 @@ class PrivateStartupConsumersTests(unittest.TestCase):
       self.assertIsNone(agent.pipeline_name_to_cleanup)
     self.assertIsNone(agent.cacheapi_save_pickle.call_args.kwargs["obj"]["pipeline_name_to_cleanup"])
 
-  def test_only_the_matching_live_vllm_runner_receives_token_at_docker_launch(self):
+  @patch('extensions.business.container_apps.container_app_runner.ensure_restricted_network', return_value='fixture-restricted-bridge')
+  def test_only_the_matching_live_vllm_runner_receives_token_at_docker_launch(self, ensure_network):
+    """Verify launch credential authorization through Docker request creation.
+
+    Parameters
+    ----------
+    ensure_network : Mock
+      Stand-in for creating and verifying the private bridge on the real daemon.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> case.test_only_the_matching_live_vllm_runner_receives_token_at_docker_launch()  # doctest: +SKIP
+    """
     agent = self._vllm_agent()
     pipeline = agent.compute_vllm_container_pipeline_config()
     manager = SimpleNamespace(_dct_config_streams={pipeline["NAME"]: pipeline})
@@ -278,7 +295,16 @@ class PrivateStartupConsumersTests(unittest.TestCase):
 
     runner._upstream_config = deepcopy(upstream)
     self.assertIs(runner.start_container(), container)
-    self.assertEqual(client.containers.run.call_args.kwargs['environment']['HUGGING_FACE_HUB_TOKEN'],
+    launch_options = client.containers.run.call_args.kwargs  # Verify the runner options selected before the mocked Docker call.
+    if RUNNER_SECURITY_VERSION == 2:
+      ensure_network.assert_called_once_with(client)  # The combined policy requires the verified private bridge.
+      self.assertEqual(launch_options['network'], 'fixture-restricted-bridge')
+      self.assertIs(launch_options['read_only'], True)
+      self.assertEqual(launch_options['cap_drop'], ['ALL'])
+      self.assertEqual(launch_options['security_opt'], ['no-new-privileges'])
+    else:
+      ensure_network.assert_not_called()  # The earlier standalone policy gives markerless apps their existing network.
+    self.assertEqual(launch_options['environment']['HUGGING_FACE_HUB_TOKEN'],
                      self.values['HF_TOKEN'])
     token = self.values['HF_TOKEN']
     runner._stream_logs(iter([token[:10].encode(), token[10:].encode() + b' ready\n']), Event())
