@@ -468,15 +468,17 @@ class DauthRegistrySecretGatingTests(unittest.TestCase):
     """
     # Set up a node that still has these locally provisioned credentials.
     plugin = _make_dauth_harness()
-    # Cover MinIO configuration and the retired ngrok credential.
+    # Cover retired settings, new local service credentials, and case variants.
     retired = {"EE_NGROK_AUTH_TOKEN": "synthetic-ngrok",
-               "EE_MINIO_SECRET_KEY": "synthetic-minio", "EE_MINIO_ENDPOINT": "example.test"}
+               "EE_MINIO_SECRET_KEY": "synthetic-minio", "EE_MINIO_ENDPOINT": "example.test",
+               "EE_HF_TOKEN": "synthetic-model", "EE_OPENAI": "synthetic-openai",
+               "ee_openai_api_key": "synthetic-lowercase"}
     # A legacy configuration can supply any of these paths on an upgraded sender.
     plugin.os_environ.update(retired, EE_MQTT="synthetic-mqtt")
-    plugin.cfg_auth_env_keys = ["EE_MQTT", "EE_MINIO_SECRET_KEY"]
-    plugin.cfg_auth_node_env_keys = ["EE_MINIO_ENDPOINT"]
-    plugin.cfg_auth_predefined_keys = {"EE_MINIO_SECRET_KEY": "synthetic-override"}
-    plugin.cfg_supervisor_keys += ["EE_NGROK_AUTH_TOKEN"]
+    plugin.cfg_auth_env_keys = ["EE_MQTT", "EE_MINIO_SECRET_KEY", "EE_HF_TOKEN"]
+    plugin.cfg_auth_node_env_keys = ["EE_MINIO_ENDPOINT", "EE_OPENAI"]
+    plugin.cfg_auth_predefined_keys = {"EE_MINIO_SECRET_KEY": "synthetic-override", "ee_openai_api_key": "synthetic-override"}
+    plugin.cfg_supervisor_keys += ["EE_NGROK_AUTH_TOKEN", "EE_HF_TOKEN"]
     plugin.fetch_node_tags = lambda **_kwargs: {"EE_NGROK_AUTH_TOKEN": "synthetic-tag"}
 
     for address in ("ordinary-node", "node-oracle"):

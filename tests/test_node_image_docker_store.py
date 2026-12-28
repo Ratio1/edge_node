@@ -12,6 +12,7 @@ the store when the second try fails too. The tests keep the script, the daemon f
 the Dockerfiles consistent, and run a copy of the script against a stand-in for the base image entrypoint (on Linux:
 the copy uses flock, the checks read /proc).
 """
+import ast
 # The lock a running node holds on its cache folder, taken by the test as another container would.
 import fcntl
 # The daemon settings file is JSON.
@@ -66,8 +67,8 @@ VALIDATE_LINE = (
 # The entrypoint of the base image, which starts the inner daemon: the build steps inspect it, the script runs it.
 BASE_ENTRYPOINT = "/usr/local/bin/entrypoint.sh"
 
-# Both daemon attempts exclude the oracle secret and the node's private update token.
-DAEMON_START = "  env -u EE_ORACLE_R1FS_SECRET -u EE_GITVER " + BASE_ENTRYPOINT + " true"
+# Both daemon attempts exec the stock base entrypoint through the credential filter.
+DAEMON_START = "' " + BASE_ENTRYPOINT + " true"
 
 # The file in which dockerd keeps the process number of the containerd it started, under dockerd's default
 # exec-root. A node container restarted in place keeps it; the script removes it before the first try.
@@ -622,8 +623,6 @@ class TestNodeImageEntrypoint(unittest.TestCase):
     data_root = daemon_config()["data-root"]
     # The command lines of the script, without its comments and empty lines.
     code = script_code()
-    # Nine lines and nothing else.
-    self.assertEqual(len(code), 9)
     # The folder of the stores, which a first start does not find yet.
     self.assertEqual(code[0], "mkdir -p " + str(pathlib.PurePosixPath(data_root).parent))
     # The lock file beside the store, not in it, opened by the shell itself so that every process it starts, and
@@ -634,13 +633,37 @@ class TestNodeImageEntrypoint(unittest.TestCase):
     self.assertTrue(code[2].startswith("flock -n 9 || { echo ") and code[2].endswith(" >&2; exit 1; }"))
     # That step removes nothing.
     self.assertNotIn("rm ", code[2])
-    # After the lock, the pid file of an earlier run goes, once; then one try, which starts the daemon without the
-    # oracle-only secret.
-    self.assertEqual(code[3:7], ["rm -f " + CONTAINERD_PID_FILE, "start_daemon() {", DAEMON_START, "}"])
+    # Remove the stale pid under the lock before defining the stock-daemon launch.
+    self.assertEqual(code[3:6], ["rm -f " + CONTAINERD_PID_FILE, "start_daemon() {", "  python3 -I -S -c '"])
+    self.assertEqual(code[-4:-2], [DAEMON_START, "}"])
     # Failure twice leaves the store and returns a non-zero exit before the node command.
-    self.assertRegex(code[7], r'^start_daemon \|\| \{ echo "[^"]+" >&2; start_daemon; \} \|\| \{ echo "[^"]+" >&2; exit 1; \}$')
+    self.assertRegex(code[-2], r'^start_daemon \|\| \{ echo "[^"]+" >&2; start_daemon; \} \|\| \{ echo "[^"]+" >&2; exit 1; \}$')
     # Last, the node command in the place of the script's own process.
-    self.assertEqual(code[8], 'exec "$@"')
+    self.assertEqual(code[-1], 'exec "$@"')
+
+  def test_daemon_registry_matches_core(self):
+    """Keep the pre-Core launcher list in sync with the runtime registry.
+
+    The small stdlib bootstrap runs before Core imports or accepts credentials.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_daemon_registry_matches_core()  # doctest: +SKIP
+    """
+    from naeural_core.config.runtime_dauth_credentials import STARTUP_CREDENTIAL_ENV_NAMES
+
+    script = ENTRYPOINT_SCRIPT.read_text()
+    registry = script.partition("blocked = ")[2].partition("\n}")[0] + "\n}"
+    blocked = ast.literal_eval(registry)  # Read the literal passed to the actual launcher process.
+    self.assertEqual(blocked, {name.encode("ascii") for name in STARTUP_CREDENTIAL_ENV_NAMES})
 
   def test_the_script_runs_the_base_entrypoint_the_build_inspects(self):
     """The script starts the daemon through the file the build checks for a store flag, and `cmds/` does not replace that file."""

@@ -32,6 +32,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from extensions.utils.hf_credentials import resolve_hf_token
 from naeural_core.serving.base import ModelServingProcess as BaseServingProcess
 
 __VER__ = '0.1.0'
@@ -90,6 +91,7 @@ class AspireAnalyzer(BaseServingProcess):
   and returns ASD risk assessment using a trained neural network.
   """
 
+  STARTUP_CREDENTIAL_NAMES = ('EE_HF_TOKEN', 'HF_TOKEN')
   CONFIG = _CONFIG
 
   def on_init(self):
@@ -146,7 +148,7 @@ class AspireAnalyzer(BaseServingProcess):
       from huggingface_hub import snapshot_download
 
       cache_dir = self._get_cache_dir()
-      hf_token = self.cfg_hf_token
+      hf_token = resolve_hf_token(self.cfg_hf_token, self.get_node_local_credential, use_edge_token=False)
 
       self.P("=" * 50, color='b')
       self.P(f"Loading Model: {self.cfg_model_name}...", color='b')

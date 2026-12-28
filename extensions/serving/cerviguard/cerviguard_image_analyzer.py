@@ -33,6 +33,7 @@ from PIL import Image
 import numpy as np
 import torch
 
+from extensions.utils.hf_credentials import resolve_hf_token
 from naeural_core.serving.base import ModelServingProcess as BaseServingProcess
 
 __VER__ = '0.2.0'
@@ -137,6 +138,7 @@ class CerviguardImageAnalyzer(BaseServingProcess):
   cervical cancer detection.
   """
 
+  STARTUP_CREDENTIAL_NAMES = ('EE_HF_TOKEN', 'HF_TOKEN')
   CONFIG = _CONFIG
 
   def on_init(self):
@@ -256,7 +258,7 @@ class CerviguardImageAnalyzer(BaseServingProcess):
       from transformers import AutoImageProcessor, AutoModelForImageClassification
 
       cache_dir = self._get_cache_dir()
-      hf_token = self.cfg_hf_token
+      hf_token = resolve_hf_token(self.cfg_hf_token, self.get_node_local_credential, use_edge_token=False)
 
       self.P(f"Loading Model {model_num}: {model_name} (Standard HF)...", color='b')
       self.P(f"  Cache directory: {cache_dir}", color='b')
@@ -314,7 +316,7 @@ class CerviguardImageAnalyzer(BaseServingProcess):
       from huggingface_hub import snapshot_download
 
       cache_dir = self._get_cache_dir()
-      hf_token = self.cfg_hf_token
+      hf_token = resolve_hf_token(self.cfg_hf_token, self.get_node_local_credential, use_edge_token=False)
 
       self.P(f"Loading Model {model_num}: {model_name} (Custom: {class_name})...", color='b')
       self.P(f"  Cache directory: {cache_dir}", color='b')

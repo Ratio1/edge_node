@@ -18,6 +18,7 @@ import torch as th
 
 from transformers import BitsAndBytesConfig, pipeline as hf_pipeline
 
+from extensions.utils.hf_credentials import resolve_hf_token
 from naeural_core.serving.base.base_serving_process import ModelServingProcess as BaseServingProcess
 
 
@@ -271,6 +272,7 @@ class HfOnnxArtifactPipeline:
 
 class ThHfModelBase(BaseServingProcess):
   CONFIG = _CONFIG
+  STARTUP_CREDENTIAL_NAMES = ('EE_HF_TOKEN', 'HF_TOKEN')
 
   def __init__(self, **kwargs):
     """Initialize shared Hugging Face serving state.
@@ -290,15 +292,7 @@ class ThHfModelBase(BaseServingProcess):
 
   @property
   def hf_token(self):
-    """Return the Hugging Face token from config or environment.
-
-    Returns
-    -------
-    str or None
-        Configured token, `EE_HF_TOKEN`, or `None` when authentication is not
-        configured.
-    """
-    return self.cfg_hf_token or self.os_environ.get("EE_HF_TOKEN")
+    return resolve_hf_token(self.cfg_hf_token or None, self.get_node_local_credential)
 
   def get_model_name(self):
     """Return the configured Hugging Face model id.

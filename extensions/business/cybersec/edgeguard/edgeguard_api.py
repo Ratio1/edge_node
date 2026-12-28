@@ -25,6 +25,8 @@ from urllib.parse import urlsplit, urlunsplit
 import requests
 
 from naeural_core.business.default.web_app.fast_api_web_app import FastApiWebAppPlugin as BasePlugin
+from naeural_core.config.runtime_dauth_credentials import STARTUP_CREDENTIAL_ENV_NAMES, get_node_local_credential
+from extensions.utils.hf_credentials import resolve_hf_token
 
 from .edgeguard_cypher_guard import (
   CYPHER_MAX_CHARS,
@@ -3631,7 +3633,7 @@ class EdgeguardApiPlugin(BasePlugin):
   def _resolve_secret(self, explicit: Optional[str], env_name: Optional[str]) -> Optional[str]:
     if explicit:
       return explicit
-    if not env_name:
+    if not isinstance(env_name, str) or not env_name or env_name.upper() in STARTUP_CREDENTIAL_ENV_NAMES:
       return None
     value = self.os_environ.get(env_name, None)
     if isinstance(value, str) and value.strip():
@@ -4204,8 +4206,12 @@ class EdgeguardApiPlugin(BasePlugin):
     cache = self.__dict__.setdefault("_prompt_packs", {})
     cache_key = (model_key, json.dumps(source, sort_keys=True, default=str))
     if cache_key not in cache:
-      # Same token source as the serving worker (`BaseLlmServing.hf_token`): the worker entry, then EE_HF_TOKEN.
-      token = worker.get("HF_TOKEN") or getattr(self, "os_environ", {}).get("EE_HF_TOKEN")
+      # Use the same credential precedence as the worker for the Hugging Face pack download.
+      shmem = getattr(self, "global_shmem", None)
+      token = resolve_hf_token(
+        worker.get("HF_TOKEN") or None,
+        lambda name: get_node_local_credential(shmem, name, environment=getattr(self, "os_environ", None)),
+      )
       where = (source.get("repo") or os.path.basename(str(source.get("path") or "").rstrip("/"))) if isinstance(source, Mapping) else ""
       cache[cache_key] = load_pack(source, label=f"{label} pack {where}", hf_token=token)
     return cache[cache_key]

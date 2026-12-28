@@ -27,6 +27,7 @@ import threading
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from naeural_core.config.runtime_dauth_credentials import STARTUP_CREDENTIAL_ENV_NAMES
 from naeural_core.constants import CONST_ADMIN_PIPELINE_NAME
 from .dauth_grants import (
   DAUTH_TUNNEL_KEY,
@@ -1591,11 +1592,14 @@ class _DauthMixin(object):
     git_token = dauth_data.get("EE_GITVER")
     if omit_git_token or not isinstance(git_token, str) or not git_token.strip():
       dauth_data.pop("EE_GITVER", None)  # Leave a recipient's local update configuration intact.
-    # Stale configuration, predefined keys or node tags must not restore retired reply settings.
+    # Keep local-only credentials and case variants out of configurable grant paths.
     for key in tuple(dauth_data):
-      if isinstance(key, str) and (key.startswith("EE_MINIO_") or key == "EE_NGROK_AUTH_TOKEN"):
-        # These settings remain available to nodes provisioned through their local environment.
-        del dauth_data[key]
+      if not isinstance(key, str):
+        continue
+      canonical_key = key.upper()  # A configurable field cannot bypass the grant tier by changing case.
+      if (canonical_key in STARTUP_CREDENTIAL_ENV_NAMES and key not in allowed_credential_keys
+          or canonical_key.startswith("EE_MINIO_")):
+        del dauth_data[key]  # Retain the existing exclusion of ordinary MinIO deployment settings too.
 
     # Apply the MQTT identity and signing grant after all configurable and private reply settings.
     dauth_data.pop(MQTT_JWT_TTL, None)

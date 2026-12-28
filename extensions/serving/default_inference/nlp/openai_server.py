@@ -1,6 +1,5 @@
 from extensions.serving.base.base_llm_serving import BaseLlmServing as BaseServingProcess
 from extensions.serving.mixins_llm.llm_utils import LlmCT
-import os
 from openai import OpenAI
 
 __VER__ = '0.1.0.0'
@@ -9,6 +8,7 @@ _CONFIG = {
   **BaseServingProcess.CONFIG,
 
   "MODEL_NAME": "gpt-3.5-turbo",
+  "OPENAI_API_KEY": None,
 
   "PICKED_INPUT": "STRUCT_DATA",
 
@@ -22,6 +22,9 @@ _CONFIG = {
 
 
 class OpenaiServing(BaseServingProcess):
+  CONFIG = _CONFIG
+  STARTUP_CREDENTIAL_NAMES = ('EE_OPENAI_API_KEY',)
+
   def __init__(self, **kwargs):
     self._counter = 0
     super(OpenaiServing, self).__init__(**kwargs)
@@ -29,6 +32,8 @@ class OpenaiServing(BaseServingProcess):
 
   def _startup(self):
     api_key = self.cfg_openai_api_key
+    if api_key in (None, "$EE_OPENAI_API_KEY"):
+      api_key = self.get_node_local_credential("EE_OPENAI_API_KEY")  # Fixed service credential fallback.
     if api_key is None:
       self.P(f"Environment variable EE_OPENAI_API_KEY not set. Exiting...")
       return

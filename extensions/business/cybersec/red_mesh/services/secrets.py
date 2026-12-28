@@ -1,6 +1,8 @@
 from copy import deepcopy
 import os
 
+from naeural_core.config.runtime_dauth_credentials import get_node_local_credential
+
 from ..llm_secret_mask import KnownSecrets, config_secrets
 from ..tenancy.engagements import HOST_CREDENTIALS
 from ..models import JobConfig
@@ -51,7 +53,8 @@ class R1fsSecretStore:
     return False
 
   def _dedicated_secret_store_key(self):
-    env_key = self._normalize_secret_key(os.environ.get("REDMESH_SECRET_STORE_KEY", ""))
+    shmem = getattr(self.owner, "global_shmem", None)
+    env_key = self._normalize_secret_key(get_node_local_credential(shmem, "REDMESH_SECRET_STORE_KEY"))
     if env_key:
       return env_key, {
         "key_id": os.environ.get("REDMESH_SECRET_STORE_KEY_ID", "env:REDMESH_SECRET_STORE_KEY"),

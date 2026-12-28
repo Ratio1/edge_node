@@ -1,9 +1,9 @@
 kmonitor
 
-# The SDK provides bounded R1FS reads, compatible document decryption, and the in-memory oracle credential.
-ratio1>=3.5.79
-# Core 7.7.368 keeps live serving workers warm and redacts private inference failures.
-naeural_core>=7.7.374
+# The SDK clears original Linux credential values and retains the private oracle secret.
+ratio1>=3.5.83
+# Core captures registered Edge credentials and hands over only the serving worker's declared inputs.
+naeural_core>=7.7.378
 decentra-vision
 python-telegram-bot[rate-limiter]
 protobuf

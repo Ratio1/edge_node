@@ -190,9 +190,10 @@ class LlmModelMixin(object):
     """
     model_id = self.get_model_name()
     model_params, quantization_params = self._get_model_load_config()
+    log_params = {key: value for key, value in model_params.items() if key != 'token'}
     self.P("Loading {} with following parameters:\n{}\nQuantization params: {}".format(
       model_id,
-      self.json_dumps(model_params, indent=4),
+      self.json_dumps(log_params, indent=4),
       self.json_dumps(quantization_params, indent=4),
       )
     )
@@ -202,7 +203,7 @@ class LlmModelMixin(object):
       quantization_config = BitsAndBytesConfig(**quantization_params)
     model_params['quantization_config'] = quantization_config
 
-    self.P(f'Trying to load pretrained for {model_id} with the following params:\n {model_params}')
+    self.P(f'Trying to load pretrained for {model_id} with quantization: {quantization_config}')
 
     def load_pretrained_model_alias():
       return self.load_pretrained_model(model_id, **model_params)

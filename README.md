@@ -98,6 +98,11 @@ receiver dependencies, validation, and rollout/rollback guidance.
 - `.config_app.json`: communication/upload configuration.
 - `.config_startup_cluster.json` + `.config_app_cluster.json`: cluster-oriented variants.
 
+With private startup credentials enabled, configure a serving model's `HF_TOKEN`
+as `$EE_HF_TOKEN` in its `STARTUP_AI_ENGINE_PARAMS`. A `VLLM_AGENT` can use the
+same reference in `HUGGINGFACE_API_TOKEN`. Managed app `ENV` uses credentials
+provided for the job. The vLLM agent supplies its token directly at the Docker launch boundary.
+
 #### Network tags and Dockerfiles
 - `Dockerfile_devnet` sets `EE_EVM_NET=devnet`
 - `Dockerfile_testnet` sets `EE_EVM_NET=testnet`
@@ -132,6 +137,14 @@ Most runtime artifacts are written under `_local_cache/` (mounted volume):
 
 - Kubernetes manifests require manual validation before production use:
   - `k8s/README.md`, `k8s/edgenode-deploy.yaml`, `k8s/edgenode-sa.yaml`, and `k8s/edgenode-storage.yaml` contain naming/path mismatches that should be reconciled first.
+
+#### Local vLLM container waits for authorization
+
+A restored vLLM runner waits for its local agent to rebind the saved launch.
+When the configured model or token changes, the agent replaces the old
+pipeline before authorizing its successor. If the waiting message persists,
+check that the originating `VLLM_AGENT` is active and that the generated runner
+configuration matches its launch.
 
 #### Inner Docker startup fails
 

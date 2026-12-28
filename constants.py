@@ -1,6 +1,9 @@
 # The node can advertise source policy as soon as it admits a pipeline, before plugin construction.
 DEPLOYMENT_SOURCE_MODES = True
 
+# Keep Edge's registered startup credentials outside the process environment.
+PRIVATE_STARTUP_CREDENTIALS = True
+
 # Core calls this Edge-owned resolver only for authenticated probes of an already stopped operation.
 from extensions.business.container_apps.volume_capacity import measure_layout as DEPLOYMENT_VOLUME_PROBE
 

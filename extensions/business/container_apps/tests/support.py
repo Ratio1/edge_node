@@ -110,11 +110,41 @@ def install_docker_stub_if_needed():
     def __init__(self, **kwargs):
       self.kwargs = kwargs
 
+  class Mount(dict):
+    """Represent the mount fields passed through to the Docker daemon.
+
+    Parameters
+    ----------
+    target : str
+      Container path for the mount.
+    source : str
+      Mount source, empty for an anonymous volume.
+    type : str, optional
+      Docker mount type.
+    read_only : bool, optional
+      Whether writes to the mount are prohibited.
+
+    Returns
+    -------
+    Mount
+      A mapping with the Docker API field names and dictionary equality.
+
+    Examples
+    --------
+    >>> docker.types.Mount('/cache', '')['Target']
+    '/cache'
+    """
+
+    def __init__(self, target, source, type="volume", read_only=False):
+      # Match the SDK's serialized mount shape so equality reflects the submitted request.
+      super().__init__(Target=target, Source=source, Type=type, ReadOnly=read_only)
+
   errors_mod.DockerException = DockerException
   errors_mod.NotFound = NotFound
   # The error the runner's store sweep reads the status of.
   errors_mod.APIError = APIError
   types_mod.DeviceRequest = DeviceRequest
+  types_mod.Mount = Mount  # The test runner constructs mount requests through docker.types.
   docker_mod.errors = errors_mod
   docker_mod.types = types_mod
   docker_mod.from_env = MagicMock()
