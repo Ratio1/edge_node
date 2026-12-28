@@ -25,7 +25,6 @@ operator/app contract.
 from __future__ import annotations
 
 import os
-import stat
 from pathlib import Path
 from typing import Optional
 
@@ -98,13 +97,20 @@ class _SyncMixin:
   # ----- system volume provisioning --------------------------------------
 
   def _configure_system_volume(self):
-    """Provision the always-on /r1en_system fixed-size loopback.
+    """Provision the host-side loopback for active app controls.
 
-    Idempotent across plugin restarts: ``fixed_volume.provision`` reuses an
-    existing image/loop/mount when available. Adds the bind spec to
-    ``self.volumes`` so ``start_container`` mounts ``/r1en_system`` at the
-    correct host path. The ``volume-sync/`` subdir is created post-mount so
-    SyncManager always has a place to write request/response files.
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+        Tracks the backing volume for cleanup and mounts it whole for the admin runner.
+
+    Examples
+    --------
+    >>> runner._configure_system_volume()  # doctest: +SKIP
     """
     try:
       fixed_volume._require_tools(logger=self.P)
@@ -187,100 +193,89 @@ class _SyncMixin:
       self._sync_unavailable = True
       return
 
-    # Ensure volume-sync subdir exists before container start so the app
-    # can drop a request.json on its first tick. If a previous run left a
-    # symlink or non-directory here while /r1en_system was writable, remove it
-    # and recreate a real directory before exposing env vars to the container.
-    # Mode 1777 keeps it app-writable while preventing non-owners from
-    # deleting CAR-owned response/last_apply temp files.
-    vsd = volume_sync_dir(self)
+    if not getattr(self, "_storage_env_opt_in", False):
+      # Oracle admin workloads retain their historical shared root mount and control paths.
+      if not self._configure_sync_control_dir():
+        self._sync_unavailable = True
+        return
+      self.volumes.update(fixed_volume.docker_bind_spec(vol, SYSTEM_VOLUME_MOUNT))
+
+  def _configure_sync_control_dir(self):
+    control_file = JsonControlFile(volume_sync_dir(self), SYNC_REQUEST_FILE, SYNC_PROCESSING_FILE)
+    return self._configure_system_control_dir(control_file, readonly=self._sync_role() == "consumer")
+
+  def _configure_system_control_dir(self, control_file, *, readonly=False):
+    """Prepare one operation directory and bind only that directory for standard runners.
+
+    Parameters
+    ----------
+    control_file : JsonControlFile
+        Request paths belonging to this operation.
+    readonly : bool, optional
+        Gives a consumer access to receipts without request write access.
+
+    Returns
+    -------
+    bool
+        Whether the app control directory is safe and ready to use.
+
+    Examples
+    --------
+    >>> runner._configure_system_control_dir(control_file)  # doctest: +SKIP
+    True
+    """
+    path = control_file.root
     try:
-      try:
-        st = os.lstat(str(vsd))
-      except FileNotFoundError:
-        st = None
-      if st is not None and (
-        stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode)
-      ):
-        os.unlink(str(vsd))
-      os.makedirs(str(vsd), exist_ok=True)
-      st = os.lstat(str(vsd))
-      if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise RuntimeError(f"{vsd} is not a real directory")
-    except Exception as exc:
-      self.P(
-        f"[sync] volume-sync directory unsafe/unavailable: {exc}. "
-        f"SYNC will be disabled and R1_SYSTEM_VOLUME env vars will not be exported.",
-        color="r",
-      )
-      self._sync_unavailable = True
-      return
-    try:
-      os.chown(str(vsd), 0, 0)
-      os.chmod(str(vsd), 0o1777)
-    except OSError as exc:
-      self.P(
-        f"[sync] could not enforce root-owned {vsd} mode 0o1777: {exc}. "
-        f"SYNC will be disabled and R1_SYSTEM_VOLUME env vars will not be exported.",
-        color="r",
-      )
-      self._sync_unavailable = True
-      return
-    self.volumes.update(fixed_volume.docker_bind_spec(vol, SYSTEM_VOLUME_MOUNT))
-    self.P(
-      f"[sync] system volume ready: {vol.mount_path} -> {SYSTEM_VOLUME_MOUNT} "
-      f"(volume-sync at {vsd})",
-      color="g",
-    )
+      if os.path.lexists(path) and (path.is_symlink() or not path.is_dir()):
+        path.unlink()  # The host-side parent remains root-owned and never gets bound for standard workloads.
+      path.mkdir(exist_ok=True)
+      os.chown(path, 0, 0, follow_symlinks=False)
+      os.chmod(path, 0o1777)
+      if getattr(self, "_storage_env_opt_in", False):
+        self._activate_system_control(control_file)  # Withdrawn or legacy queues are purged before the mount.
+        self.volumes[str(path)] = {"bind": f"{SYSTEM_VOLUME_MOUNT}/{path.name}",
+                                  "mode": "ro" if readonly else "rw"}
+    except (OSError, JsonControlFileUnsafeError, ValueError) as exc:
+      self.P(f"[{path.name}] control directory unavailable: {exc}", color="r")
+      return False
+    return True
 
   # ----- env-var injection -----------------------------------------------
 
   def _inject_sync_env_vars(self):
-    """Add the ``R1_*`` env vars to the container's environment and remove the set's secret from it.
+    """Advertise the control paths available to the workload.
 
-    ``R1_SYSTEM_VOLUME`` / ``R1_VOLUME_SYNC_DIR`` / ``R1_SYNC_REQUEST_FILE``
-    are always set so apps can write the request unconditionally; CAR just
-    won't act on it without ``SYNC.ENABLED``. ``R1_SYNC_TYPE`` and
-    ``R1_SYNC_KEY`` are only set when SYNC is enabled so apps that want to
-    branch on role can.
-
-    If ``_sync_unavailable`` was set during ``_configure_system_volume``
-    (host tools missing), inject nothing — advertising a mount that was
-    never provisioned would route the app's writes into a phantom path.
-
-    ``R1EN_SYNC_SECRET`` is removed from ``self.env`` first, whatever the SYNC state (enabled, disabled,
-    unavailable) and whether the env build took it from ``ENV`` or from ``DYNAMIC_ENV``: the set's own
-    containers must not see the secret. CAR reads it from the config (``cfg_sync_secret``), never from here.
+    Parameters
+    ----------
+    None
 
     Returns
     -------
     None
-      ``self.env`` is changed in place; nothing happens when it is not a dict.
-
-    Notes
-    -----
-    Call this after every env build (``_setup_env_and_ports``), as the three call sites in the runner do: a
-    build without it leaves the secret in the container's environment.
+      Updates the container environment and removes the runner-only SYNC secret.
 
     Examples
     --------
-    >>> plugin.env = {"R1EN_SYNC_SECRET": "ab" * 32, "APP": "1"}
-    >>> plugin._inject_sync_env_vars()
-    >>> "R1EN_SYNC_SECRET" in plugin.env, plugin.env["R1_SYSTEM_VOLUME"]
-    (False, '/r1en_system')
+    >>> plugin._inject_sync_env_vars()  # doctest: +SKIP
     """
     if not isinstance(getattr(self, "env", None), dict):
       return
-    # The set's secret never reaches the container: dropped here, before the unavailable return below, so it
-    # is removed after every env build in every SYNC state.
+    # Strip runner-owned aliases from the configured, semaphore and cached environment before advertising them.
     self.env.pop(SYNC_SECRET_ENV, None)
-    if getattr(self, "_sync_unavailable", False):
+    standard = getattr(self, "_storage_env_opt_in", False)
+    if standard:
+      for key in ("R1_SYSTEM_VOLUME", "R1_VOLUME_SYNC_DIR", "R1_SYNC_REQUEST_FILE", "R1_SYNC_TYPE", "R1_SYNC_KEY"):
+        self.env.pop(key, None)
+      if any(spec["bind"].startswith(SYSTEM_VOLUME_MOUNT + "/") for spec in self.volumes.values()):
+        self.env["R1_SYSTEM_VOLUME"] = SYSTEM_VOLUME_MOUNT
+      if not self._sync_enabled():
+        return
+    elif getattr(self, "_sync_unavailable", False):
       return
     self.env["R1_SYSTEM_VOLUME"] = SYSTEM_VOLUME_MOUNT
     self.env["R1_VOLUME_SYNC_DIR"] = f"{SYSTEM_VOLUME_MOUNT}/{VOLUME_SYNC_SUBDIR}"
-    self.env["R1_SYNC_REQUEST_FILE"] = (
-      f"{SYSTEM_VOLUME_MOUNT}/{VOLUME_SYNC_SUBDIR}/{SYNC_REQUEST_FILE}"
-    )
+    if not standard or self._sync_role() == "provider":
+      self.env["R1_SYNC_REQUEST_FILE"] = f"{SYSTEM_VOLUME_MOUNT}/{VOLUME_SYNC_SUBDIR}/{SYNC_REQUEST_FILE}"
     if self._sync_enabled():
       sync_type = self.cfg_sync.get("TYPE")
       sync_key = self.cfg_sync.get("KEY")
@@ -316,12 +311,15 @@ class _SyncMixin:
     >>> plugin._sync_enabled()
     False
     """
-    if getattr(self, "_sync_unavailable", False):
+    if getattr(self, "_sync_unavailable", False) or getattr(self, "_sync_control_unavailable", False):
       return False
     if self._sync_config_refused:
       # The SYNC check refused this block: no tick work and no SYNC role or key for the app.
       return False
-    return bool(self._sync_cfg().get("ENABLED"))
+    return self._sync_requested()
+
+  def _sync_requested(self):
+    return bool(self._sync_cfg().get("ENABLED"))  # Keep the existing SYNC configuration interpretation.
 
   def _sync_role(self) -> Optional[str]:
     role = self._sync_cfg().get("TYPE")
@@ -439,6 +437,8 @@ class _SyncMixin:
     Called from the plugin's on_init so a crash mid-publish doesn't leave
     a request stuck. The next provider tick will then re-claim it.
     """
+    if getattr(self, "_storage_env_opt_in", False) and (not self._sync_enabled() or self._sync_role() != "provider"):
+      return
     control_file = JsonControlFile(
       volume_sync_dir(self), SYNC_REQUEST_FILE, SYNC_PROCESSING_FILE
     )

@@ -108,6 +108,9 @@ class TestLifecycleInit(unittest.TestCase):
     plugin._configure_file_volumes = MagicMock()
     plugin._configure_fixed_size_volumes = MagicMock()
     plugin._configure_system_volume = MagicMock()
+    plugin._sync_unavailable = False
+    plugin._configure_sync_control_dir = MagicMock(return_value=True)
+    plugin.cfg_sync = {"ENABLED": True, "KEY": "test-sync", "TYPE": "provider"}
     plugin._configure_env_overrides_control_dir = MagicMock()
     plugin._configure_reset_control_dir = MagicMock()
     plugin._recover_stale_processing = MagicMock()
@@ -145,14 +148,15 @@ class TestLifecycleInit(unittest.TestCase):
 
   def _assert_volume_setup_order(self, setup, launched=False):
     expected = [
+      call._validate_sync_config(),
       call._configure_fixed_size_volumes(),
+      call._validate_sync_config(),
       call._configure_system_volume(),
       call._configure_env_overrides_control_dir(),
       call._configure_reset_control_dir(),
       call._recover_stale_processing(),
       call._recover_env_overrides_processing(),
       call._recover_reset_processing(),
-      call._validate_sync_config(),
       call._setup_env_and_ports(),
       call._inject_sync_env_vars(),
       call._inject_env_overrides_env_vars(),
@@ -192,7 +196,7 @@ class TestLifecycleInit(unittest.TestCase):
 
     plugin.on_init()
 
-    self.assertEqual(setup.mock_calls, [])
+    self.assertEqual(setup.mock_calls, [call._validate_sync_config()])
     plugin._extra_on_init.assert_called_once_with()
     self.assertFalse(plugin._restart_container())
     plugin._configure_fixed_size_volumes.assert_not_called()
@@ -202,7 +206,7 @@ class TestLifecycleInit(unittest.TestCase):
     plugin.container_state = ContainerState.UNINITIALIZED
 
     plugin.process()
-    self.assertEqual(setup.mock_calls, [])
+    self.assertEqual(setup.mock_calls, [call._validate_sync_config()])
     plugin._configure_fixed_size_volumes.assert_not_called()
     plugin._handle_initial_launch.assert_not_called()
 
@@ -255,7 +259,7 @@ class TestLifecycleInit(unittest.TestCase):
           'data': {'SIZE': '10M', 'MOUNTING_POINT': '/data', 'OWNER_UID': 0, 'OWNER_GID': 0},
         }
         for name in (
-          '_configure_fixed_size_volumes', '_configure_system_volume',
+          '_configure_fixed_size_volumes', '_configure_system_volume', '_configure_sync_control_dir',
           '_configure_env_overrides_control_dir', '_configure_reset_control_dir',
           '_recover_stale_processing', '_recover_env_overrides_processing',
           '_recover_reset_processing', '_validate_sync_config',
@@ -264,6 +268,13 @@ class TestLifecycleInit(unittest.TestCase):
         ):
           delattr(plugin, name)
 
+        plugin.config_data = {
+          "ENV_OVERRIDES": {"ENABLED": True, "CONTROL_VERSION": 1},
+          "RESET": {"ENABLED": True, "CONTROL_VERSION": 1},
+        }
+        state_path = plugin._system_control_state_path()
+        state_path.parent.mkdir(parents=True)
+        state_path.write_text('{"env-overrides": true, "reset": true, "volume-sync": "provider"}')
         mounted = set()
 
         def provision(vol, **kwargs):
@@ -279,13 +290,16 @@ class TestLifecycleInit(unittest.TestCase):
 
         def assert_launch_controls():
           self.assertEqual(len(mounted), 2 if system_available else 1)
+          expected = {"/data"}
+          if system_available:
+            expected.update(f"/r1en_system/{control}" for control in ("volume-sync", "env-overrides", "reset"))
+          self.assertEqual({spec['bind'] for spec in plugin.volumes.values()}, expected)
           for host, spec in plugin.volumes.items():
-            self.assertIn(host, mounted)
-            if spec['bind'] == '/r1en_system':
-              for directory in ('volume-sync', 'env-overrides', 'reset'):
-                control = Path(host) / directory
-                self.assertEqual((control / 'request.json').read_text(), '{}')
-                self.assertFalse((control / 'request.json.processing').exists())
+            if spec['bind'].startswith('/r1en_system/'):
+              control = Path(host)
+              self.assertIn(str(control.parent), mounted)
+              self.assertEqual((control / 'request.json').read_text(), '{}')
+              self.assertFalse((control / 'request.json.processing').exists())
           for env_key in (
             'R1_SYSTEM_VOLUME', 'R1_VOLUME_SYNC_DIR', 'R1_ENV_OVERRIDES_DIR', 'R1_RESET_DIR',
           ):
@@ -580,7 +594,10 @@ class TestLifecycleRestart(unittest.TestCase):
     # A runner whose app has crashed.
     plugin, client, _ = self._launch_and_crash()
     # Its configuration read as on a node (each read of the block is a copy): SYNC enabled, but no KEY.
-    read_config_like_a_node(plugin, SYNC={"ENABLED": True, "KEY": "", "TYPE": "provider"})
+    read_config_like_a_node(
+      plugin, SYNC={"ENABLED": True, "KEY": "", "TYPE": "provider"},
+      RUNNER_SECURITY_V=2, RUNNER_SECURITY_GRANTS={"EDGE_NODE_NETWORKING": True},
+    )
     # The system volume was provisioned.
     plugin._sync_unavailable = False
     # The container the restart will start.
@@ -2006,11 +2023,11 @@ class TestSyncSecretConfig(unittest.TestCase):
           plugin._setup_env_and_ports()
           # The injection that follows every build.
           plugin._inject_sync_env_vars()
-          # The app gets no SYNC key, role or secret; it keeps the system volume and its own variable.
+          # A refused SYNC block does not advertise any control mount or aliases.
           self.assertEqual(
             ("R1_SYNC_KEY" in plugin.env, "R1_SYNC_TYPE" in plugin.env, "R1EN_SYNC_SECRET" in plugin.env,
-             plugin.env["R1_SYSTEM_VOLUME"], plugin.env["APP_VAR"]),
-            (False, False, False, "/r1en_system", "1"),
+             plugin.env.get("R1_SYSTEM_VOLUME"), plugin.env["APP_VAR"]),
+            (False, False, False, None, "1"),
           )
           # No manager for this job.
           self.assertIsNone(plugin._ensure_sync_manager())

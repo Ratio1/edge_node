@@ -50,6 +50,8 @@ class _ResetMixin:
     return cfg if isinstance(cfg, dict) else {}
 
   def _reset_enabled(self) -> bool:
+    if getattr(self, "_storage_env_opt_in", False):
+      return self._app_control_enabled("RESET")  # Check the raw base before any local overlays.
     cfg = self._reset_cfg()
     if "ENABLED" not in cfg:
       return True
@@ -117,12 +119,24 @@ class _ResetMixin:
         color="r",
       )
       self._reset_unavailable = True
+      return
+    if getattr(self, "_storage_env_opt_in", False):
+      try:
+        self._activate_system_control(self._request_reset_control_file())
+      except (OSError, JsonControlFileUnsafeError, ValueError) as exc:
+        self.P(f"[reset] control directory unavailable: {exc}", color="r")
+        self._reset_unavailable = True
+        return
+      self.volumes[str(root)] = {"bind": f"{SYSTEM_VOLUME_MOUNT}/{RESET_SUBDIR}", "mode": "rw"}
 
   # ----- env-var injection ----------------------------------------------
 
   def _inject_reset_env_vars(self):
     if not isinstance(getattr(self, "env", None), dict):
       return
+    if getattr(self, "_storage_env_opt_in", False):
+      for key in ("R1_RESET_DIR", "R1_RESET_REQUEST_FILE", "R1_RESET_RESPONSE_FILE"):
+        self.env.pop(key, None)  # Only the runner advertises an available operation.
     if not self._reset_control_available():
       return
     control_dir = f"{SYSTEM_VOLUME_MOUNT}/{RESET_SUBDIR}"

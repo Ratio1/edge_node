@@ -208,6 +208,9 @@ class _FixedSizeVolumesMixin:
           owner_uid, owner_gid = self._resolve_image_owner()
 
         safe_name = safe_path_component(logical_name)
+        if getattr(self, "_storage_env_opt_in", False) and safe_name == SYSTEM_VOLUME_NAME:
+          self.P(f"Skipping reserved fixed-size volume name '{logical_name}'", color="r")
+          continue  # An application data mapping must never share the system control backing image.
         vol = fixed_volume.FixedVolume(
           name=safe_name,
           size=str(size),

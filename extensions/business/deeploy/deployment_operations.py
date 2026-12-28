@@ -39,9 +39,11 @@ from ratio1.bc.base import DauthSecretRecordTooLarge
 from extensions.business.container_apps.container_utils import (
   configured_image_ref, image_repository,
 )
+from extensions.business.container_apps.runner_security import RUNNER_SECURITY_REQUEST_VERSION_KEY, RUNNER_SECURITY_VERSION
 from extensions.utils.memory_formatter import docker_memory_limits
 from extensions.utils.per_node_config import iter_overlays, normalize_config, PER_NODE_CONFIG_KEYS
 from .selected_secrets import inherit_selections
+from .runner_security_policy import materialize_saved_runner_security
 from .relink_placement import relink_configs, relink_pipeline
 from .r1db_tunnel_rotation import (
   R1DB_TUNNEL_ROTATION, R1DB_TUNNEL_ROTATION_PHASE, R1DB_TUNNEL_ROTATIONS, R1DB_TUNNELS_DISCONNECTED,
@@ -2431,6 +2433,8 @@ class _DeploymentOperationsMixin:
       )
     runner_prior = next(iter((recovery_runner_configs or {}).values()), prior_pipeline)
     owner_settings = is_create or mutation in (None, STATELESS_REPLACEMENT) or repair is not None
+    requested_policy = request.get(RUNNER_SECURITY_REQUEST_VERSION_KEY)
+    runner_grant_edit = type(requested_policy) is int and requested_policy == RUNNER_SECURITY_VERSION
     managed_secret_relocations = {}  # Keep authorized source paths off the persisted config and signed request.
     configs = self._prepare_runner_storage_configs(
       configs, runner_prior, recovery_runner_configs or storage_prior_configs, identity_aliases,
@@ -2438,6 +2442,7 @@ class _DeploymentOperationsMixin:
       not recovery_runner_configs,
       issue_cstore_auth=owner_settings, trusted_inputs=not owner_settings,
       managed_secret_relocations=managed_secret_relocations,
+      allow_runner_grant_edit=runner_grant_edit,
     )
     configs, new_secrets = self._prepare_deployment_secret_configs(
       configs, prior_pipeline, identity_aliases, storage_prior_configs, managed_secret_relocations,
@@ -3244,6 +3249,7 @@ class _DeploymentOperationsMixin:
         "NAME": operation["app_id"], "TYPE": config["TYPE"],
       }
       if action == "start":
+        materialize_saved_runner_security(payload)  # Apply the current policy to a copy of every restored or staged plan.
         for resources, limit in self._worker_memory_overrides(payload):
           resources["memory"] = limit  # Also translates plans already saved by an earlier coordinator.
       if action == "start" and (attempt == "restore" or operation.get("mutation") == "owner_transfer"):

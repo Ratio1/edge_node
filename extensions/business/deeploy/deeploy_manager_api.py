@@ -23,6 +23,9 @@ from .deeploy_mixin import _DeeployMixin
 from .delegate_aliases import _DelegateAliasesMixin  # Optional metadata stays separate from deployment behavior.
 from .selected_secrets import compile_request_selections
 from .container_allocations import prepare_native_omissions, restore_native_omissions
+from extensions.business.container_apps.runner_security import (
+  APP_CONTROL_REQUEST_VERSION_KEY, APP_CONTROL_VERSION, RUNNER_SECURITY_REQUEST_VERSION_KEY, RUNNER_SECURITY_VERSION,
+)
 from .deeploy_chainstore_response_mixin import _DeeployChainstoreResponseMixin
 from .deeploy_target_nodes_mixin import _DeeployTargetNodesMixin
 from extensions.business.mixins.node_tags_mixin import _NodeTagsMixin
@@ -603,6 +606,8 @@ class DeeployManagerApiPlugin(
         DEEPLOY_KEYS.STATUS : DEEPLOY_STATUS.SUCCESS,
         DEEPLOY_KEYS.APPS: apps,
         DEEPLOY_KEYS.AUTH : auth_result,
+        RUNNER_SECURITY_REQUEST_VERSION_KEY: RUNNER_SECURITY_VERSION,
+        APP_CONTROL_REQUEST_VERSION_KEY: APP_CONTROL_VERSION,
       }
     except Exception as e:
       result = self.__handle_error(e, request)
@@ -707,6 +712,7 @@ class DeeployManagerApiPlugin(
       result = {
         DEEPLOY_KEYS.STATUS: DEEPLOY_STATUS.SUCCESS,
         "node_specs": node_specs,
+        APP_CONTROL_REQUEST_VERSION_KEY: APP_CONTROL_VERSION,
       }
     except Exception as e:
       result = self.__handle_error(e, request)
@@ -2265,6 +2271,8 @@ class DeeployManagerApiPlugin(
         DEEPLOY_KEYS.JOB_ID: job_id,
         DEEPLOY_KEYS.PIPELINE: pipeline,
         DEEPLOY_KEYS.AUTH: auth_result,
+        RUNNER_SECURITY_REQUEST_VERSION_KEY: RUNNER_SECURITY_VERSION,
+        APP_CONTROL_REQUEST_VERSION_KEY: APP_CONTROL_VERSION,
       }
     except Exception as e:
       result = self.__handle_error(e, request)

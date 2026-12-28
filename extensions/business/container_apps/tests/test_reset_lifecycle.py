@@ -27,7 +27,7 @@ class TestResetLifecycleIntegration(unittest.TestCase):
     self.tmpdir = Path(self._tmp.name)
     self.plugin = make_container_app_runner()
     self.plugin.get_data_folder = lambda: str(self.tmpdir)
-    self.plugin.cfg_reset = {"ENABLED": True}
+    self.plugin.config_data = {"RESET": {"ENABLED": True, "CONTROL_VERSION": 1}}
     self.plugin.cfg_sync = {"ENABLED": False}
     self.plugin._sync_unavailable = False
     self.plugin._reset_unavailable = False
@@ -108,7 +108,7 @@ class TestResetLifecycleIntegration(unittest.TestCase):
       cfg_tunnel_engine_enabled=False,
     )
     plugin.get_data_folder = lambda: str(self.tmpdir)
-    plugin.cfg_reset = {"ENABLED": True}
+    plugin._upstream_config = {**plugin._runner_network_config(), "RESET": {"ENABLED": True, "CONTROL_VERSION": 1}}
     plugin.cfg_sync = {"ENABLED": False}
     plugin._sync_unavailable = False
     plugin._reset_unavailable = False

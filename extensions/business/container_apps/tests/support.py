@@ -562,9 +562,10 @@ def make_lifecycle_runner(docker_client=None, mock_container=None, **cfg_overrid
     plugin._stream_id, plugin.cfg_instance_id,
   )
   plugin.docker_client = docker_client
-  # Lifecycle unit tests use an engine mock with no private Linux bridge. Explicitly select the legacy bridge there.
+  # Lifecycle unit tests use an engine mock with no private Linux bridge.
   if isinstance(docker_client, MagicMock):
-    plugin.cfg_edge_node_networking = True
+    plugin.cfg_runner_security_v = 2
+    plugin.cfg_runner_security_grants = {"EDGE_NODE_NETWORKING": True}
   plugin.container_logs = deque(maxlen=plugin.cfg_max_log_lines)
 
   # Environment and ports (normally populated by _setup_env_and_ports)

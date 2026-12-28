@@ -1,7 +1,7 @@
 """Helpers for CAR volume-sync JSON control files.
 
-The sync data plane uses small JSON files in the always-mounted system
-volume as a control protocol between the app and CAR. This module owns the
+App controls use small JSON files in the system volume as a protocol
+between the app and CAR. This module owns the
 file mechanics: atomic JSON writes, pending-to-processing claims, stale
 processing recovery, and processing cleanup. SyncManager keeps the domain
 validation and response payload shapes.
@@ -325,6 +325,26 @@ class JsonControlFile:
   def discard_processing(self) -> None:
     if os.path.lexists(str(self.processing_path)):
       self._remove_unsafe_entry(self.processing_path)
+
+  def discard_requests(self) -> None:
+    """Remove queued requests when a new permission takes effect.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> control_file.discard_requests()  # doctest: +SKIP
+    """
+    if self._root_is_safe():
+      for path in (self.pending_path, self.processing_path):
+        if os.path.lexists(path):
+          self._remove_unsafe_entry(path)  # Do not dereference entries left by an earlier workload.
 
   def recover_stale_processing(self) -> bool:
     """Rename orphan processing -> pending without overwriting a pending file."""

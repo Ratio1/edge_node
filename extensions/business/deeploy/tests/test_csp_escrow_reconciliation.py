@@ -172,7 +172,7 @@ class DeeployCspEscrowReconciliationTests(unittest.TestCase):
     self.assertLess(self.events.index("stage"), self.events.index("deploy"))
     self.assertTrue(any(call["owner"] is None for call in online_calls))
 
-  def test_csp_replay_keeps_cstore_enabled_and_preserves_exact_auth_presence(self):
+  def test_csp_replay_keeps_current_cstore_grant_and_preserves_exact_auth_presence(self):
     auth_key = "R1EN_CSTORE_AUTH_SECRET"
     synthetic = "synthetic-saved-value"
     self.plugin._get_online_apps = lambda **kwargs: {"node1": {"app1": {"owner": "0xOld"}}}
@@ -182,8 +182,8 @@ class DeeployCspEscrowReconciliationTests(unittest.TestCase):
       with self.subTest(saved_binding=bool(existing)):
         pipeline = self._pipeline()
         saved = pipeline["PLUGINS"][0]["INSTANCES"][0]
-        # A partial pre-version policy already exposed CStore with precisely these auth fields.
-        saved.update(CSTORE_ENABLED=True, ENV=existing)
+        # A current policy already exposed CStore with precisely these auth fields.
+        saved.update(RUNNER_SECURITY_V=2, RUNNER_SECURITY_GRANTS={"CSTORE_ENABLED": True}, ENV=existing)
         self._install_pipeline(pipeline)
         self.plugin._discover_plugin_instances = lambda **kwargs: [{
           "app_id": "app1", "instance_id": "inst1", "plugin_signature": "CONTAINER_APP_RUNNER",

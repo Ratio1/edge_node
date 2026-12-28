@@ -148,6 +148,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
         instance["CSTORE_ENABLED"] = setting
       accepted = self.coordinator._admit_prepared_deployment(
         request={"job_id": 7, "request_id": f"storage-{index}",
+                 "runner_security_policy_version": 2,
                  "expected_revision": (previous or canonical)["DEEPLOY_SPECS"]["revision"]},
         auth_result={"escrow_owner": "owner"}, app_id="app", configs={"A": desired},
         prior_pipeline=previous, is_create=previous is None,
@@ -161,7 +162,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
       previous = self.active()
       saved = previous["PLUGINS"][0]["INSTANCES"][0]
       self.assertIs(saved["R1FS_ENABLED"], True)
-      self.assertEqual(saved.get("CSTORE_ENABLED"), (None, True, True, False, False, True)[index])
+      self.assertEqual(saved["CSTORE_ENABLED"], (False, True, True, False, False, True)[index])
       self.assertEqual(saved["ENV"]["R1EN_CSTORE_AUTH_HKEY"], "owner-auth-namespace")
       self.assertEqual(saved["ENV"]["R1EN_CSTORE_AUTH_TOKEN"], "unrelated-app-env")
       managed_secret = "R1EN_CSTORE_AUTH_SECRET"
@@ -210,7 +211,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     instance.update(CSTORE_ENABLED=False, PER_NODE_TARGET_NODES=placement,
                     PER_NODE_CONFIG={"byNode": {"B": {"CSTORE_ENABLED": True}}})
     accepted = self.coordinator._admit_prepared_deployment(
-      request={"job_id": 7, "request_id": "mixed-storage-create"},
+      request={"job_id": 7, "request_id": "mixed-storage-create", "runner_security_policy_version": 2},
       auth_result={"escrow_owner": "owner"}, app_id="app", configs={node: initial for node in placement},
       prior_pipeline=None, is_create=True,
     )
@@ -227,7 +228,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     previous = self.active()
     instance["CSTORE_ENABLED"] = True  # Activate the first worker without asking dAuth to rotate the second.
     accepted = self.coordinator._admit_prepared_deployment(
-      request={"job_id": 7, "request_id": "mixed-storage-update", "expected_revision": 1},
+      request={"job_id": 7, "request_id": "mixed-storage-update", "runner_security_policy_version": 2, "expected_revision": 1},
       auth_result={"escrow_owner": "owner"}, app_id="app", configs={node: initial for node in placement},
       prior_pipeline=previous, is_create=False,
     )
@@ -259,7 +260,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
       if overrides is not None:
         instance["PER_NODE_CONFIG"] = overrides
       accepted = self.coordinator._admit_prepared_deployment(
-        request={"job_id": 7, "request_id": f"storage-overlay-{index}", "expected_revision": index},
+        request={"job_id": 7, "request_id": f"storage-overlay-{index}", "runner_security_policy_version": 2, "expected_revision": index},
         auth_result={"escrow_owner": "owner"}, app_id="app", configs={node: desired for node in placement},
         prior_pipeline=previous, is_create=previous is None,
       )
@@ -314,7 +315,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
       instance.update(CSTORE_ENABLED=False, PER_NODE_TARGET_NODES=placement,
                       PER_NODE_CONFIG={"byNode": by_node})
       accepted = self.coordinator._admit_prepared_deployment(
-        request={"job_id": 7, "request_id": f"storage-address-{index}", "expected_revision": index},
+        request={"job_id": 7, "request_id": f"storage-address-{index}", "runner_security_policy_version": 2, "expected_revision": index},
         auth_result={"escrow_owner": "owner"}, app_id="app", configs={node: desired for node in placement},
         prior_pipeline=previous, is_create=previous is None,
       )
@@ -361,7 +362,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     }}, SECRET_PATHS=[["ENV", "BASE_ORDINARY"], [*path, key], [*path, "ORDINARY"]])
     auth = {"escrow_owner": "owner"}
     created = self.coordinator._admit_prepared_deployment(
-      request={"job_id": 7, "request_id": "selected-index-create"}, auth_result=auth,
+      request={"job_id": 7, "request_id": "selected-index-create", "runner_security_policy_version": 2}, auth_result=auth,
       app_id="app", configs=dict.fromkeys(placement, initial), prior_pipeline=None, is_create=True,
     )
     self.finalize(self.operation(created["operation_id"]))
@@ -387,7 +388,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
 
     def admit(case, config):
       return self.coordinator._admit_prepared_deployment(
-        request={"job_id": 7, "request_id": case, "expected_revision": 1}, auth_result=auth,
+        request={"job_id": 7, "request_id": case, "runner_security_policy_version": 2, "expected_revision": 1}, auth_result=auth,
         app_id="app", configs=dict.fromkeys(reordered, config), prior_pipeline=previous, is_create=False,
       )
 
@@ -447,7 +448,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     }}, SECRET_PATHS=[[*old_slot, key], [*old_slot, "ORDINARY"]])
     auth = {"escrow_owner": "owner"}
     created = self.coordinator._admit_prepared_deployment(
-      request={"job_id": 7, "request_id": "mixed-index-create"}, auth_result=auth,
+      request={"job_id": 7, "request_id": "mixed-index-create", "runner_security_policy_version": 2}, auth_result=auth,
       app_id="app", configs=dict.fromkeys(placement, initial), prior_pipeline=None, is_create=True,
     )
     self.finalize(self.operation(created["operation_id"]))
@@ -470,7 +471,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
 
     def admit():
       return self.coordinator._admit_prepared_deployment(
-        request={"job_id": 7, "request_id": "mixed-index-edit", "expected_revision": 1}, auth_result=auth,
+        request={"job_id": 7, "request_id": "mixed-index-edit", "runner_security_policy_version": 2, "expected_revision": 1}, auth_result=auth,
         app_id="app", configs=dict.fromkeys(reordered, desired), prior_pipeline=previous, is_create=False,
       )
 
