@@ -146,7 +146,6 @@ def install_docker_stub_if_needed():
   types_mod.DeviceRequest = DeviceRequest
   types_mod.Mount = Mount  # The test runner constructs mount requests through docker.types.
   docker_mod.errors = errors_mod
-  docker_mod.types = types_mod  # Expose the submodule on the package, as a real import does.
   docker_mod.types = types_mod
   docker_mod.from_env = MagicMock()
 
