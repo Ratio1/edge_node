@@ -893,6 +893,7 @@ class _DauthDeploymentSecretsMixin:
       if sources != plan.get("handoff_sources") or offline_delete:
         raise ValueError("Deletion changed the failed Force worker scope.")
       bound = {}
+      target_retirements = {}  # Only the failed Force's exact target STOP can stand in for retirement.
       for node, bindings in sources.items():
         for binding in bindings:
           row = latest.get(binding["source_operation_id"])
@@ -901,10 +902,14 @@ class _DauthDeploymentSecretsMixin:
           if row["coordinator"] != operation["coordinator"] and not canonical_delete_covers_retirement(
               operation, plan, node, row, binding):
             raise ValueError("Deletion changed the foreign retirement scope.")
+          if row.get("blocked_phase") == "stopping_failed_rollout":
+            target_retirements[node] = binding
           bound.setdefault(node, []).append(row)
           grants.update(_revision_ref(row, attempt) for attempt in ("deploy", "restore"))
       if failed_force_delete_writer(self, bound, plan["canonical_record"]) != operation["coordinator"]:
         raise ValueError("The failed Force writer and predecessor do not match the deletion.")
+      if operation.get("handoff_retirements") != target_retirements:
+        raise ValueError("Deletion changed the failed Force target retirement bindings.")
     if operation.get("current_placement_edit") is True:
       prior = plan.get("current_placement_pointer")
       restoring = operation["phase"] == "finalizing_recovery"

@@ -696,11 +696,31 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     """
     pointer, _, force, plan = self._scenario(linked=False)
     self.registered.append("0xoriginal")
+    # Bind the ordinary and Force attempts to a published, credential-backed deployment.
+    config = plan["handoff_previous"][SAVED]
+    reference = pointer["operation_id"] + ":deploy"
+    config["DEEPLOY_SPECS"]["secret_revision"] = reference
+    pointer.update(pipeline_cid=self.state.blobs.add_json(config),
+                   plan_cid=self.state.blobs.add_json(dict(configs={SAVED: config}, previous_configs={})))
+    self.old.bc.sign(pointer)
+    self.state.public[POINTERS, "7"] = copy.deepcopy(pointer)
+    secrets = {"PLUGINS": [{"INSTANCES": [{"ENV": {"CF_TUNNEL_TOKEN": "fixture-original-secret"}}]}]}
+    grant = dict(job_id="7", revision=reference, pipelines={SAVED: config}, job_secrets=secrets)
+    self.state.secrets[REVISIONS, f"7|{reference}"] = grant
+    bundle = dict(job_id="7", revision=reference, job_secrets=secrets, deployment_revision=pointer["revision"],
+                  pipeline_cid=pointer["pipeline_cid"], operation_id=pointer["operation_id"],
+                  coordinator=self.old.address, deleted=False)
+    self.dauth.bc.sign(bundle)
+    self.state.secrets[CURRENT, "7"] = bundle
+    plan["stateless_prior_pointer"] = pointer
+    force.update(previous_pipeline_cid=pointer["pipeline_cid"], previous_secret_revision=reference,
+                 predecessor_pointer_signature=pointer["EE_SIGN"], plan_cid=self.state.blobs.add_json(plan))
     retired = dict(
       job_id=7, app_id="app", owner="owner", network="test", coordinator=self.old.address,
       operation_id=pointer["operation_id"].split("-")[0] + "-ordinary", target_revision=2,
       request_id="expired-ordinary", request_hash="fixture-retirement",
       kind="update", nodes=[ALIAS], previous_nodes=[SAVED], previous_revision=1,
+      previous_secret_revision=reference, previous_operation_id=pointer["operation_id"],
       previous_pipeline_cid=pointer["pipeline_cid"], predecessor_pointer_signature=pointer["EE_SIGN"],
       previous_instances={SAVED: required_instances(plan["handoff_previous"][SAVED])},
       blocked_phase="retiring_previous", sequence=7, phase="completed", outcome="failed", recovery="blocked",
@@ -722,6 +742,11 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     request = dict(job_id=7, request_id="delete-after-dead-force", expected_revision=1)
     with self.assertRaises(DeploymentConflictError):
       self.new._find_request_operation(request, "owner", "update")
+    self.new.netmon.epoch_manager = self.dauth.netmon.epoch_manager
+    with self.assertRaises(DeploymentConflictError) as refused:
+      _JobRepairMixin._stateless_replacement_proposal(self.new, 7, "owner", force_edit=True)
+    self.assertIn("unconfirmed workers", str(refused.exception))
+    self.assertTrue(all(row["phase"] == "completed" for row in self.new._operation_records(job_id=7).values()))
     accepted = self.new._admit_delete_operation(request, {"escrow_owner": "owner"})
     deletion = self.new._operation_records(operation_id=accepted["operation_id"])[accepted["operation_id"]]
     self.new._advance_delete_operation(deletion)
@@ -731,20 +756,19 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     report(self.state, deletion, "retire", "stopped")
     self.new._advance_delete_operation(deletion)
     self.assertEqual(self.state.public[POINTERS, "7"], pointer)
+    active_key = REVISIONS, f"7|{pointer['operation_id']}:deploy"
+    self.assertFalse(self.state.secrets[active_key].get("revoked", False))
     grant_key = REVISIONS, f"7|{force['operation_id']}:deploy"
     self.assertFalse(self.state.secrets[grant_key].get("revoked", False))
     report(self.state, dict(force, target_revision=force["target_revision"] - 1), "deploy", "stopped")
     self.new._advance_delete_operation(deletion)
     self.assertEqual(self.state.public[POINTERS, "7"], pointer)  # Reject a different target revision's STOP.
+    commands_before_confirmation = len(self.new.commands)
     report(self.state, force, "deploy", "stopped")
     self.new._advance_delete_operation(deletion)
-    worker, command = self.new.commands[-1]  # The existing tracked cleanup also confirms the worker's fresh retirement.
-    retire = command["DEEPLOY_OPERATION"]
-    self.assertEqual((worker, retire["action"], retire["expected_previous_operation_id"]), (TARGET, "retire", force["operation_id"]))
-    self.assertEqual(self.state.public[POINTERS, "7"], pointer)
-    report(self.state, dict(deletion, previous_nodes=[TARGET], previous_revision=retire["revision"]), "retire", "stopped")
-    self.new._advance_delete_operation(deletion)
+    self.assertEqual(len(self.new.commands), commands_before_confirmation)  # The exact STOP already confirms the abandoned target.
     self.assertTrue(self.state.public[POINTERS, "7"]["deleted"])
+    self.assertTrue(self.state.secrets[active_key]["revoked"])
     self.assertTrue(self.state.secrets[grant_key]["revoked"])
     self.assertEqual(self.state.public[OPERATIONS_HKEY, f"{retired['operation_id']}|7"], retired)
     self.assertEqual(self.state.public[OPERATIONS_HKEY, f"{force['operation_id']}|2"], force)

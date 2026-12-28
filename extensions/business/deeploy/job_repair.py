@@ -15,7 +15,7 @@ from .deeploy_const import WORKER_APP_RUNNER_SIGNATURE
 from .r1db_tunnel_rotation import R1DB_TUNNEL_ROTATION, R1DB_TUNNEL_ROTATIONS, moved_r1db_tunnels
 from .deployment_operations import (
   DeploymentConflictError, FORCE_EDIT_MODE, StaleReplacementReviewError, NODE_OPERATIONS_HKEY, STATELESS_REPLACEMENT, STATELESS_MUTATIONS,
-  foreign_stateless_child, force_edit_replica_layout,
+  failed_force_delete_writer, foreign_stateless_child, force_edit_replica_layout,
   REVIEWED_HANDOFF_MUTATIONS, check_unconfirmed_stateless_worker, only_previous_placement_stops, outstanding_handoffs, STOP_GRACE_SECONDS, OPEN_REPAIR_SECONDS, replacement_paid_slots, replacement_license_binding, required_instances, with_observed_legacy_metadata_order,
 )
 
@@ -563,6 +563,11 @@ class _JobRepairMixin:
     pending = [op for op in records.values() if op["phase"] != "completed"
                and not foreign_stateless_child(op, records.values(), terminal=True)]
     outstanding = outstanding_handoffs(records.values())
+    if force_edit and outstanding:
+      pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
+      if failed_force_delete_writer(self, outstanding, pointer):
+        # A new Force preparation would reserve the job before custody rejects the unresolved placement.
+        raise DeploymentConflictError("A previous Force edit still has unconfirmed workers. Delete the job or wait for confirmed shutdown.")
     for node, rows in outstanding.items():
       for row in rows:
         if row.get("mutation") not in REVIEWED_HANDOFF_MUTATIONS:

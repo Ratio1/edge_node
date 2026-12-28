@@ -673,14 +673,19 @@ class _DeploymentMutationsMixin:
     foreign_pending = set()
     pending = self._stop_handoff_attempts(operation, plan, foreign_pending=foreign_pending)
     reports = self._node_operation_reports(operation, "retire")
-    exact_nodes = (operation.get("handoff_sources", {}) if operation.get("failed_force_delete") is True
-                   else operation.get("handoff_retirements", {}))
+    needs_retirement = set(plan["previous_configs"])
+    exact_nodes = operation.get("handoff_retirements", {})
+    if operation.get("failed_force_delete") is True:
+      # Each noncanonical target is covered by its own authenticated, attempt-scoped STOP.
+      needs_retirement.difference_update(exact_nodes)
+      exact_nodes = operation.get("handoff_sources", {})
     for node in exact_nodes:
       report = reports.get(node) or {}
       if report.get("status") == "stopped" and report.get("instances") != [] and not report_confirms_retirement(report, operation["previous_instances"][node]):
         reports.pop(node)  # Partial instance evidence cannot stop an abandoned revision.
     # Only planned workers with verified stop receipts can clear the deletion barrier.
-    missing = [node for node in plan["previous_configs"] if node in pending or reports.get(node, {}).get("status") != "stopped"]
+    missing = [node for node in plan["previous_configs"] if node in pending or (
+      node in needs_retirement and reports.get(node, {}).get("status") != "stopped")]
     if missing:
       # Stop dispatch permanently once the additional hour has elapsed and receipts are still missing.
       if self.time() >= operation["deadline"] + DELETE_STOP_GRACE_SECONDS:
@@ -692,7 +697,7 @@ class _DeploymentMutationsMixin:
                          message="Deletion is waiting for confirmed shutdown on every node.", retryable=True))
         self._save_operation(operation)
       # On a shared address, the normal retirement may need to remove the current occupant before the older one can be checked.
-      eligible = (set(plan["previous_configs"]) - pending) | (foreign_pending - set(operation.get("handoff_retirements", {})))
+      eligible = (needs_retirement - pending) | (foreign_pending - set(operation.get("handoff_retirements", {})))
       self._send_operation_commands(operation, {node: cfg for node, cfg in plan["previous_configs"].items() if node in eligible},
                                     "retire", "retire", reports)
       return
