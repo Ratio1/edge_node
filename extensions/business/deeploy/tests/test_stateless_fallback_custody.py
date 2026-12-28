@@ -738,6 +738,12 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self.assertEqual(self.state.public[POINTERS, "7"], pointer)  # Reject a different target revision's STOP.
     report(self.state, force, "deploy", "stopped")
     self.new._advance_delete_operation(deletion)
+    worker, command = self.new.commands[-1]  # The existing tracked cleanup also confirms the worker's fresh retirement.
+    retire = command["DEEPLOY_OPERATION"]
+    self.assertEqual((worker, retire["action"], retire["expected_previous_operation_id"]), (TARGET, "retire", force["operation_id"]))
+    self.assertEqual(self.state.public[POINTERS, "7"], pointer)
+    report(self.state, dict(deletion, previous_nodes=[TARGET], previous_revision=retire["revision"]), "retire", "stopped")
+    self.new._advance_delete_operation(deletion)
     self.assertTrue(self.state.public[POINTERS, "7"]["deleted"])
     self.assertTrue(self.state.secrets[grant_key]["revoked"])
     self.assertEqual(self.state.public[OPERATIONS_HKEY, f"{retired['operation_id']}|7"], retired)
