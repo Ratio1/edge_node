@@ -73,6 +73,7 @@ import threading
 import time
 import socket
 import subprocess
+from pathlib import PurePosixPath
 from posixpath import normpath
 from naeural_core.utils.process_credentials import CredentialOutputStream, child_environment, launch_with_tunnel_token, redact_command
 from extensions.business.nlp.vllm_launch_credentials import vllm_launch_token
@@ -3172,6 +3173,11 @@ class ContainerAppRunnerPlugin(
 
       if needs_vllm_agent:
         run_kwargs["environment"]["HUGGING_FACE_HUB_TOKEN"] = vllm_token  # Keep it out of cached env and snapshots.
+        if run_kwargs.get("read_only"):
+          cache = PurePosixPath("/root/.cache")  # The supported vLLM images use root's default model and compiler caches.
+          targets = (PurePosixPath(normpath(spec["bind"])) for spec in self.volumes.values())  # Honor explicit mounts covering the cache tree.
+          if not any(cache.is_relative_to(target) or target.is_relative_to(cache) for target in targets):
+            run_kwargs["mounts"] = [docker.types.Mount(target=str(cache), source="", type="volume")]  # Docker removes this private cache with the container.
       self.container = self.docker_client.containers.run(
         # Starting by id prevents another deployment's tag pull from racing this launch.
         self._get_full_image_ref(),

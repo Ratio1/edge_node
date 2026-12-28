@@ -302,8 +302,10 @@ class PrivateStartupConsumersTests(unittest.TestCase):
       self.assertIs(launch_options['read_only'], True)
       self.assertEqual(launch_options['cap_drop'], ['ALL'])
       self.assertEqual(launch_options['security_opt'], ['no-new-privileges'])
+      self.assertEqual(launch_options['mounts'], [docker.types.Mount(target='/root/.cache', source='', type='volume')])  # Keep a disk-backed cache local to the read-only workload.
     else:
       ensure_network.assert_not_called()  # The earlier standalone policy gives markerless apps their existing network.
+      self.assertNotIn('mounts', launch_options)  # A writable root already has room for the default cache.
     self.assertEqual(launch_options['environment']['HUGGING_FACE_HUB_TOKEN'],
                      self.values['HF_TOKEN'])
     token = self.values['HF_TOKEN']
@@ -326,6 +328,7 @@ class PrivateStartupConsumersTests(unittest.TestCase):
     self.assertEqual(runner.get_upstream_config()['INSTANCE_COMMAND_LAST'], 'RESTART')
     self.assertIs(runner.container, container)
     self.assertEqual(client.containers.run.call_count, 2)
+    container.remove.assert_called_with(v=True)  # The normal restart removes the previous launch's anonymous volumes.
     self.assertEqual(client.containers.run.call_args.kwargs['environment']['HUGGING_FACE_HUB_TOKEN'],
                      self.values['HF_TOKEN'])
 
@@ -340,3 +343,12 @@ class PrivateStartupConsumersTests(unittest.TestCase):
     self.assertEqual(sum("vLLM container start refused" in call.args[0] for call in runner.P.call_args_list), 2)
     register_vllm_launch(agent, pipeline)
     self.assertIs(runner.start_container(), container)
+    runner.volumes = {'fixture-cache': {'bind': '/root/.cache/huggingface', 'mode': 'rw'}}  # Keep an explicit cache mount in control of that path.
+    self.assertIs(runner.start_container(), container)
+    self.assertNotIn('mounts', client.containers.run.call_args.kwargs)
+    self.assertEqual(client.containers.run.call_args.kwargs['volumes'], runner.volumes)
+    runner.volumes = {}  # An ordinary runner has no agent-managed cache or credential.
+    runner.config_data.pop('VLLM_AGENT_LOCAL')
+    self.assertIs(runner.start_container(), container)
+    self.assertNotIn('mounts', client.containers.run.call_args.kwargs)
+    self.assertNotIn('HUGGING_FACE_HUB_TOKEN', client.containers.run.call_args.kwargs['environment'])
