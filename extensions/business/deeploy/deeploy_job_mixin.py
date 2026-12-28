@@ -186,12 +186,11 @@ class _DeeployJobMixin:
     """
     from .deployment_operations import (
       DeploymentCustodyError, ReplacementPublicationRefused, STATELESS_MUTATIONS, deployment_operation_phase,
-      matches_placement_publication, recovers_placement_publication,
+      matches_placement_publication, recovers_placement_publication, uses_placement_publication,
     )
 
     replacing = operation.get("mutation") in STATELESS_MUTATIONS
-    guarded = operation.get("mutation") in (None, "scale_up") and (
-      operation.get("predecessor_pointer_signature") or operation.get("current_placement_edit") is True)
+    guarded = uses_placement_publication(operation)  # Publication identity is independent of placement admission.
     # The restored worker still uses its saved revision. A prior publication attempt needs a newer custody generation.
     restoring = guarded and deployment_operation_phase(operation) == "finalizing_recovery"
     superseding_deploy = restoring and matches_placement_publication(self, operation, operation.get("deploy_publication"), "deploy")

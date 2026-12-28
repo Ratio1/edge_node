@@ -8,6 +8,7 @@ from .deeploy_mixin import COCKROACHDB_CERT_ENV_KEYS, COCKROACHDB_BOOTSTRAP_CERT
 from .deeploy_job_mixin import DEEPLOY_JOBS_CSTORE_HKEY
 from .deployment_operations import (BLOCKED_OPERATION_ENDED, STATELESS_MUTATIONS, STOP_GRACE_SECONDS,
                                     DeploymentConflictError, DeploymentCustodyError, failed_deploy_stopped,
+                                    canonical_delete_covers_retirement, failed_force_delete_writer,
                                     handoff_retirement, outstanding_handoffs, report_confirms_retirement, request_digest, required_instances)
 from .relink_placement import relink_configs
 # Delete plans hold the same oracle-only configuration as update plans.
@@ -364,6 +365,7 @@ class _DeploymentMutationsMixin:
     outstanding = outstanding_handoffs(history)
     writers = {row["coordinator"] for rows in outstanding.values() for row in rows}
     canonical_record = self.chainstore_hget(DEEPLOY_JOBS_CSTORE_HKEY, str(request["job_id"]))
+    failed_force_writer = None
     if adopted:
       # Use the placement writer for the confirmed replacement and its exact inherited retirement.
       writer = self._published_placement_writer(request["job_id"], canonical_record)
@@ -376,7 +378,10 @@ class _DeploymentMutationsMixin:
       if writer:
         writers.add(writer)  # A settings publication on another ingress preserves this route.
     if len(writers) > 1:
-      raise DeploymentConflictError("The previous handoff writers must reconcile this job before deletion.")
+      failed_force_writer = failed_force_delete_writer(self, outstanding, canonical_record)
+      if not failed_force_writer:
+        raise DeploymentConflictError("The previous handoff writers must reconcile this job before deletion.")
+      writers = {failed_force_writer}  # Only this coordinator can abort the new worker's exact abandoned attempt.
     writer = next(iter(writers), self.bc.address)
     if writer != self.bc.address:
       if relayed or not self._is_repair_relay_oracle(writer):
@@ -433,6 +438,8 @@ class _DeploymentMutationsMixin:
     )
     if sources:
       operation.update(handoff_retirements=retirements, handoff_sources=sources)
+    if failed_force_writer:
+      operation["failed_force_delete"] = True  # dAuth independently verifies the two signed scopes before any command.
     if adopted:
       operation["stateless_fallback_delete"] = True  # Require dAuth support before dispatching an inherited retirement.
     if missing_predecessor:
@@ -513,7 +520,8 @@ class _DeploymentMutationsMixin:
     sources = plan.get("handoff_sources") or {}
     if not sources:
       return set()
-    rows = self._operation_records(job_id=deletion["job_id"], own_only=True)
+    failed_force = deletion.get("failed_force_delete") is True
+    rows = self._operation_records(job_id=deletion["job_id"], own_only=not failed_force)
     adopted = {}
     if deletion.get("stateless_fallback_delete") is True:
       current = self.chainstore_hget(DEEPLOY_JOBS_CSTORE_HKEY, str(deletion["job_id"]))
@@ -549,9 +557,13 @@ class _DeploymentMutationsMixin:
             if foreign_pending is not None:
               foreign_pending.add(node)
           continue
-        if not source or source.get("phase") != "completed" or source.get("coordinator") != deletion["coordinator"]:
+        if not source or source.get("phase") != "completed":
           pending.add(node)  # A lagging replica cannot skip a recorded source.
           continue
+        if source.get("coordinator") != deletion["coordinator"]:
+          if not failed_force or not canonical_delete_covers_retirement(deletion, plan, node, source, binding):
+            pending.add(node)
+          continue  # The fresh canonical retirement supplies proof for this exact foreign predecessor.
         if binding.get("published_previous") or source["blocked_phase"] == "retiring_previous":
           continue  # The worker is untracked. Its job/revision-preconditioned fresh retirement follows below.
         attempt = "deploy" if source["blocked_phase"] == "stopping_failed_rollout" else "restore"
@@ -661,7 +673,9 @@ class _DeploymentMutationsMixin:
     foreign_pending = set()
     pending = self._stop_handoff_attempts(operation, plan, foreign_pending=foreign_pending)
     reports = self._node_operation_reports(operation, "retire")
-    for node in operation.get("handoff_retirements", {}):
+    exact_nodes = (operation.get("handoff_sources", {}) if operation.get("failed_force_delete") is True
+                   else operation.get("handoff_retirements", {}))
+    for node in exact_nodes:
       report = reports.get(node) or {}
       if report.get("status") == "stopped" and report.get("instances") != [] and not report_confirms_retirement(report, operation["previous_instances"][node]):
         reports.pop(node)  # Partial instance evidence cannot stop an abandoned revision.

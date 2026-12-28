@@ -1,9 +1,11 @@
 """Lifecycle preparation and finalization through real SDK and Core wrapper APIs."""
+import base64
 import copy
 # Store encrypted files by their checksum in the offline transport.
 import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -1966,18 +1968,141 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
   def test_recovery_restores_after_own_bundle_write_without_pointer(self):
     self.test_recovery_restores_after_own_publication_reaches_replica(bundle_only=True)
 
-  def test_recovery_restores_after_own_publication_reaches_replica(self, bundle_only=False):
+  def test_same_oracle_settings_and_move_supersede_a_bundle_only_write(self):
+    """Restore ordinary same-oracle edits under the real two generation checks.
+
+    The deployed bundle reaches custody while its pointer stays at the predecessor.
+    Test both unchanged and moved placement through the ordinary update path.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      Both rollback pointers replace the failed attempt at a higher generation.
+
+    Examples
+    --------
+    >>> case.test_same_oracle_settings_and_move_supersede_a_bundle_only_write()  # doctest: +SKIP
+    """
+    for destination in ("A", "B"):
+      with self.subTest(destination=destination):
+        self.setUp()  # Keep signed custody records independent between scenarios.
+        self.test_recovery_restores_after_own_publication_reaches_replica(bundle_only=True, own_target=destination)
+
+  def test_followups_advance_past_a_rollback_bundle_with_no_pointer(self):
+    """Keep Force and deletion above the lost rollback publication's generation.
+
+    The private restore bundle can commit before the public pointer. Once the
+    restore expires, a new signed publication must pass both storage rules.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      Both follow-ups publish above the rollback generation.
+
+    Examples
+    --------
+    >>> case.test_followups_advance_past_a_rollback_bundle_with_no_pointer()  # doctest: +SKIP
+    """
+    for action in ("delete", "force"):
+      with self.subTest(action=action):
+        self.setUp()  # Each successor starts with the same interrupted predecessor.
+        self.test_recovery_restores_after_own_publication_reaches_replica(
+          bundle_only=True, own_target="A", after_expired_restore=action,
+        )
+
+  def _enforce_job_generations(self):
+    """Apply Core's actual generation check to both persisted job namespaces.
+
+    Use fixture signature and registry services while preserving the Core
+    decision at each write boundary and the fixture's independent failures.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    unittest.mock._patch
+      Context replacing only the custodian storage write.
+
+    Examples
+    --------
+    >>> with case._enforce_job_generations():  # doctest: +SKIP
+    ...   case.finalize(operation)
+    """
+    from naeural_core.business.default.admin.chain_store_base import ChainStoreBasePlugin
+
+    write = self.dauth.chainstore_hset
+    prefix = "signed-job|"
+    policy = SimpleNamespace(
+      CS_VALUE=ChainStoreBasePlugin.CS_VALUE, bc=self.dauth.bc, base64_to_str=lambda key, **_: base64.urlsafe_b64decode(key).decode(),
+      _ChainStoreBasePlugin__hset_index=lambda _: prefix,
+      _ChainStoreBasePlugin__registry_member=lambda principal, dauth_only=False, memo=None: (
+        principal == self.dauth.address if dauth_only else "0x" + principal in self.dauth.engine.web3_get_oracles()),
+    )
+
+    def checked_write(hkey, key, value, **kwargs):
+      """Enforce the Core rule before the in-memory transport stores a record.
+
+      Parameters
+      ----------
+      hkey, key : str
+        Target namespace and job field.
+      value : object
+        The proposed record.
+      kwargs : dict
+        Options forwarded to the isolated fixture store.
+
+      Returns
+      -------
+      bool
+        Whether the fixture confirms the requested write.
+
+      Examples
+      --------
+      >>> checked_write("DEEPLOY_DEPLOYED_JOBS", "7", pointer)  # doctest: +SKIP
+      True
+      """
+      if hkey in ("DEEPLOY_DEPLOYED_JOBS", "DAUTH_JOB_SECRETS"):
+        encoded = prefix + base64.urlsafe_b64encode(str(key).encode()).decode()
+        held = self.dauth.chainstore_hget(hkey, key)
+        policy._ChainStoreBasePlugin__chain_storage = {encoded: {policy.CS_VALUE: held}}
+        if not ChainStoreBasePlugin._ChainStoreBasePlugin__versioned_job_record(policy, encoded, value, hkey):
+          return False  # The fixture cannot acknowledge changed contents at an equal generation.
+      return write(hkey, key, value, **kwargs)
+
+    return patch.object(self.dauth, "chainstore_hset", side_effect=checked_write)
+
+  def test_recovery_restores_after_own_publication_reaches_replica(
+      self, bundle_only=False, own_target=None, after_expired_restore=None,
+  ):
     self.admit()
     self.finalize(self.operation())
     original = self.coordinator
-    primary = Coordinator(self.state)
-    primary.configure(self.state, "primary")
+    primary = original if own_target else Coordinator(self.state)
+    primary.configure(self.state, "oracle" if own_target else "primary")
     primary.known = original.known
-    self.dauth.engine.web3_get_oracles = primary.engine.web3_get_oracles = lambda: ["0xprimary"]
+    # Keep the canonical writer and the independent writer valid under the Core store rule.
+    self.dauth.engine.web3_get_oracles = primary.engine.web3_get_oracles = lambda: ["0xoracle", "0xprimary"]
     self.coordinator = primary
     key = "DEEPLOY_DEPLOYED_JOBS", "7"
     predecessor = self.state.public[key]
-    move = self.move(["B"], "move-with-lost-publication-reply")
+    self.running(self.operation())
+    move = self.move([own_target or "B"], "move-with-lost-publication-reply")
+    if own_target:
+      self.assertNotIn("predecessor_pointer_signature", move)
+      self.assertNotIn("current_placement_edit", move)  # Keep the ordinary own-oracle admission path.
+    gate = self._enforce_job_generations()
+    gate.start()
+    self.addCleanup(gate.stop)
     primary._advance_deployment_operation(move)
     report(self.state, move, "retire", "stopped")
     primary._advance_deployment_operation(move)
@@ -2003,7 +2128,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
 
     # A restarted coordinator must load the exact issued publication from the durable operation.
     restarted = Coordinator(self.state)
-    restarted.configure(self.state, "primary")
+    restarted.configure(self.state, primary.bc.address)
     restarted.engine.web3_get_oracles = primary.engine.web3_get_oracles
     primary = self.coordinator = restarted
     move = self.operation(move["operation_id"])
@@ -2050,6 +2175,19 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
           self.assertEqual(self.state.public[key], predecessor)
       saved_restore = move["restore_publication"]
       uploads = self.state.blobs.uploads
+    if after_expired_restore:
+      with patch.object(self.dauth, "_write_job_pipeline_cid", return_value=False):
+        with self.assertRaises(DeploymentCustodyError):
+          primary._advance_deployment_operation(move)
+      rollback = copy.deepcopy(self.state.secrets[bundle_key])
+      self.assertEqual(self.state.public[key], predecessor)
+      self.assertEqual(rollback["deployment_revision"], deployed["revision"] + 1)
+      self.state.now = move["restore_grace_deadline"]
+      report(self.state, move, "restore", "failed")  # The same-worker rollback lost readiness before the pointer write.
+      primary._advance_deployment_operation(move)
+      self.assertEqual((move["phase"], move["recovery"]), ("completed", "blocked"))
+      self._commit_after_failed_restore(after_expired_restore, predecessor, saved_restore, rollback)
+      return
     with patch.object(primary, "_deployment_secret_request", side_effect=lose_reply):
       with self.assertRaises(DeploymentCustodyError):
         primary._advance_deployment_operation(move)  # The exact restore pointer can arrive before the restored bundle replica.
@@ -2075,6 +2213,79 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.running(move, "previous_configs")
     successor = self.move(["B"], "after-restore-publication")
     self.assertGreater(successor["target_revision"], restored_pointer["revision"])  # Future edits allocate from the visible pointer.
+
+  def _commit_after_failed_restore(self, action, predecessor, rollback_pointer, rollback_bundle):
+    """Publish a later mutation while only the aborted restore bundle is visible.
+
+    Parameters
+    ----------
+    action : str
+      Follow-up mutation, either delete or Force.
+    predecessor, rollback_pointer, rollback_bundle : dict
+      Original publication and the exact records from the rolled-back operation.
+
+    Returns
+    -------
+    None
+      Both namespaces contain the successor and refuse both late rollback records.
+
+    Examples
+    --------
+    >>> case._commit_after_failed_restore("delete", initial, rollback, bundle)  # doctest: +SKIP
+    """
+    primary = self.coordinator
+    request = dict(job_id=7, expected_revision=predecessor["revision"], request_id=f"{action}-after-failed-restore")
+    auth = {"escrow_owner": "owner"}
+    if action == "delete":
+      accepted = primary._admit_delete_operation(request, auth)
+      deletion = self.operation(accepted["operation_id"])
+      self.assertGreater(deletion["target_revision"], rollback_pointer["revision"])
+      report(self.state, deletion, "retire", "stopped")
+      primary._advance_delete_operation(deletion)
+    else:
+      # Use the normal reviewed replacement allocator and dAuth finalization with local paid-placement checks.
+      desired = pipeline()
+      desired["DEEPLOY_SPECS"]["current_target_nodes"] = ["B"]
+      replacement = dict(
+        proposal=dict(mode="force_edit_v1", pipeline_cid=predecessor["pipeline_cid"], previous_nodes=["A"],
+                      parent=None, coordinator=primary.address),
+        preferred_coordinator=primary.address, stateless_fallback=True,
+        unconfirmed_previous_nodes=["A"], licenses={"B": [71, "license-owner"]},
+      )
+      primary._stateless_replacement_proposal = lambda *args, **kw: (replacement["proposal"], self.active())
+      primary._matches_stateless_replacement_review = lambda current, signed: current == signed
+      for actor in (self.dauth, primary):
+        actor.engine.web3_get_job_details = lambda job_id: dict(escrowOwner="owner", numberOfNodesRequested=1, lastExecutionEpoch=20)
+        actor.netmon.epoch_manager = SimpleNamespace(get_current_epoch=lambda: 10)
+        actor.bc.get_node_license_info = lambda node_address_eth, **kw: dict(
+          isValid=True, licenseId=71, nodeAddress=node_address_eth, owner="license-owner",
+        )
+      folder = TemporaryDirectory()
+      self.addCleanup(folder.cleanup)
+      primary.log = SimpleNamespace(get_data_folder=lambda: folder.name)  # Keep the refusal journal disposable.
+      accepted = primary._admit_prepared_deployment(
+        request, auth, "app", {"B": desired}, self.active(), False, mutation=STATELESS_REPLACEMENT, replacement=replacement,
+      )
+      force = self.operation(accepted["operation_id"])
+      self.assertGreater(force["target_revision"], rollback_pointer["revision"])
+      primary._advance_deployment_operation(force)
+      primary._advance_deployment_operation(force)
+      report(self.state, force, "deploy", "ready")
+      primary._advance_deployment_operation(force)
+      primary._advance_deployment_operation(force)
+      self.assertEqual(force["outcome"], "succeeded")
+    public = self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"]
+    protected = self.state.secrets["DAUTH_JOB_SECRETS", "7"]
+    for namespace, restored, winner, version in (
+      ("DEEPLOY_DEPLOYED_JOBS", rollback_pointer, public, "revision"),
+      ("DAUTH_JOB_SECRETS", rollback_bundle, protected, "deployment_revision"),
+    ):
+      self.assertEqual(winner[version], restored[version] + 1)
+      self.assertFalse(self.dauth.chainstore_hset(namespace, "7", restored))
+      changed = dict(winner, pipeline_cid="different-cid") if not winner["deleted"] else dict(winner, deleted=False, pipeline_cid="different-cid")
+      Engine(winner["EE_SENDER"]).sign(changed)
+      self.assertFalse(self.dauth.chainstore_hset(namespace, "7", changed))  # Different content at equal generation also loses.
+      self.assertEqual(self.dauth.chainstore_hget(namespace, "7"), winner)
 
   def test_upgraded_finalization_recovers_legacy_restore_without_reupload(self):
     self.test_upgraded_finalization_recovers_legacy_publication_without_reupload(restoring=True)
@@ -2176,14 +2387,38 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
   def test_restore_clears_terminal_competing_retirement_without_target_intent(self):
     self.test_restore_clears_expired_competing_reservation_without_target_intent(terminal=True)
 
-  def test_restore_clears_expired_competing_reservation_without_target_intent(self, terminal=False):
+  def test_same_oracle_restore_can_pass_expired_scale_up_and_no_start_cleanup(self):
+    """Clear exact pre-START competitors during same-oracle rollback.
+
+    The scale-up may end in retirement or after issuing cleanup STOPs. A
+    ready receipt still overrides a lagging coordinator's empty dispatch list.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      The old job restores under both coordinator and dAuth checks.
+
+    Examples
+    --------
+    >>> case.test_same_oracle_restore_can_pass_expired_scale_up_and_no_start_cleanup()  # doctest: +SKIP
+    """
+    for terminal in ("retiring_previous", "stopping_failed_rollout"):
+      with self.subTest(phase=terminal):
+        self.setUp()  # Each phase needs an independent signed operation history.
+        self.test_restore_clears_expired_competing_reservation_without_target_intent(terminal, own_oracle=True)
+
+  def test_restore_clears_expired_competing_reservation_without_target_intent(self, terminal=False, own_oracle=False):
     self.admit()
     self.finalize(self.operation())
     original = self.coordinator
     primary, contender = Coordinator(self.state), Coordinator(self.state)
-    for oracle, signer in ((primary, "primary"), (contender, "contender")):
+    for oracle, signer in ((primary, "oracle" if own_oracle else "primary"), (contender, "contender")):
       oracle.configure(self.state, signer)
-      oracle.engine.web3_get_oracles = lambda: ["0xprimary", "0xcontender"]
+      oracle.engine.web3_get_oracles = lambda: ["0xoracle", "0xprimary", "0xcontender"]
       oracle.known = original.known
     self.dauth.engine.web3_get_oracles = primary.engine.web3_get_oracles
     self.coordinator = primary
@@ -2195,7 +2430,8 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     scope_key = "DAUTH_JOB_SECRET_REVISIONS", "7|handoff_scope"
     del self.state.secrets[scope_key][move["operation_id"]]
     self.coordinator = contender
-    stalled = self.move(["C"], "offline-contender")
+    stalled = (self.move(["A", "C"], "offline-scale-up", mutation="scale_up") if own_oracle
+               else self.move(["C"], "offline-contender"))
     self.state.public.update(hidden)
     self.state.secrets[scope_key][move["operation_id"]] = move["coordinator"]
     self.coordinator = primary
@@ -2214,14 +2450,21 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.assertEqual(deployment_operation_phase(move), "restoring_previous")
     if terminal:
       stalled["target_revision"] = move["target_revision"] + 1  # Losing START authority cannot depend on generation ordering.
-      contender._save_operation(stalled, "retiring_previous")
-      contender._end_blocked_operation(stalled, ["A"])  # The earlier STOP never got a receipt at its coordinator.
-      self.assertEqual(stalled["blocked_phase"], "retiring_previous")
+      phase = terminal if own_oracle else "retiring_previous"
+      contender._save_operation(stalled, phase)
+      contender._end_blocked_operation(stalled, ["C" if phase == "stopping_failed_rollout" else "A"])
+      self.assertEqual(stalled["blocked_phase"], phase)
 
     with patch.dict(self.state.public):
       report(self.state, stalled, "deploy", "ready")  # The worker can report before the dispatch snapshot reaches the oracle.
       primary._advance_deployment_operation(move)
       self.assertEqual(primary.commands[-1][1]["DEEPLOY_OPERATION"]["attempt"], "deploy")
+    if terminal == "stopping_failed_rollout":
+      report(self.state, stalled, "deploy", "stopped")
+      for node in stalled["nodes"]:
+        receipt = self.state.public[NODE_OPERATIONS_HKEY, f"{node}|deploy"]
+        receipt.update(stop_disposition="never_started", instances=[], job_id=7)
+        Engine(node).sign(receipt)  # A signed unseen-attempt STOP is consistent with the empty START intent list.
     primary._advance_deployment_operation(move)
     self.assertEqual(primary.commands[-1][1]["DEEPLOY_OPERATION"]["attempt"], "restore")
     report(self.state, move, "restore", "ready")
@@ -2392,7 +2635,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     )
     self.finalize(self.operation())
 
-  def move(self, nodes, request_id='move'):
+  def move(self, nodes, request_id='move', mutation=None):
     configs = {}
     for node in nodes:
       configs[node] = pipeline()
@@ -2400,7 +2643,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     accepted = self.coordinator._admit_prepared_deployment(
       request={'job_id': 7, 'request_id': request_id, 'expected_revision': self.active()['DEEPLOY_SPECS']['revision']},
       auth_result={'escrow_owner': 'owner'}, app_id='app', configs=configs,
-      prior_pipeline=self.active(), is_create=False,
+      prior_pipeline=self.active(), is_create=False, mutation=mutation,
     )
     return self.coordinator._operation_records()[accepted['operation_id']]
 

@@ -10,7 +10,8 @@ from extensions.business.deeploy.deployment_operations import (
   BLOCKED_OPERATION_ENDED, check_replacement_placement, check_unconfirmed_stateless_worker, deployment_operation_phase, handoff_retirement, outstanding_handoffs, tracks_placement_handoff, required_instances, ReplacementPlacementMismatch,
   fallback_prior_publication, force_edit_replica_layout, _matches_history_publication, permits_current_placement_edit,
   conflicts_with_ordinary_placement, matches_placement_publication, only_previous_placement_stops,
-  ended_ordinary_retirement, placement_restore_can_pass, restored_placement_settlements,
+  canonical_delete_covers_retirement, failed_force_delete_writer,
+  ended_before_placement_start, placement_restore_can_pass, restored_placement_settlements, uses_placement_publication,
   CURRENT_PLACEMENT_EDIT_PHASE,
   INDEPENDENT_PLACEMENT_PHASE,
   SIGNATURE_KEYS, FORCE_EDIT_MODE, STATELESS_REPLACEMENT, STATELESS_MUTATIONS, REVIEWED_HANDOFF_MUTATIONS, FAILED_CREATE_REPLACEMENT, RESOURCE_REDISTRIBUTION,
@@ -714,6 +715,8 @@ class _DauthDeploymentSecretsMixin:
     pointer = self.chainstore_hget(hkey=POINTERS, key=job_id)
     independent = operation.get("mutation") in (None, "scale_up") and operation.get("predecessor_pointer_signature")
     check_competing = independent and action in ("prepare", "status")
+    restoring = (uses_placement_publication(operation) and action == "commit"
+                 and operation["phase"] == "finalizing_recovery")
     if check_competing and (
         not isinstance(pointer, dict) or pointer.get("job_id") != job_id or pointer.get("deleted") is not False
         or pointer.get("pipeline_cid") != operation["previous_pipeline_cid"]
@@ -756,7 +759,7 @@ class _DauthDeploymentSecretsMixin:
           or row.get("owner", "").lower() != operation["owner"].lower()
           or (not tracks_placement_handoff(row) and not row.get("handoff_sources")
               and not (row.get("app_id") == operation["app_id"] and (
-                check_competing or operation.get("current_placement_edit") is True or (
+                check_competing or restoring or operation.get("current_placement_edit") is True or (
                 fallback and row.get("previous_pipeline_cid") == operation["previous_pipeline_cid"]))))):
         continue
       source = row.get("operation_id")
@@ -775,6 +778,7 @@ class _DauthDeploymentSecretsMixin:
       # Use the original signed snapshot from the plan even while its author cannot serve the replica.
       latest.setdefault(fallback_parent["operation_id"], fallback_parent)
     offline_delete = operation["kind"] == "delete" and operation.get("stateless_fallback_delete") is True
+    failed_force_delete = operation["kind"] == "delete" and operation.get("failed_force_delete") is True
     lineage = self._accepted_fallback_lineage(job_id, operation, plan, records, latest, known) if fallback or offline_delete else {}
     for source, (row, _) in lineage.items():
       latest[source] = row  # A signed plan can recover the exact departed publisher after its replica disappears.
@@ -805,17 +809,16 @@ class _DauthDeploymentSecretsMixin:
                                and conflicts_with_ordinary_placement(operation, row, pointer)
                                for source, row in latest.items()):
       raise ValueError("An incompatible deployment already used or is using this placement.")
-    restoring = independent and action == "commit" and operation["phase"] == "finalizing_recovery"
     if restoring:
       # Use the same signed competing-attempt evidence as the restoring coordinator before custody writes.
       for source, row in latest.items():
         if source == operation["operation_id"] or source in settled or source in settled_placement:
           continue
-        if (ended_ordinary_retirement(row) or conflicts_with_ordinary_placement(
+        if (ended_before_placement_start(row) or conflicts_with_ordinary_placement(
             operation, row, pointer if isinstance(pointer, dict) else {}, include_preparation=False)):
           if placement_restore_can_pass(self, operation, row):
             settled_placement.add(source)
-          elif not ended_ordinary_retirement(row):
+          elif not ended_before_placement_start(row):
             raise RuntimeError("Another deployment may still own the placement.")
     for source, writer in known.items():
       if source == operation["operation_id"] or (source in latest and latest[source]["coordinator"] == writer and latest[source]["phase"] == "completed"):
@@ -834,7 +837,7 @@ class _DauthDeploymentSecretsMixin:
       raise RuntimeError("The previous signed handoff history is pending.")
     established = {source: parent for source, (parent, child) in settled.items() if child["operation_id"] in lineage}
     handoff_history = {source: row for source, row in latest.items()
-                       if source not in settled and not (restoring and source in settled_placement and ended_ordinary_retirement(row))}
+                       if source not in settled and not (restoring and source in settled_placement and ended_before_placement_start(row))}
     if offline_delete or fallback:
       for source, parent in established.items():
         observed = latest.get(source) or {}
@@ -884,6 +887,24 @@ class _DauthDeploymentSecretsMixin:
       for parent in (*established.values(), *(row for row, _ in lineage.values())):
         # A late STOP can remove the remaining worker obligation without erasing the original attempt's grants.
         grants.update(_revision_ref(parent, attempt) for attempt in ("deploy", "restore"))
+    if failed_force_delete:
+      self._require_offline_delete_placement(job_id, operation, plan, pointer, require_placement_writer=False)
+      sources = operation.get("handoff_sources", {})
+      if sources != plan.get("handoff_sources") or offline_delete:
+        raise ValueError("Deletion changed the failed Force worker scope.")
+      bound = {}
+      for node, bindings in sources.items():
+        for binding in bindings:
+          row = latest.get(binding["source_operation_id"])
+          if row is None or not row.get("blocked_phase") or handoff_retirement(row)[1] != binding:
+            raise RuntimeError("The exact failed Force deletion history is unavailable.")
+          if row["coordinator"] != operation["coordinator"] and not canonical_delete_covers_retirement(
+              operation, plan, node, row, binding):
+            raise ValueError("Deletion changed the foreign retirement scope.")
+          bound.setdefault(node, []).append(row)
+          grants.update(_revision_ref(row, attempt) for attempt in ("deploy", "restore"))
+      if failed_force_delete_writer(self, bound, plan["canonical_record"]) != operation["coordinator"]:
+        raise ValueError("The failed Force writer and predecessor do not match the deletion.")
     if operation.get("current_placement_edit") is True:
       prior = plan.get("current_placement_pointer")
       restoring = operation["phase"] == "finalizing_recovery"
@@ -926,9 +947,11 @@ class _DauthDeploymentSecretsMixin:
         if independent_force and node not in affected:
           continue  # Keep off-placement worker obligations in pending so the protected scope still records them.
         foreign = [row for row in rows if row["coordinator"] != operation["coordinator"]]
-        if foreign and not independent_force and (not (offline_delete or fallback) or any(
+        if foreign and not independent_force and (not (offline_delete or fallback or failed_force_delete) or any(
             not ((row["operation_id"] in established and row.get("blocked_phase") == "retiring_previous")
-                 or (row["operation_id"] in lineage and row.get("blocked_phase") == "published_previous"))
+                 or (row["operation_id"] in lineage and row.get("blocked_phase") == "published_previous")
+                 or (failed_force_delete and canonical_delete_covers_retirement(
+                   operation, plan, node, row, handoff_retirement(row)[1])))
             for row in foreign)):
           raise ValueError("This handoff requires its original coordinator.")
         if operation["kind"] == "delete":
@@ -937,8 +960,9 @@ class _DauthDeploymentSecretsMixin:
               or sources != plan.get("handoff_sources", {}).get(node)
               or node not in plan["previous_configs"]):
             raise ValueError("The deletion omits an unresolved worker revision.")
-          for row in foreign:
-            grants.update(self._offline_delete_grants(job_id, operation, plan, node, row, historical_plans))
+          if offline_delete:
+            for row in foreign:
+              grants.update(self._offline_delete_grants(job_id, operation, plan, node, row, historical_plans))
         elif operation.get("mutation") != STATELESS_REPLACEMENT or node not in operation.get("reviewed_previous_nodes", []):
           raise ValueError("The signed placement review omits an unresolved worker.")
         elif action == "prepare":
@@ -1019,13 +1043,15 @@ class _DauthDeploymentSecretsMixin:
       raise ValueError("The deletion changed the exact offline retirement worker.")
     return {_revision_ref(source, attempt) for attempt in ("deploy", "restore")}
 
-  def _require_offline_delete_placement(self, job_id, operation, plan, pointer):
+  def _require_offline_delete_placement(self, job_id, operation, plan, pointer, *, require_placement_writer=True):
     """Scope historical grant erasure to the authorized writer of the saved job.
 
     Parameters
     ----------
     job_id, operation, plan, pointer
       Normalized job, signed deletion and plan, and current CStore pointer.
+    require_placement_writer : bool, optional
+      Require the canonical placement writer for a published replacement's historical scope.
 
     Returns
     -------
@@ -1049,6 +1075,8 @@ class _DauthDeploymentSecretsMixin:
         or pointer.get("EE_SENDER") != operation["coordinator"] or pointer.get("coordinator") != operation["coordinator"]
         or not self.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid):
       raise ValueError("The placement changed before historical deletion.")
+    if not require_placement_writer:
+      return  # Failed Force deletion separately authenticates the writer of the abandoned target.
     placement = (r1fs_documents.read_r1fs_document(self.r1fs, prior["plan_cid"], timeout=10, pin=False)
                  if prior.get("plan_cid") else {})
     if not isinstance(placement, dict):
@@ -1836,7 +1864,7 @@ class _DauthDeploymentSecretsMixin:
       raise ValueError("A signed deployment publication pointer is required.")
     replacing = operation.get("mutation") in STATELESS_MUTATIONS
     placement_predecessor = operation.get("predecessor_pointer_signature") if not replacing else None
-    guarded = placement_predecessor or operation.get("current_placement_edit") is True
+    guarded = uses_placement_publication(operation)  # Verify the same exact intents for own-oracle updates.
     restoring = operation["phase"] == "finalizing_recovery"
     deploy_pointer = operation.get("deploy_publication")
     generation = operation["target_revision"]
@@ -1989,7 +2017,7 @@ class _DauthDeploymentSecretsMixin:
     if replacing and not started:
       # Recheck after loading R1FS and immediately before the first write to custody.
       check_replacement_placement(self, operation)
-    bound_predecessor = operation.get("stateless_fallback") is True or placement_predecessor or operation.get("current_placement_edit") is True
+    bound_predecessor = operation.get("stateless_fallback") is True or placement_predecessor or guarded
     if bound_predecessor and self.chainstore_hget(hkey=POINTERS, key=job_id) != current:
       raise ValueError("The previous publication changed.")  # Recheck after validating the artifacts and before either custody write.
     if partial_restore and self._load_dauth_job_secret_bundle(job_id) != previous_write:

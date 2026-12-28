@@ -678,6 +678,71 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self.assertEqual([row["operation_id"] for row in outstanding_handoffs([tracked_force, mismatched_source])[SAVED]],
                      [force["operation_id"], mismatched_source["operation_id"]])
 
+  def test_delete_waits_for_expired_retirement_and_failed_force_target(self):
+    """Require both canonical retirement and scoped failed Force shutdown.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      The published job survives until both exact stops are confirmed.
+
+    Examples
+    --------
+    >>> case.test_delete_waits_for_expired_retirement_and_failed_force_target()  # doctest: +SKIP
+    """
+    pointer, _, force, plan = self._scenario(linked=False)
+    self.registered.append("0xoriginal")
+    retired = dict(
+      job_id=7, app_id="app", owner="owner", network="test", coordinator=self.old.address,
+      operation_id=pointer["operation_id"].split("-")[0] + "-ordinary", target_revision=2,
+      request_id="expired-ordinary", request_hash="fixture-retirement",
+      kind="update", nodes=[ALIAS], previous_nodes=[SAVED], previous_revision=1,
+      previous_pipeline_cid=pointer["pipeline_cid"], predecessor_pointer_signature=pointer["EE_SIGN"],
+      previous_instances={SAVED: required_instances(plan["handoff_previous"][SAVED])},
+      blocked_phase="retiring_previous", sequence=7, phase="completed", outcome="failed", recovery="blocked",
+      unconfirmed_nodes=[SAVED], error={"code": BLOCKED_OPERATION_ENDED},
+      plan_cid=self.state.blobs.add_json({"previous_configs": plan["handoff_previous"]}),
+    )
+    self._save_row(self.old, retired)
+    reference = retired["operation_id"] + ":deploy"
+    self.state.secrets[REVISIONS, f"7|{reference}|revoked"] = dict(job_id="7", revision=reference)
+    self.state.secrets[REVISIONS, f"7|{reference}"] = dict(job_id="7", revision=reference, revoked=True)
+    force["replacement_mode"] = "force_edit_v1"
+    self._save_row(self.new, force)
+    self._custody("prepare", force)  # Keep the actual prepared grant for the target that may still run.
+    force.update(phase="completed", outcome="failed", recovery="blocked", blocked_phase="stopping_failed_rollout",
+                 error={"code": BLOCKED_OPERATION_ENDED}, unconfirmed_nodes=[TARGET], dispatched_nodes=[TARGET],
+                 sequence=force["sequence"] + 1)
+    self._save_row(self.new, force)
+
+    request = dict(job_id=7, request_id="delete-after-dead-force", expected_revision=1)
+    with self.assertRaises(DeploymentConflictError):
+      self.new._find_request_operation(request, "owner", "update")
+    accepted = self.new._admit_delete_operation(request, {"escrow_owner": "owner"})
+    deletion = self.new._operation_records(operation_id=accepted["operation_id"])[accepted["operation_id"]]
+    self.new._advance_delete_operation(deletion)
+    commands = {node: cmd["DEEPLOY_OPERATION"] for node, cmd in self.new.commands}
+    self.assertEqual((commands[TARGET]["operation_id"], commands[TARGET]["action"]), (force["operation_id"], "stop"))
+    self.assertEqual((commands[SAVED]["operation_id"], commands[SAVED]["action"]), (deletion["operation_id"], "retire"))
+    report(self.state, deletion, "retire", "stopped")
+    self.new._advance_delete_operation(deletion)
+    self.assertEqual(self.state.public[POINTERS, "7"], pointer)
+    grant_key = REVISIONS, f"7|{force['operation_id']}:deploy"
+    self.assertFalse(self.state.secrets[grant_key].get("revoked", False))
+    report(self.state, dict(force, target_revision=force["target_revision"] - 1), "deploy", "stopped")
+    self.new._advance_delete_operation(deletion)
+    self.assertEqual(self.state.public[POINTERS, "7"], pointer)  # Reject a different target revision's STOP.
+    report(self.state, force, "deploy", "stopped")
+    self.new._advance_delete_operation(deletion)
+    self.assertTrue(self.state.public[POINTERS, "7"]["deleted"])
+    self.assertTrue(self.state.secrets[grant_key]["revoked"])
+    self.assertEqual(self.state.public[OPERATIONS_HKEY, f"{retired['operation_id']}|7"], retired)
+    self.assertEqual(self.state.public[OPERATIONS_HKEY, f"{force['operation_id']}|2"], force)
+
   def test_settings_after_fallback_still_allow_whole_job_delete(self):
     """Keep normal edit and delete available after a fallback settles every worker.
 
