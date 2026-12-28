@@ -244,6 +244,8 @@ def test_llm_failure_reasons_are_told_apart():
      "execution_authority_denied"),
     ({"errors": [{"code": "empty_response", "message": ""}]}, "provider_error"),
     ({"errors": [{"code": "missing_section", "message": "overall_posture"}]}, "validation_failed"),
+    *(({"errors": [{"code": code, "message": ""}]}, code) for code in (
+      "llm_call_timeout", "llm_agent_unreachable", "llm_window_too_small", "llm_provider_changed")),
   )
   for validation, expected in cases:
     owner = type("O", (), {"_last_structured_llm_validation": validation})()

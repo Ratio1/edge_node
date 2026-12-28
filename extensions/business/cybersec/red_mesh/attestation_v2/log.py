@@ -3,7 +3,7 @@
 Wire of `list_attestation_log` (docs/resources/redmesh/contracts/attestation-v2.md): names instead of numeric codes,
 and never the salt, body, cid or account id. A row is only what the outbox row already holds (no R1FS read); the
 engagement of a job's row comes from the tenant's checked job list the caller read. A row that names a file is checked
-against the file its item holds now (the caller's `files`), as every other anchor read is. Rows outside the five
+against the file its item holds now (the caller's `files`), as every other anchor read is. Rows outside the four
 public categories (cra, phishops) and the erased markers are left out; an owed agreement event is listed `pending`.
 The deployment-level certificate rows live under the pseudo-tenant `deployment`, not under a tenant, so no tenant's log
 lists them.
@@ -13,20 +13,21 @@ from datetime import datetime, timezone
 from ..repositories import JobStateRepository
 from ..tenancy.engagements import valid_engagement_id
 from . import codes
-from .outbox import attestation_dto, owed_event, row_file_sha256
+from .body import ANCHORED_LATER, _utc
+from .outbox import ANCHORED, attestation_dto, owed_event, row_file_sha256
 from .scan_events import stop_view
 
 MAX_LIMIT = 100
 PENDING = "pending"  # an event recorded whose anchor row is not written yet: no hash, no tx hash
 # the display keys each event shows, by (category, kind): what Navigator renders (`parseDisplay`), nothing else
 _DISPLAY_KEYS = {("signed_report", "uploaded"): ("pass", "revision"), ("scan", "stopped"): ("pass", "stopType"),
-                 ("scan", "completed"): ("pass",), ("review", "verdict"): ("pass", "revision", "verdict")}
-_DISPLAY_ENUMS = {"stopType": ("SOFT", "HARD", "UNKNOWN"), "verdict": ("approved", "rejected")}
+                 ("scan", "completed"): ("pass",)}
+_DISPLAY_ENUMS = {"stopType": ("SOFT", "HARD", "UNKNOWN")}
 _NAMES = {kind: {code: name for name, code in table.items()}
           for kind, table in (("category", codes.CATEGORY), ("event", codes.EVENT_TYPE), ("item", codes.ITEM_TYPE))}
-_PUBLIC_CATEGORIES = ("agreement", "signed_report", "scan", "review", "qualification")
+_PUBLIC_CATEGORIES = ("agreement", "signed_report", "scan", "qualification")
 _PUBLIC_ITEMS = {code for name, code in codes.ITEM_TYPE.items() if code < 100}
-_JOB_CATEGORIES = ("signed_report", "scan", "review")
+_JOB_CATEGORIES = ("signed_report", "scan")
 
 
 def valid_category(value):
@@ -43,6 +44,10 @@ def _display(value, category, kind):
   return shown or None
 
 
+def _iso(stamp):
+  return datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _owner_engagement(event_key):
   """The engagement an agreement file's key names (`<owner>:<document>:<event>:1`), else None."""
   owner = event_key.split(":", 1)[0]
@@ -57,7 +62,8 @@ def _public_row(owner, event_key, row, rows, jobs, files):
   if owed is not None:
     row = {"category": codes.CATEGORY["agreement"], "event_type": codes.EVENT_TYPE.get(owed.get("event_type")),
            "item_type": codes.ITEM_TYPE.get(owed.get("item_type")), "subject_id": owed.get("subject_id"),
-           "created_at": row.get("created_at")}
+           "created_at": row.get("created_at"),
+           "stored_at": int(_utc(owed["stored_at"]).timestamp()) if owed.get("stored_at") else row.get("created_at")}
     dto = {"status": PENDING}
   else:
     dto = attestation_dto(rows, event_key, files.get(event_key), owner)
@@ -70,7 +76,7 @@ def _public_row(owner, event_key, row, rows, jobs, files):
   if (category not in _PUBLIC_CATEGORIES or event is None or item not in _PUBLIC_ITEMS or dto is None
       or not isinstance(subject, str) or not subject or type(created) is not int):
     return None
-  # a signed report's subject is its report id `<job>:<pass>:<revision>` (contract §5); scan and review rows name the job
+  # a signed report's subject is its report id `<job>:<pass>:<revision>` (contract §5); scan rows name the job
   job_id = subject.rsplit(":", 2)[0] if category == "signed_report" else subject
   engagement = None
   if category == "agreement":
@@ -85,11 +91,14 @@ def _public_row(owner, event_key, row, rows, jobs, files):
       return None
     shown_display = {"stopType": stop["stopType"], "pass": stop["pass"]}
   display = _display(shown_display, category, event)
+  # RM-368: when the item was stored and when the chain attested it; a row written before these fields has neither
+  dates = {"storedAt": row.get("stored_at"), "anchoredAt": row.get("anchored_at") if dto["status"] == ANCHORED else None}
   return {"eventKey": event_key, "category": category, "kind": event, "itemType": _NAMES["item"][item],
           "subjectId": subject, **({"engagementId": engagement} if valid_engagement_id(engagement) else {}),
           **({"jobId": job_id} if category in _JOB_CATEGORIES else {}),
           **({"display": display} if display else {}), **dto,
-          "createdAt": datetime.fromtimestamp(created, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+          "createdAt": _iso(created), **{name: _iso(stamp) for name, stamp in dates.items() if type(stamp) is int},
+          **({"anchoredLater": True} if row.get(ANCHORED_LATER) is True else {})}
 
 
 def attestation_log(owner, tenant_id, jobs, *, offset, limit, engagement_id=None, category=None, files=None):
@@ -97,7 +106,9 @@ def attestation_log(owner, tenant_id, jobs, *, offset, limit, engagement_id=None
   `files()` answers `{event key: sha256}`, the file each item holds now; called only when a row names a file, and
   an anchor built from another file is listed as `mismatch`."""
   rows = JobStateRepository(owner).list_attest(tenant_id)
-  named = files is not None and any(isinstance(row, dict) and row.get("content_sha256") for row in rows.values())
+  named = files is not None and any(isinstance(row, dict) and row.get("content_sha256")
+                                    and _NAMES["category"].get(row.get("category")) in _PUBLIC_CATEGORIES
+                                    for row in rows.values())
   held = files() if named else {}
   shown = [public for key, row in rows.items() if isinstance(row, dict) and isinstance(key, str)
            for public in (_public_row(owner, key, row, rows, jobs, held),)

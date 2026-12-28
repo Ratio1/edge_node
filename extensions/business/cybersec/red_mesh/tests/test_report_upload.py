@@ -1534,9 +1534,9 @@ class TestForcePurgeOfSignedReports(unittest.TestCase):
       self.assertEqual(real(f"{base}:report_signed")["job-1:1:1"]["cid"], "QmSigned1")  # row and pointer stay
       self.assertIn("job-1", owner.hashes["inst"])
 
-  def test_a_signed_row_that_reads_none_at_settle_and_delete_is_kept_unless_its_anchor_is_released(self):
+  def test_a_signed_row_that_reads_none_at_settle_and_delete_is_kept_whether_or_not_its_anchor_is_released(self):
     from extensions.business.cybersec.red_mesh.services import control
-    for released, expected in ((None, "partial"), ({"status": "anchored"}, "success")):
+    for released in (None, {"status": "anchored"}):
       for purge in (lambda owner, record: control.purge_job(owner, "job-1")["status"],
                     lambda owner, record: ("partial" if control._force_purge_job(owner, "job-1", record, [])[1] else "success")):
         owner, record, base = self._owner(set())
@@ -1546,12 +1546,10 @@ class TestForcePurgeOfSignedReports(unittest.TestCase):
                                                               else row) for key, row in real(hkey, **kw).items()}
         with mock.patch.object(report_upload, "attestation_secret", return_value="0x" + "11" * 32), \
              mock.patch.object(report_upload, "known_anchor", return_value=released) as known:
-          self.assertEqual(purge(owner, record), expected, released)
+          self.assertEqual(purge(owner, record), "partial", released)
         self.assertEqual(known.call_args.args[1:3], (record["execution_binding"]["tenant_id"], "job-1:1:1"))
-        kept = real(f"{base}:report_signed").get("job-1:1:1")
-        self.assertEqual(kept is not None and kept["cid"] == "QmSigned1", released is None)
-        if released is None:  # PURGE-1: refused before the first delete, the readable archive included
-          self.assertEqual(owner.deleted, [])
+        self.assertEqual(real(f"{base}:report_signed")["job-1:1:1"]["cid"], "QmSigned1")
+        self.assertEqual(owner.deleted, [])  # PURGE-1: refused before the first delete, the readable archive included
 
   def test_a_keyless_partial_purge_that_tombstoned_a_signed_row_completes_after_a_key_is_enabled(self):
     from extensions.business.cybersec.red_mesh.services import control

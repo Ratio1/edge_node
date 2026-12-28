@@ -54,6 +54,9 @@ class ModelTestWorker:
   def stop(self):
     if self.stop_event:
       self.stop_event.set()
+    self._mark_canceled()
+
+  def _mark_canceled(self):
     self.state["canceled"] = True
     self.state["phase"] = MODEL_TEST_PHASE_CANCELED
     self.state["progress"] = 100.0
@@ -116,6 +119,9 @@ class ModelTestWorker:
         "overall_status": "failed",
         "cases": [],
       }
+    # RM-360: the runner knows nothing of `stop()`; what it returned, or its failure, must not undo the cancel.
+    if self.state.get("canceled"):
+      self._mark_canceled()
     self.state["done"] = True
 
   def _apply_progress_snapshot(self, snapshot):

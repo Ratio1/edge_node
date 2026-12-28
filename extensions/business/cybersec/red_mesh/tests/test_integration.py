@@ -769,6 +769,7 @@ class TestPhase12LiveProgress(unittest.TestCase):
     job_specs = {
       "job_id": "job-1",
       "target": "10.0.0.1",
+      "job_status": "RUNNING",
       "job_pass": 2,
       "launcher": "node-launcher",
       "launcher_alias": "rm1",
@@ -832,6 +833,7 @@ class TestPhase12LiveProgress(unittest.TestCase):
       "job_id": "job-1",
       "target": "10.0.0.1",
       "scan_type": "network",
+      "job_status": "RUNNING",
       "job_pass": 1,
       "launcher": "node-launcher",
       "launcher_alias": "rm1",
@@ -1915,13 +1917,14 @@ class TestPhase14Purge(unittest.TestCase):
     self.assertEqual(len(hset_calls), 2)  # the stop, then the SOC delivery status of the stop event
     saved_specs = hset_calls[0].kwargs["value"]
     self.assertEqual(saved_specs["job_status"], "STOPPED")
-    self.assertTrue(saved_specs["workers"]["node-A"]["finished"])
-    self.assertTrue(saved_specs["workers"]["node-A"]["canceled"])
+    # No thread of the job runs here, so the stop is confirmed; `canceled` with no report would read as unconfirmed.
+    self.assertEqual(saved_specs["workers"]["node-A"], {"finished": True})
 
     # Verify purge was called. The ledger is forwarded so a raise inside the purge cannot report
     # "nothing happened" after the workers were stopped and the SOC was told (RM-026 I1b B9); the
-    # snapshot is deliberately not forwarded, because the stop above just rewrote the record.
-    purge_mock.assert_called_once_with(plugin, "job-1", ledger=None)
+    # snapshot is deliberately not forwarded, because the stop above just rewrote the record; `known_job`
+    # only says that the record exists.
+    purge_mock.assert_called_once_with(plugin, "job-1", known_job=job_specs, ledger=None)
     self.assertEqual(result, purge_result)
 
   def test_stop_and_delete_refuses_a_stored_record_the_normalizer_refuses(self):
@@ -1979,7 +1982,7 @@ class TestPurgeAllJobs(unittest.TestCase):
     # attributes this class stubs and asserts against, with the historical one-argument shape.
     from extensions.business.cybersec.red_mesh.services import control as control_module
     for name in ("purge_job", "stop_and_delete_job"):
-      patcher = patch.object(control_module, name, (lambda n: (lambda owner, job_id: getattr(plugin, n)(job_id)))(name))
+      patcher = patch.object(control_module, name, (lambda n: (lambda owner, job_id, **_kwargs: getattr(plugin, n)(job_id)))(name))
       patcher.start()
       self.addCleanup(patcher.stop)
     plugin.cfg_instance_id = "test-instance"

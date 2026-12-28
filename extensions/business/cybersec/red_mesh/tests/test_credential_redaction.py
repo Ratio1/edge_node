@@ -6,6 +6,7 @@ The module had no test of its own before RM-064's closeout; its behaviour was
 pinned only indirectly through `_redact_report`.
 """
 
+import time
 import unittest
 
 from extensions.business.cybersec.red_mesh.credential_redaction import (
@@ -129,6 +130,21 @@ class TestGuards(unittest.TestCase):
     out = redact_credential_text("Accepted credential: root:toor, then on host.test:22 the banner")
     self.assertNotIn("toor", out)
     self.assertIn("host.test:22", out)
+
+  def test_long_hostile_text_is_masked_in_linear_time(self):
+    pairs = 4_000
+    started = time.monotonic()
+    for lead in ("accepted credentials", "default credentials", "weak credential accepted"):
+      redact_credential_text(f"{lead}{' ' * 32_000}!")
+    out = redact_credential_text("Weak credentials " + ", ".join(f"u{i}:pw{i}" for i in range(pairs)))
+    self.assertLess(time.monotonic() - started, 3)
+    self.assertEqual(out, "Weak credentials " + ", ".join(f"u{i}:***" for i in range(pairs)))
+
+  def test_every_separator_after_the_lead_phrase_is_still_recognised(self):
+    for gap in (" ", "   ", ": ", " : ", " = ", "=", ":\n  ", " accepted: "):
+      with self.subTest(gap=gap):
+        self.assertEqual(redact_credential_text(f"Accepted credentials{gap}root:toor"),
+                         f"Accepted credentials{gap}root:***")
 
   def test_non_strings_pass_through(self):
     for value in (None, 7, ["a:b"], {"k": "v"}):
