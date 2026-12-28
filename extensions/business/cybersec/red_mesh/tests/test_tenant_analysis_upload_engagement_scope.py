@@ -47,6 +47,9 @@ ENDPOINTS = (
   ("reject_report", {"expected_review_revision": 1, "note": "not yet"},
    ("tenant_admin", "tenant_pentester", "super_pentester", "super_tenant_admin"),
    ("tenant_admin", "tenant_pentester")),
+  ("upload_reviewed_report", {"pdf_b64": "", "pdf_name": "reviewed.pdf"},
+   ("tenant_admin", "tenant_pentester", "super_pentester", "super_tenant_admin"),
+   ("tenant_admin", "tenant_pentester")),
 )
 ALL_ROLES = ("tenant_user", "tenant_pentester", "tenant_admin", "super_pentester",
              "super_tenant_admin")
@@ -65,7 +68,7 @@ def invoke(fixture, name, extra, *, tenant_id):
   is about the denial.
   """
   method = getattr(fixture.Plugin, name)
-  if name in ("approve_report", "reject_report"):
+  if name in ("approve_report", "reject_report", "upload_reviewed_report"):
     # The caller is a designated reviewer: these tests are about the role and the switch.
     designate_reviewer(fixture)
   arguments = dict(extra, request_actor=fixture.actor, tenant_id=tenant_id)
@@ -82,7 +85,7 @@ def no_effects(fixture):
   """Canary on every irreversible symbol these endpoints call, bound where the plugin reads it."""
   module = sys.modules[fixture.Plugin.__module__]
   names = ("stop_monitoring", "delete_engagement_data", "collect_engagement_document_cids",
-           "store_authorization_document", "approve_report", "reject_report")
+           "store_authorization_document", "approve_report", "reject_report", "upload_reviewed_report")
   for name in names:
     assert hasattr(module, name), "the plugin no longer imports %s; the canary is vacuous" % name
   return patch.multiple(module, **{name: Mock(side_effect=RuntimeError("effect ran"))

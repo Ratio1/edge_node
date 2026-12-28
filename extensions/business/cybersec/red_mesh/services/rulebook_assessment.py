@@ -1291,7 +1291,7 @@ def _effective_review_state(pending, latest_reference, review):
 
 
 def current_rulebook_submission(owner, job_id, job_specs, profile_id=DEFAULT_RULEBOOK_PROFILE_ID):
-  """What the report review's approve gate needs to know about the NIS2 review (RM-088).
+  """What the report review's recommendations need to know about the NIS2 review (RM-088, RM-348).
 
   Returns `None` when NIS2 is not in play for the job: no generated assessment
   on the record, no review row and no submission (a review can be drafted and
@@ -1299,7 +1299,7 @@ def current_rulebook_submission(owner, job_id, job_specs, profile_id=DEFAULT_RUL
   `{profile_id, assessment_pass_nr, submission}`, where `submission` is
   `{pass_nr, revision, cid}` of the latest submission while the review is
   effectively submitted, else `None`. Reads CStore only, never an artifact.
-  An unreadable review or registry reads as not submitted: the gate stays shut.
+  An unreadable review or registry reads as not submitted, which the report review recommends but does not require.
   """
   profile = _profile(profile_id)
   if not profile:

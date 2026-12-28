@@ -8,10 +8,11 @@ formats, the stored-record validators, the completeness rule and the DTOs; no st
 (contract: `onboarding-drafts.md` §Several contracts per tenant). The two lineage keys
 (`supersedes`, `superseded_by`) are defined here and written `null` until step 3.
 """
+from datetime import date, timezone
 import re
 
 from .drafts import (DOC_REF_KEYS, ITEM_STATES, _UUID, _effective_date, _nonempty_text, _same, normalize_nodes,
-                     normalize_note, valid_generated)
+                     normalize_note, term_stale, valid_generated)
 from .engagements import valid_doc_ref
 
 FIRST_CONTRACT_ID = "c_1"
@@ -21,7 +22,7 @@ _CONTRACT_ID = re.compile(r"c_[1-9][0-9]*\Z")
 FIELDS = ("tenant_id", "contract_id", "request_id", "state", "document", "generated", "effective_from",
           "effective_until", "nodes", "note", "supersedes", "created_by", "created_at", "updated_by", "updated_at")
 _CHANGES = ("state", "effective_from", "effective_until", "nodes", "note")
-# The `contracts[c_<n>]` block an activation writes on the tenant row.
+# The `contracts[c_<n>]` block an activation writes on the tenant row; `committed_at` (RM-339) is optional.
 BLOCK_FIELDS = ("contract", "contract_generated", "effective_from", "effective_until", "nodes", "note",
                 "activated_by", "activated_at", "supersedes", "superseded_by")
 
@@ -92,11 +93,12 @@ def document_refs(row):
 
 
 def contract_stale(row):
-  """As `drafts.contract_stale`: the generated pack printed other nodes or another note (RM-249), or a
+  """As `drafts.contract_stale`: the generated pack printed other nodes, another note (RM-249) or other dates, or a
   signed copy has no generated pack behind it. A row or pack without `note` has none."""
   if row["generated"] is None:
     return row["state"] == "signed"
-  return row["generated"].get("nodes") != row["nodes"] or row["generated"].get("note") != row.get("note")
+  return (row["generated"].get("nodes") != row["nodes"] or row["generated"].get("note") != row.get("note")
+          or term_stale(row))
 
 
 def completeness(row):
@@ -150,7 +152,8 @@ def valid_block(contract_id, value, valid_contract):
   """A `contracts[c_<n>]` block on the tenant row, as `activate_tenant_contract` writes it.
   `valid_contract` is the administration's stored-ref check."""
   return (valid_contract_id(contract_id) and contract_id != FIRST_CONTRACT_ID
-          and isinstance(value, dict) and set(value) in (set(BLOCK_FIELDS), set(BLOCK_FIELDS) - {"note"})
+          and isinstance(value, dict) and set(value) - {"committed_at"} in (set(BLOCK_FIELDS), set(BLOCK_FIELDS) - {"note"})
+          and ("committed_at" not in value or _nonempty_text(value["committed_at"]))
           and valid_contract(value["contract"])
           and (value["contract_generated"] is None or valid_generated(value["contract_generated"], with_nodes=True))
           and _same(_effective_date, value["effective_from"]) and _same(_effective_date, value["effective_until"])
@@ -175,11 +178,26 @@ def in_force(blocks):
   return open_ids[-1] if open_ids else FIRST_CONTRACT_ID
 
 
+def term_refusal(term, now):
+  """RM-358: why `now` is outside a contract's term, or None inside it. The dates are UTC calendar days and
+  `effective_until` is included; a missing date refuses nothing on its side."""
+  today = now.astimezone(timezone.utc).date()
+  start, end = term.get("effective_from"), term.get("effective_until")
+  if start and today < date.fromisoformat(start):
+    return "contract_not_yet_effective"
+  if end and today > date.fromisoformat(end):
+    return "contract_expired"
+  return None
+
+
 def contract_entry(contract_id, contract, generated, effective, nodes, supersedes, superseded_by, archived=False):
-  """One entry of the member-visible `contracts` list: hashes and dates, never a file name or ref."""
+  """One entry of the member-visible `contracts` list: hashes and dates, never a file name or ref.
+  RM-343: a node whose IP the pack printed carries it as `ip`."""
+  node_ips = (generated or {}).get("node_ips") or {}
   return {"contractId": contract_id, "state": "archived" if archived else "active", "sha256": contract["sha256"],
           "effectiveFrom": effective.get("effective_from"), "effectiveUntil": effective.get("effective_until"),
-          "nodes": [{"nodeAddress": entry["node_address"], "mode": entry["mode"]} for entry in nodes],
+          "nodes": [{"nodeAddress": entry["node_address"], "mode": entry["mode"],
+                    **({"ip": node_ips[entry["node_address"]]} if entry["node_address"] in node_ips else {})} for entry in nodes],
           "generatedSha256": None if generated is None else generated["sha256"],
           "supersedes": supersedes, "supersededBy": superseded_by}
 

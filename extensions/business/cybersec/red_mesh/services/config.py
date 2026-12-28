@@ -1,3 +1,4 @@
+from copy import deepcopy
 from math import isfinite
 from urllib.parse import urlsplit
 
@@ -100,22 +101,9 @@ def resolve_config_block(owner, block_name, defaults, normalizer=None, override=
   return merged
 
 
+# The only LLM setting of this plugin: provider, model, timeout and window are read from the LLM agent.
 DEFAULT_LLM_AGENT_CONFIG = {
   "ENABLED": False,
-  "TIMEOUT": 120.0,
-  # RM-217: per-chunk HTTP timeout for local structured narrative calls. A 768-token chunk takes
-  # ~200 s on a 4-vCPU node. Keep it below both LLM Agent API timeouts: REQUEST_TIMEOUT (HTTP front)
-  # and REQUEST_TIMEOUT_SECONDS (model call).
-  "LOCAL_STRUCTURED_CHUNK_TIMEOUT": 270.0,
-  "AUTO_ANALYSIS_TYPE": "security_assessment",
-  "PROVIDER": "local",
-  "MODEL": "CyberSecQwen-4B.Q4_K_M.gguf",
-  "PROMPT_PROFILE": "auto",
-  "LOCAL_PROMPT_PROFILE": "local_cybersecqwen_quota_v1",
-  "REMOTE_PROMPT_PROFILE": "remote_rich_v1",
-  "STRUCTURED_MAX_FINDINGS": 6,
-  "STRUCTURED_MAX_TOKENS": 2048,
-  "STRUCTURED_TEMPERATURE": None,
 }
 
 DEFAULT_ATTESTATION_CONFIG = {
@@ -123,6 +111,12 @@ DEFAULT_ATTESTATION_CONFIG = {
   "PRIVATE_KEY": "",
   "MIN_SECONDS_BETWEEN_SUBMITS": 86400.0,
   "RETRIES": 2,
+  # RM-345: the deployment's registry (Ratio1 `attestation-sc`). No registry address: anchors stay queued.
+  "REGISTRY_ADDRESS": "",
+  "CHAIN_ID": 0,  # 84532 Base Sepolia, 8453 Base
+  "RPC_URL": "",  # empty: the public RPC of CHAIN_ID
+  "FACTORY_ADDRESS": "",  # optional pinned factory: the start check refuses a registry it did not create
+  "SALT_SECRET": "",  # key of the event salts; empty: the attestation key
 }
 
 # The `DEMO` block holds what the edge does on behalf of the Navigator's Demo, one sub-block per
@@ -133,6 +127,8 @@ DEMO_ATTESTATION_NETWORKS = ("testnet", "devnet")
 DEFAULT_DEMO_ATTESTATION_CONFIG = {
   "ENABLED": False,
   "PRIVATE_KEY": "",
+  "REGISTRY_ADDRESS": "",  # RM-345: the Demo wallet's registry on Base Sepolia
+  "RPC_URL": "",  # empty: the public Base Sepolia RPC
   "NETWORK": "testnet",
   "RETRIES": 2,
   "SETTLE_SECONDS": 5.0,
@@ -271,7 +267,6 @@ _TRUST_PROFILES = {"restricted_redacted", "internal_soc", "custom"}
 _TLP_VALUES = {"clear", "green", "amber", "amber_strict", "red"}
 _STIX_INDICATOR_MODES = {"ioc_only", "never", "all"}
 _SEVERITY_LEVELS = {"CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"}
-_LLM_PROVIDER_PATHS = {"local", "remote", "openai", "anthropic", "auto"}
 
 
 def _normalized_choice(value, allowed, default):
@@ -331,95 +326,9 @@ def _safe_http_url(value):
 
 
 def get_llm_agent_config(owner):
-  """Return normalized LLM agent integration config."""
+  """Return normalized LLM agent integration config: the `ENABLED` switch only."""
   def _normalize(merged, defaults):
-    enabled = bool(merged.get("ENABLED", defaults["ENABLED"]))
-
-    try:
-      timeout = float(merged.get("TIMEOUT", defaults["TIMEOUT"]))
-    except (TypeError, ValueError):
-      timeout = defaults["TIMEOUT"]
-    if timeout <= 0:
-      timeout = defaults["TIMEOUT"]
-
-    try:
-      chunk_timeout = float(
-        merged.get("LOCAL_STRUCTURED_CHUNK_TIMEOUT", defaults["LOCAL_STRUCTURED_CHUNK_TIMEOUT"])
-      )
-    except (TypeError, ValueError):
-      chunk_timeout = defaults["LOCAL_STRUCTURED_CHUNK_TIMEOUT"]
-    if not isfinite(chunk_timeout) or chunk_timeout <= 0:
-      chunk_timeout = defaults["LOCAL_STRUCTURED_CHUNK_TIMEOUT"]
-    chunk_timeout = min(chunk_timeout, 1800.0)
-
-    analysis_type = str(
-      merged.get("AUTO_ANALYSIS_TYPE") or defaults["AUTO_ANALYSIS_TYPE"]
-    ).strip() or defaults["AUTO_ANALYSIS_TYPE"]
-
-    provider = _normalized_choice(
-      merged.get("PROVIDER") or merged.get("LLM_PROVIDER"),
-      _LLM_PROVIDER_PATHS,
-      defaults["PROVIDER"],
-    )
-    model_value = merged.get("MODEL")
-    if (
-      (not model_value or model_value == defaults["MODEL"])
-      and merged.get("LOCAL_LLM_MODEL")
-    ):
-      model_value = merged.get("LOCAL_LLM_MODEL")
-    model = str(model_value or defaults["MODEL"]).strip() or defaults["MODEL"]
-
-    try:
-      structured_max_findings = int(
-        merged.get("STRUCTURED_MAX_FINDINGS", defaults["STRUCTURED_MAX_FINDINGS"])
-      )
-    except (TypeError, ValueError):
-      structured_max_findings = defaults["STRUCTURED_MAX_FINDINGS"]
-    structured_max_findings = max(1, min(structured_max_findings, 24))
-
-    try:
-      structured_max_tokens = int(
-        merged.get("STRUCTURED_MAX_TOKENS", defaults["STRUCTURED_MAX_TOKENS"])
-      )
-    except (TypeError, ValueError):
-      structured_max_tokens = defaults["STRUCTURED_MAX_TOKENS"]
-    structured_max_tokens = max(64, min(structured_max_tokens, 4096))
-
-    prompt_profile = str(
-      merged.get("PROMPT_PROFILE") or defaults["PROMPT_PROFILE"]
-    ).strip().lower() or defaults["PROMPT_PROFILE"]
-    local_prompt_profile = str(
-      merged.get("LOCAL_PROMPT_PROFILE") or defaults["LOCAL_PROMPT_PROFILE"]
-    ).strip().lower() or defaults["LOCAL_PROMPT_PROFILE"]
-    remote_prompt_profile = str(
-      merged.get("REMOTE_PROMPT_PROFILE") or defaults["REMOTE_PROMPT_PROFILE"]
-    ).strip().lower() or defaults["REMOTE_PROMPT_PROFILE"]
-
-    structured_temperature = merged.get("STRUCTURED_TEMPERATURE", defaults["STRUCTURED_TEMPERATURE"])
-    if structured_temperature in (None, ""):
-      structured_temperature = defaults["STRUCTURED_TEMPERATURE"]
-    else:
-      try:
-        structured_temperature = float(structured_temperature)
-      except (TypeError, ValueError):
-        structured_temperature = defaults["STRUCTURED_TEMPERATURE"]
-      if structured_temperature is not None:
-        structured_temperature = max(0.0, min(structured_temperature, 2.0))
-
-    return {
-      "ENABLED": enabled,
-      "TIMEOUT": timeout,
-      "LOCAL_STRUCTURED_CHUNK_TIMEOUT": chunk_timeout,
-      "AUTO_ANALYSIS_TYPE": analysis_type,
-      "PROVIDER": provider,
-      "MODEL": model,
-      "PROMPT_PROFILE": prompt_profile,
-      "LOCAL_PROMPT_PROFILE": local_prompt_profile,
-      "REMOTE_PROMPT_PROFILE": remote_prompt_profile,
-      "STRUCTURED_MAX_FINDINGS": structured_max_findings,
-      "STRUCTURED_MAX_TOKENS": structured_max_tokens,
-      "STRUCTURED_TEMPERATURE": structured_temperature,
-    }
+    return {"ENABLED": config_flag(merged.get("ENABLED"), defaults["ENABLED"])}
 
   return resolve_config_block(
     owner,
@@ -427,6 +336,56 @@ def get_llm_agent_config(owner):
     DEFAULT_LLM_AGENT_CONFIG,
     normalizer=_normalize,
   )
+
+
+def configured_layers(owner):
+  """
+  The settings set on the plugin instance: (card, node), with upper-case keys.
+
+  `card` holds the instance configuration. `node` holds it over the node environment
+  (`PLUGINS_ENVIRONMENT`), in the order the framework merges them. PER_NODE_CONFIG is applied to both.
+  """
+  card = owner.get_upstream_config() or {}
+  cached = owner.__dict__.get("_configured_layers_cache")
+  # Only after an edit: the framework logs each time it applies PER_NODE_CONFIG.
+  if cached is None or cached[0] != card:
+    own = {str(key).upper(): value for key, value in card.items()}
+    env = {str(key).upper(): value for key, value in (getattr(owner, "_environment_variables", None) or {}).items()}
+    merged = {**env, **own}
+    materialized = owner._materialize_per_node_config(own)
+    node = owner._materialize_per_node_config(merged) if env else materialized
+    cached = owner._configured_layers_cache = (deepcopy(card), materialized, node)
+  return cached[1], cached[2]
+
+
+def setting_source(owner, key, active, default):
+  """Name where the active value of a setting comes from: `card`, `node` or `default`."""
+  card, node = configured_layers(owner)
+  if key in card and card[key] == active:
+    return "card"
+  if key in node and node[key] == active:
+    return "node"
+  # The framework merges an edit over the current configuration, so a key removed from the card
+  # keeps its value until a restart.
+  return "default" if active == default else "card"
+
+
+def ignored_llm_keys(upstream):
+  """Names of the LLM keys on the plugin's own card that have no effect here, never their values.
+
+  `upstream` is the card as deployed, not the merged config, which also holds inherited defaults.
+  """
+  if not isinstance(upstream, dict):
+    return []
+  ignored = []
+  for key, value in upstream.items():
+    name = str(key).upper()
+    if name == "LLM_AGENT":
+      if isinstance(value, dict):
+        ignored += [f"LLM_AGENT.{str(k).upper()}" for k in value if str(k).upper() not in DEFAULT_LLM_AGENT_CONFIG]
+    elif "LLM" in name or name == "MODEL_N_CTX":
+      ignored.append(name)
+  return sorted(ignored)
 
 
 def config_flag(value, default):
@@ -484,11 +443,25 @@ def get_attestation_config(owner):
     if retries < 0:
       retries = defaults["RETRIES"]
 
+    try:
+      chain_id = int(merged.get("CHAIN_ID") or 0)
+    except (TypeError, ValueError):
+      chain_id = 0
+
+    def text(name):
+      value = merged.get(name)
+      return value.strip() if isinstance(value, str) else ""
+
     return {
       "ENABLED": enabled,
       "PRIVATE_KEY": private_key,
       "MIN_SECONDS_BETWEEN_SUBMITS": min_seconds,
       "RETRIES": retries,
+      "REGISTRY_ADDRESS": text("REGISTRY_ADDRESS"),
+      "CHAIN_ID": max(chain_id, 0),
+      "RPC_URL": text("RPC_URL"),
+      "FACTORY_ADDRESS": text("FACTORY_ADDRESS"),
+      "SALT_SECRET": text("SALT_SECRET"),
     }
 
   return resolve_config_block(
@@ -520,9 +493,12 @@ def get_demo_attestation_config(owner):
       settle_seconds = float(merged.get("SETTLE_SECONDS", defaults["SETTLE_SECONDS"]))
     except (TypeError, ValueError):
       settle_seconds = defaults["SETTLE_SECONDS"]
+    text = lambda name: merged[name].strip() if isinstance(merged.get(name), str) else ""
     return {
       "ENABLED": config_flag(merged.get("ENABLED"), defaults["ENABLED"]),
       "PRIVATE_KEY": private_key,
+      "REGISTRY_ADDRESS": text("REGISTRY_ADDRESS"),
+      "RPC_URL": text("RPC_URL"),
       "NETWORK": network,
       "RETRIES": max(retries, 1),
       "SETTLE_SECONDS": settle_seconds if settle_seconds >= 0 else defaults["SETTLE_SECONDS"],

@@ -295,6 +295,8 @@ class _LiveProgressMixin:
 
       # Look up pass number from CStore
       job_specs = self.chainstore_hget(hkey=self.cfg_instance_id, key=job_id)
+      if job_specs is None:  # deleted, or unreadable this time: a row now could outlive the job
+        continue
       pass_nr = 1
       assignment_revision = 1
       if isinstance(job_specs, dict):
@@ -310,6 +312,7 @@ class _LiveProgressMixin:
       first_seen_live_at = live_meta.get("first_seen_live_at", started_at)
       last_seen_at = now
       assignment_revision_seen = live_meta.get("assignment_revision_seen", assignment_revision)
+      pass_nr = live_meta.get("pass_nr", pass_nr)
 
       # Merge metrics from all local threads
       merged_metrics = worker_metrics[0] if len(worker_metrics) == 1 else self._merge_worker_metrics(worker_metrics)
@@ -358,7 +361,7 @@ class _LiveProgressMixin:
     now = self.time()
     ee_addr = self.ee_addr
     raw_job_specs = self.chainstore_hget(hkey=self.cfg_instance_id, key=job_id)
-    pass_nr = 1
+    pass_nr = (live_meta or {}).get("pass_nr", 1)  # for a read that failed
     worker_entry = {}
     if isinstance(raw_job_specs, dict):
       pass_nr = raw_job_specs.get("job_pass", 1)
@@ -372,6 +375,7 @@ class _LiveProgressMixin:
     started_at = live_meta.get("started_at", now)
     first_seen_live_at = live_meta.get("first_seen_live_at", started_at)
     assignment_revision_seen = live_meta.get("assignment_revision_seen", assignment_revision)
+    pass_nr = live_meta.get("pass_nr", pass_nr)
 
     total_scanned = 0
     total_ports = 0
@@ -437,6 +441,8 @@ class _LiveProgressMixin:
       first_seen_live_at=first_seen_live_at,
       last_seen_at=now,
       finished=True,
+      canceled=any(bool(state.get("canceled")) for state in (
+        getattr(worker, "state", None) for worker in (local_workers or {}).values()) if isinstance(state, dict)),
       report_cid=report_cid,
       live_metrics=live_metrics,
       threads=thread_entries if len(thread_entries) > 1 else None,

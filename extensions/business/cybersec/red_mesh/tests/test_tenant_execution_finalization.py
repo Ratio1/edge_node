@@ -1,5 +1,6 @@
 """Execution guards through the real finalization, aggregation and provider path."""
 from concurrent.futures import Future
+from types import SimpleNamespace
 from copy import deepcopy
 import json
 import unittest
@@ -48,6 +49,9 @@ class MemoryArtifacts:
     return cid
 
 
+AGENT_STATUS = {"status": "ok", "config": {"provider": "remote", "model": "remote-model", "model_n_ctx": None}}
+
+
 class QueuedExecutor:
   def __init__(self):
     self.submissions = []
@@ -73,18 +77,16 @@ class FinalizationOwner(_RedMeshLlmAgentMixin, _ReportMixin, _RiskScoringMixin):
     self.ee_addr = "node-a"
     self.ee_id = "node-a"
     self.cfg_instance_id = "deployment"
-    self.cfg_llm_agent = {"ENABLED": True, "PROVIDER": "remote", "MODEL": "deepseek-chat"}
+    self.cfg_llm_agent = {"ENABLED": True}
     self.cfg_monitor_interval = 60
     self.cfg_monitor_jitter = 0
     self.cfg_event_export = {"ENABLED": False}
     self.cfg_wazuh = {"ENABLED": False}
-    self.REDMESH_ATTESTATION_NETWORK = "fixture"
     self.current_allowed = True
     self.new_pass_allowed = True
     self.authority_checks = []
     self.executor = QueuedExecutor()
     self.provider_calls = []
-    self.attestations = []
     self.archives = []
     self.completed_jobs_reports = {}
     self.lst_completed_jobs = []
@@ -116,6 +118,10 @@ class FinalizationOwner(_RedMeshLlmAgentMixin, _ReportMixin, _RiskScoringMixin):
   Pd = P
   _log_audit_event = P
   _clear_live_progress = P
+
+  def _execution_service(self):
+    # The job's engagement, without a host credential for its asset.
+    return SimpleNamespace(store=SimpleNamespace(get=lambda *_key: {}))
 
   def time(self):
     return 100
@@ -149,7 +155,8 @@ class FinalizationOwner(_RedMeshLlmAgentMixin, _ReportMixin, _RiskScoringMixin):
     return 1
 
   def _emit_timeline_event(self, job_specs, event, label, **kwargs):
-    job_specs["timeline"].append({"type": event, "label": label, "meta": kwargs.get("meta") or {}})
+    job_specs["timeline"].append({"type": event, "label": label, "meta": kwargs.get("meta") or {},
+                                  "actor_type": kwargs.get("actor_type")})
 
   def _build_job_archive(self, key, job_specs):
     self.archives.append(deepcopy(job_specs))
@@ -158,12 +165,22 @@ class FinalizationOwner(_RedMeshLlmAgentMixin, _ReportMixin, _RiskScoringMixin):
   def _get_manual_analysis_executor(self):
     return self.executor
 
-  def _submit_redmesh_test_attestation(self, **kwargs):
-    self.attestations.append(kwargs)
-    return {"tx_hash": "fixture-transaction"}
+  def semaphore_get_env(self):
+    return {"API_IP": "provider.example", "API_PORT": "8080"}
+
+  def _semaphore_get_keys(self):
+    return ["llm_agent"]
+
+  def get_upstream_config(self):
+    return {"LLM_AGENT": self.cfg_llm_agent}
+
+  def _materialize_per_node_config(self, config):
+    return config
 
   def _call_llm_agent_api(self, **kwargs):
     self.provider_calls.append(kwargs)
+    if kwargs["endpoint"] == "/status":
+      return deepcopy(AGENT_STATUS)
     return {"choices": [{"message": {"content": json.dumps({
       "executive_headline": "Verified exposure needs remediation.",
       "background_draft": "Authorized external assessment.",
@@ -190,6 +207,25 @@ class TestTenantExecutionFinalization(unittest.TestCase):
     self.assertEqual(len(owner.job["pass_reports"]), 1)
     self.assertIn("worker-report", owner.r1fs.reads)
     self.assertEqual(owner.archives[0]["execution_binding"], execution_binding())
+
+  def test_the_analysis_step_changes_no_worker_count_or_signature(self):
+    def worker_reports(analysis):
+      owner = FinalizationOwner()
+      owner.cfg_llm_agent = {"ENABLED": analysis}
+      finding = {"title": "Exposed service", "severity": "HIGH", "confidence": "certain"}
+      owner.r1fs.values["worker-report"].update(
+        # two threads of the node report one finding; the aggregate keeps one
+        service_info={"443": {"_probe": {"findings": [dict(finding, _source_worker_id=w) for w in ("w1", "w2")]}}})
+      maybe_finalize_pass(owner)
+      if analysis:
+        owner.executor.run()
+        maybe_finalize_pass(owner)
+      self.assertEqual(owner.job["job_status"], "FINALIZED")
+      return owner.r1fs.values[owner.job["pass_reports"][0]["report_cid"]]["worker_reports"]
+
+    without = worker_reports(False)
+    self.assertEqual(without["node-a"]["nr_findings"], 2)
+    self.assertEqual(worker_reports(True), without)
 
   def test_new_pass_denial_preserves_finished_assignments_and_reports(self):
     owner = FinalizationOwner(continuous=True)
@@ -229,7 +265,7 @@ class TestTenantExecutionFinalization(unittest.TestCase):
     owner = FinalizationOwner()
     maybe_finalize_pass(owner)
     owner.executor.run()
-    self.assertTrue(owner.provider_calls)
+    self.assertIn("/chat", [call["endpoint"] for call in owner.provider_calls])
     owner.job["job_revision"] += 1
 
     maybe_finalize_pass(owner)
@@ -250,7 +286,7 @@ class TestTenantExecutionFinalization(unittest.TestCase):
     self.assertEqual(owner.provider_calls, [])
     self.assertEqual(len(owner.job["pass_reports"]), 1)
 
-  def test_denied_bound_finalization_sends_neither_attestation_nor_soc_events(self):
+  def test_denied_bound_finalization_sends_no_soc_events(self):
     owner = FinalizationOwner()
     owner.current_allowed = False
     owner.job["blockchain_attestation_enabled"] = True
@@ -258,7 +294,6 @@ class TestTenantExecutionFinalization(unittest.TestCase):
     owner.cfg_wazuh_export = {"ENABLED": True, "MODE": "syslog", "SYSLOG_HOST": "192.0.2.20"}
     with patch("extensions.business.cybersec.red_mesh.services.log_export.socket.socket") as socket:
       maybe_finalize_pass(owner)
-      self.assertEqual(owner.attestations, [])
       socket.return_value.__enter__.return_value.sendto.assert_not_called()
     self.assertEqual(len(owner.job["pass_reports"]), 1)
 
@@ -266,33 +301,23 @@ class TestTenantExecutionFinalization(unittest.TestCase):
     class ProviderTransportOwner(FinalizationOwner):
       _call_llm_agent_api = _RedMeshLlmAgentMixin._call_llm_agent_api
     owner = ProviderTransportOwner()
-    owner.cfg_llm_agent_api_host = "provider.example"
-    owner.cfg_llm_agent_api_port = 8080
-    owner.cfg_llm_api_retries = 2
     maybe_finalize_pass(owner)
 
-    def revoke_after_response(*args, **kwargs):
+    def revoke_after_response(method, url, **kwargs):
+      if url.endswith("/status"):
+        return status
       owner.current_allowed = False
       response = requests.Response()
       response.status_code = 503
       response._content = b'{"error":"unavailable"}'
       return response
 
-    with patch("requests.post", side_effect=revoke_after_response) as post:
+    status = requests.Response()
+    status.status_code = 200
+    status._content = json.dumps(AGENT_STATUS).encode()
+    with patch("requests.Session.request", side_effect=revoke_after_response) as request:
       owner.executor.run()
-      self.assertEqual(post.call_count, 1)
-
-  def test_finalization_effects_recheck_the_current_owner_after_local_storage(self):
-    owner = FinalizationOwner()
-    owner.cfg_llm_agent["ENABLED"] = False
-    owner.job["blockchain_attestation_enabled"] = True
-    def change_owner():
-      owner.job["launcher"] = "node-b"
-    owner.r1fs.after_write = change_owner
-
-    maybe_finalize_pass(owner)
-
-    self.assertEqual(len(owner.attestations), 0)
+      self.assertEqual([call.args[0] for call in request.call_args_list], ["GET", "POST"])
 
   def test_completed_analysis_is_rechecked_immediately_before_pass_publication(self):
     owner = FinalizationOwner()

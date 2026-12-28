@@ -11,8 +11,10 @@ from uuid import uuid4
 from extensions.business.cybersec.red_mesh.worker import transport_guard
 from .test_roe_targeting import network
 from .asset_fixture import pick
+from .engagement_fixture import legacy_plugin_engagement
 from .test_engagement_drafts import COMPLETE, _EngagementDraftCase, ok, refused
-from .test_supporting_documents import PNG_A, _SupportingCase
+from .signed_pdf_fixture import signed_variant
+from .test_supporting_documents import _SupportingCase
 
 RULES = {"hosts": ["198.51.100.66"], "cidrs": ["203.0.113.0/24"]}
 
@@ -92,8 +94,8 @@ class TestAgreementClearsConditional(_SupportingCase):
     super().setUp()
     self.tenant_id, _ = self.scenario()
     self.asset = self.asset_in(self.tenant_id)
-    self.old_id = ok(self, self.plugin.create_engagement(
-      self.actor, self.tenant_id, str(uuid4()), "Q4 external", COMPLETE["valid_from"], COMPLETE["valid_until"],
+    self.old_id = ok(self, legacy_plugin_engagement(
+      self.plugin, self.actor, self.tenant_id, str(uuid4()), "Q4 external", COMPLETE["valid_from"], COMPLETE["valid_until"],
       COMPLETE["context"], [pick(self.asset, conditional=True)], []))["engagementId"]
 
   def replacement(self, agreement):
@@ -101,7 +103,7 @@ class TestAgreementClearsConditional(_SupportingCase):
       self.actor, self.tenant_id, str(uuid4()), "Q4 replaced", supersedes=self.old_id))["engagement_draft_id"]
     self.fill(draft_id, assets=[pick(self.asset, conditional=False)])
     if agreement:
-      ok(self, self.add_to_draft(draft_id, PNG_A, kind="agreement", title="Client confirmation"))
+      ok(self, self.add_to_draft(draft_id, signed_variant("client-confirmation"), kind="agreement", title="Client confirmation"))
     ok(self, self.upload_pack(draft_id))
     return draft_id
 
@@ -583,21 +585,6 @@ class TestAggregateKeepsHosts(unittest.TestCase):
 
 
 class TestVhostAndUdpKeysInConsumers(unittest.TestCase):
-  REPORT = {"service_info": {
-    "53/udp": {"_udp_discovery": {"findings": []}}, "443/www.shop.example.test": {"_service_info_tls": {"findings": []}},
-    443: {"_service_info_tls": {"findings": []}}, "22": {"_service_info_ssh": {"findings": []}}}}
-
-  def test_the_service_summaries_sort_by_port_then_suffix(self):
-    from extensions.business.cybersec.red_mesh.mixins import llm_agent_mixin, redmesh_llm_agent
-    for module in (llm_agent_mixin, redmesh_llm_agent):
-      host = module._RedMeshLlmAgentMixin.__new__(module._RedMeshLlmAgentMixin)
-      host.P = host.Pd = MagicMock()
-      services, meta = host._build_network_service_summary(dict(self.REPORT), "security_assessment")
-      self.assertEqual([str(entry["port"]) for entry in services],
-                       ["22", "53", "443", "443"] if module is redmesh_llm_agent
-                       else ["22", "53/udp", "443", "443/www.shop.example.test"], module.__name__)
-      self.assertEqual(meta["total_services"], 4)
-
   def test_a_vhosted_checkpoint_passes_the_slice_check_and_resumes_without_a_rescan(self):
     import copy
     from . import test_api

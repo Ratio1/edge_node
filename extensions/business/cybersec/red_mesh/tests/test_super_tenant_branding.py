@@ -232,16 +232,13 @@ class TestBrandingLogo(_BrandingCase):
     self.documents.fail = True
     refused(self, self.download(), 503, "unavailable")
 
-  def test_a_logo_envelope_never_resolves_as_a_contract_and_a_contract_still_refuses_a_png(self):
+  def test_a_logo_envelope_never_resolves_as_a_contract(self):
     from extensions.business.cybersec.red_mesh.services.tenant_contract import (
       ContractRefused, resolve_contract, store_contract)
     ok(self, self.update({"logo": upload(png())}))
     with self.assertRaises(ContractRefused) as caught:
       resolve_contract(self.documents, "doc-1")
     self.assertEqual(caught.exception.error, "contract_invalid")
-    with self.assertRaises(ContractRefused) as caught:
-      store_contract(self.documents, filename="c.png", content_b64=upload(png())["content_b64"], uploaded_by="creator")
-    self.assertEqual(caught.exception.error, "bad_mime")
     self.assertEqual(store_contract(self.documents, filename="c.pdf", content_b64=contract_b64(),
                                     uploaded_by="creator")["mime"], "application/pdf")
 

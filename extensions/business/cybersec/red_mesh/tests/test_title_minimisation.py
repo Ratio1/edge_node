@@ -28,6 +28,8 @@ ALLOWLIST = {
   ("worker/service/common.py", "resp.status_code"): "an HTTP status code (a count)",
   ("worker/service/common.py", "test_dir"): _CONSTANT,
   ("worker/service/common.py", "cve_id"): "a CVE id from our own data",
+  ("worker/service/common.py", "method"): "PUT or DELETE: the probe's own verb constants",
+  ("worker/service/common.py", "' and accepted' if accepted else ''"): _CONSTANT,
   ("worker/service/common.py", "key_bits"): "a key size (a count)",
   ("worker/service/common.py", "cipher_list"): "the intersection with the probe's weak-cipher constant set",
   ("worker/service/common.py", "kex_list"): "the intersection with the probe's weak-kex constant set",

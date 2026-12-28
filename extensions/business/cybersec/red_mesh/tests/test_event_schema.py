@@ -9,7 +9,6 @@ from extensions.business.cybersec.red_mesh.models.event_schema import (
   validate_event_dict,
 )
 from extensions.business.cybersec.red_mesh.services.event_builder import (
-  build_attestation_event,
   build_export_status_event,
   build_finding_event,
   build_lifecycle_event,
@@ -137,23 +136,6 @@ class TestRedMeshEventSchema(unittest.TestCase):
     self.assertEqual(event["destination"], {"adapter_type": "siem", "label": "wazuh-prod"})
     self.assertEqual(event["artifact_refs"]["export_manifest_cid"], "QmExport")
 
-  def test_attestation_event_keeps_public_tx_metadata_only(self):
-    event = build_attestation_event(
-      self.job,
-      state="submitted",
-      network="base-sepolia",
-      tx_hash="0xabc",
-      hmac_secret=self.secret,
-    )
-
-    self.assert_valid_event(event)
-    self.assertEqual(event["event_type"], "redmesh.attestation.submitted")
-    self.assertEqual(event["attestation"], {
-      "network": "base-sepolia",
-      "tx_hash": "0xabc",
-      "state": "submitted",
-    })
-
   def test_validation_reports_missing_and_invalid_fields(self):
     errors = validate_event_dict({"schema": "bad"})
 
@@ -172,7 +154,6 @@ class TestRedMeshEventSchema(unittest.TestCase):
       lambda job: build_service_observed_event(job, service={"port": 22, "protocol": "tcp"}, **common),
       lambda job: build_finding_event(job, finding={"finding_id": "f1", "severity": "LOW"}, **common),
       lambda job: build_export_status_event(job, adapter_type="misp", status="completed", **common),
-      lambda job: build_attestation_event(job, state="submitted", **common),
     )
     for build in builders:
       for job, expected in ((bound, binding["tenant_id"]), (self.job, "super-tenant")):

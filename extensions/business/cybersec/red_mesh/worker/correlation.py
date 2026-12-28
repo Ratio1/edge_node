@@ -282,7 +282,7 @@ class _CorrelationMixin:
     ratio = len(open_ports) / len(ports_scanned)
     if _port_ratio_fires(len(open_ports), len(ports_scanned)):
       findings.append(Finding(
-        severity=Severity.HIGH,
+        severity=Severity.LOW,
         # The counts belong in the description, not the title: for a finding
         # with no scenario id and no specific location the title *is* the
         # `dedup_key` discriminator, so a per-scan number here re-keys the
@@ -326,7 +326,7 @@ class _CorrelationMixin:
     if len(families) > 1:
       evidence_parts = [f"{family}: {', '.join(sources)}" for family, sources in families.items()]
       findings.append(Finding(
-        severity=Severity.HIGH,
+        severity=Severity.LOW,
         title=f"Honeypot indicator: OS mismatch across services ({', '.join(title_value(self, family, 'version') for family in families)})",
         description="Different services on this host report conflicting operating systems. "
                     "This is a strong honeypot indicator — real hosts run a single OS.",
@@ -356,7 +356,7 @@ class _CorrelationMixin:
     if not unverified:
       return findings
     findings.append(Finding(
-      severity=Severity.HIGH,
+      severity=Severity.LOW,
       title="Honeypot indicator: service banner contradicted by protocol behaviour",
       description="One or more services announce an implementation and version that their own protocol "
                   "behaviour contradicts. Emulators and proxies do this; the announced versions cannot be "

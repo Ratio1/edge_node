@@ -573,6 +573,14 @@ NOT_APPLICABLE_BACKPORT_FIXED = "backport_fixed"
 NOT_APPLICABLE_DISTRO_NOT_AFFECTED = "distro_not_affected"
 # A probe read the service's own protocol behaviour and it clears the CVE (RM-200: Terrapin, from the KEXINIT).
 NOT_APPLICABLE_BEHAVIOUR_CLEARED = "behaviour_cleared"
+# The CVE is a flaw of a different implementation of the same protocol (RM-269: OpenSSH's, not Dropbear's).
+NOT_APPLICABLE_DIFFERENT_IMPLEMENTATION = "different_implementation"
+
+# CVEs a detected product is cleared of because they belong to another product. Owner scope (RM-269): one CVE,
+# CVE-2025-26465 on Dropbear; no general cross-product matching. Keys are the detected product, values the product
+# whose CVE list is searched.
+DIFFERENT_IMPLEMENTATION_CVES = ("CVE-2025-26465",)
+DIFFERENT_IMPLEMENTATION_PRODUCT = {"dropbear": "openssh"}
 
 
 def _record_not_applicable(entry, product: str, version: str, package, reason: str, verdict=None) -> None:
@@ -605,6 +613,29 @@ def _record_not_applicable(entry, product: str, version: str, package, reason: s
     "advisory": row[2] if row else "",
     "fixed_revision": row[1] if row else "",
   }
+
+
+def _record_different_implementation(product: str, version: str, package, reader) -> None:
+  """Record the listed other-implementation CVEs as `different_implementation` for `product`.
+
+  Runs before the matcher branches: under `generated` the reader returns for the detected product only, so
+  the other product's CVE is looked up by id (title from the reader's `vuln` row, or the static entry).
+  """
+  other = DIFFERENT_IMPLEMENTATION_PRODUCT.get(product)
+  if other is None:
+    return
+  for cve_id in DIFFERENT_IMPLEMENTATION_CVES:
+    if reader is not None:
+      title = reader.title(cve_id)
+      if title is None or other not in ((reader.probe_record(cve_id) or (None, None, ()))[2]):
+        continue
+    else:
+      entry = next((e for e in CVE_DATABASE if e.product == other and e.cve_id == cve_id), None)
+      if entry is None:
+        continue
+      title = entry.title
+    _record_not_applicable(SimpleNamespace(cve_id=cve_id, title=title), product, version, package,
+                           NOT_APPLICABLE_DIFFERENT_IMPLEMENTATION)
 
 
 def clear_cve(findings: list, cve_id: str, product: str, version: str, package, reason: str) -> list:
@@ -697,6 +728,8 @@ def check_cves(
   findings = []
   seen_cves = set()
   reader = _VULNDB_READER
+  if banner_verified is not False:  # a banner the KEXINIT contradicts names no implementation to clear
+    _record_different_implementation(product, version, package, reader)
   lookup = norm_cpanel(version, product)  # the form the rows are in; findings keep the banner's `version`
   if inferred_span:
     inferred_span = tuple(norm_cpanel(v, product) for v in inferred_span)

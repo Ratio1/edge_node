@@ -575,18 +575,6 @@ class TestPhase12LiveProgress(unittest.TestCase):
     self.assertEqual(Plugin._get_progress_publish_interval(plugin), 30.0)
     plugin.chainstore_hset.assert_not_called()
 
-  def test_job_write_guarantees_are_launcher_guarded_without_cas(self):
-    """Mutable lifecycle writes advertise ownership guards, not atomic CAS."""
-    Plugin = self._get_plugin_class()
-    plugin = MagicMock()
-
-    self.assertTrue(Plugin._supports_guarded_job_writes(plugin))
-    guarantees = Plugin._get_job_write_guarantees(plugin)
-    self.assertEqual(guarantees["mode"], "launcher_single_writer")
-    self.assertTrue(guarantees["guarded_writes"])
-    self.assertFalse(guarantees["atomic_compare_and_swap"])
-    self.assertFalse(guarantees["distributed_lease"])
-
   def test_live_hsync_due_uses_fixed_config_interval(self):
     """Launcher live-hsync schedule uses the normalized fixed interval."""
     Plugin = self._get_plugin_class()
@@ -781,6 +769,7 @@ class TestPhase12LiveProgress(unittest.TestCase):
     job_specs = {
       "job_id": "job-1",
       "target": "10.0.0.1",
+      "job_status": "RUNNING",
       "job_pass": 2,
       "launcher": "node-launcher",
       "launcher_alias": "rm1",
@@ -844,6 +833,7 @@ class TestPhase12LiveProgress(unittest.TestCase):
       "job_id": "job-1",
       "target": "10.0.0.1",
       "scan_type": "network",
+      "job_status": "RUNNING",
       "job_pass": 1,
       "launcher": "node-launcher",
       "launcher_alias": "rm1",
@@ -1087,7 +1077,7 @@ class TestPhase12LiveProgress(unittest.TestCase):
     plugin._normalize_job_record.side_effect = lambda job_id, payload: (job_id, payload)
     plugin.P = MagicMock()
     plugin._log_audit_event = MagicMock()
-    plugin.time.side_effect = [100.0, 100.0, 100.0]
+    plugin.time.return_value = 100.0
 
     job_specs = {
       "job_id": "job-3",
@@ -1132,6 +1122,11 @@ class TestPhase12LiveProgress(unittest.TestCase):
     self.assertEqual(persisted["workers"]["worker-C"]["terminal_reason"], "unreachable")
     self.assertEqual(persisted["workers"]["worker-C"]["retry_reason"], "startup_timeout")
     self.assertIn("worker-C", persisted["workers"]["worker-C"]["error"])
+    # RM-269 K: a system stop with a known cause, so the report cover is not the neutral line.
+    self.assertEqual(
+      (persisted["stop_info"]["reason"], persisted["stop_info"]["actor"]),
+      ("worker_unreachable", "system"),
+    )
 
   def test_maybe_reannounce_skips_when_local_live_has_terminal_row(self):
     """Defensive guard: a matching terminal :live row repairs the durable record
@@ -1658,6 +1653,7 @@ class TestPhase14Purge(unittest.TestCase):
     plugin = MagicMock()
     plugin.cfg_instance_id = "test-instance"
     plugin.ee_addr = "node-A"
+    plugin.chainstore_hset.return_value = True  # a confirmed write, as the store answers
     return plugin
 
   def test_purge_finalized_collects_all_cids(self):
@@ -1806,6 +1802,7 @@ class TestPhase14Purge(unittest.TestCase):
     plugin.r1fs.delete_file.side_effect = [True, Exception("disk error")]
 
     plugin._normalize_job_record = MagicMock(return_value=("job-1", job_specs))
+    plugin.chainstore_hgetall.return_value = {}  # no signed-report rows: an unreadable store would keep the job instead
 
     result = _purge_job_service(plugin, "job-1")
     self.assertEqual(result["status"], "partial")
@@ -1834,11 +1831,18 @@ class TestPhase14Purge(unittest.TestCase):
     plugin.r1fs.delete_file.return_value = True
 
     # Live hset has keys for this job and another
-    plugin.chainstore_hgetall.return_value = {
+    rows = {
       "job-1:node-A": {"progress": 100},
       "job-1:node-B": {"progress": 50},
       "job-2:node-C": {"progress": 30},
     }
+    plugin.chainstore_hgetall.side_effect = lambda *, hkey: {} if "report_" in hkey else dict(rows)  # the report stores hold no rows of this job
+
+    def confirmed_hset(*, hkey, key, value):  # a confirmed tombstone, and the row reads back gone
+      if value is None:
+        rows.pop(key, None)
+      return True
+    plugin.chainstore_hset.side_effect = confirmed_hset
     plugin._normalize_job_record = MagicMock(return_value=("job-1", job_specs))
 
     result = _purge_job_service(plugin, "job-1")
@@ -1910,16 +1914,17 @@ class TestPhase14Purge(unittest.TestCase):
       c for c in plugin.chainstore_hset.call_args_list
       if c.kwargs.get("hkey") == "test-instance" and c.kwargs.get("key") == "job-1"
     ]
-    self.assertEqual(len(hset_calls), 1)
+    self.assertEqual(len(hset_calls), 2)  # the stop, then the SOC delivery status of the stop event
     saved_specs = hset_calls[0].kwargs["value"]
     self.assertEqual(saved_specs["job_status"], "STOPPED")
-    self.assertTrue(saved_specs["workers"]["node-A"]["finished"])
-    self.assertTrue(saved_specs["workers"]["node-A"]["canceled"])
+    # No thread of the job runs here, so the stop is confirmed; `canceled` with no report would read as unconfirmed.
+    self.assertEqual(saved_specs["workers"]["node-A"], {"finished": True})
 
     # Verify purge was called. The ledger is forwarded so a raise inside the purge cannot report
     # "nothing happened" after the workers were stopped and the SOC was told (RM-026 I1b B9); the
-    # snapshot is deliberately not forwarded, because the stop above just rewrote the record.
-    purge_mock.assert_called_once_with(plugin, "job-1", ledger=None)
+    # snapshot is deliberately not forwarded, because the stop above just rewrote the record; `known_job`
+    # only says that the record exists.
+    purge_mock.assert_called_once_with(plugin, "job-1", known_job=job_specs, ledger=None)
     self.assertEqual(result, purge_result)
 
   def test_stop_and_delete_refuses_a_stored_record_the_normalizer_refuses(self):
@@ -1977,7 +1982,7 @@ class TestPurgeAllJobs(unittest.TestCase):
     # attributes this class stubs and asserts against, with the historical one-argument shape.
     from extensions.business.cybersec.red_mesh.services import control as control_module
     for name in ("purge_job", "stop_and_delete_job"):
-      patcher = patch.object(control_module, name, (lambda n: (lambda owner, job_id: getattr(plugin, n)(job_id)))(name))
+      patcher = patch.object(control_module, name, (lambda n: (lambda owner, job_id, **_kwargs: getattr(plugin, n)(job_id)))(name))
       patcher.start()
       self.addCleanup(patcher.stop)
     plugin.cfg_instance_id = "test-instance"
@@ -2002,6 +2007,7 @@ class TestPurgeAllJobs(unittest.TestCase):
         bucket.pop(key, None)
       else:
         bucket[key] = value
+      return True
 
     plugin.chainstore_hgetall.side_effect = _hgetall
     plugin.chainstore_hset.side_effect = _hset
@@ -2239,28 +2245,25 @@ class TestPurgeAllJobs(unittest.TestCase):
     deleted_cids = {c.args[0] for c in plugin.r1fs.delete_file.call_args_list}
     self.assertEqual(deleted_cids, {"cid-x"})
 
-  def test_bulk_purge_preserves_foreign_launcher_jobs_without_force_fallback(self):
-    Plugin = self._get_plugin_class()
-    jobs = {
-      "job-foreign": {
-        "job_id": "job-foreign",
-        "job_status": "FINALIZED",
-        "job_cid": "cid-foreign",
-        "launcher": "node-B",
-      },
-    }
-    plugin = self._make_plugin(jobs)
-    plugin.r1fs = MagicMock()
+  def test_purge_all_never_force_purges_a_job_that_may_still_run(self):
+    for case, answer in (
+        ("still running", {"return_value": {"status": "error", "error_code": "job_running", "detail": "Stop it first."}}),
+        ("stop not stored", {"return_value": {"error": "unavailable", "detail": "Not stored.", "status_code": 503}}),
+        ("stop raised", {"side_effect": RuntimeError("store down")})):
+      with self.subTest(case=case):
+        jobs = {"job-running": {"job_id": "job-running", "job_status": "RUNNING", "job_config_cid": "cid-config",
+                                "launcher": "node-B"}}
+        plugin = self._make_plugin(jobs, live={"job-running:node-B": {"progress": 40}})
+        plugin.r1fs = MagicMock()
+        plugin.stop_and_delete_job.configure_mock(**answer)
 
-    result = _purge_all_service(plugin)
+        result = _purge_all_service(plugin)
 
-    self.assertEqual(result["status"], "partial")
-    self.assertEqual(result["jobs_failed"], 1)
-    self.assertEqual(result["jobs_force_purged"], 0)
-    self.assertIn("job-foreign", plugin._hashes["test-instance"])
-    plugin.purge_job.assert_not_called()
-    plugin.stop_and_delete_job.assert_not_called()
-    plugin.r1fs.delete_file.assert_not_called()
+        self.assertEqual((result["status"], result["jobs_force_purged"]), ("partial", 0))
+        self.assertEqual(result["outcomes"][0]["outcome"], "refused")
+        self.assertEqual(plugin._hashes["test-instance"], jobs)
+        self.assertIn("job-running:node-B", plugin._hashes["test-instance:live"])
+        plugin.r1fs.delete_file.assert_not_called()
 
   def test_partial_status_preserves_state_no_force_purge(self):
     """status='partial' is the retry contract — state preserved, no force-purge."""
@@ -3105,7 +3108,6 @@ class TestPhase16ScanMetrics(unittest.TestCase):
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 25, "breakdown": {}}, []))
     plugin._summarize_worker_findings = MagicMock(return_value=(0, {}, []))
     plugin._get_job_config = MagicMock(return_value={})
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._build_job_archive = MagicMock()
     plugin._clear_live_progress = MagicMock()
     plugin._emit_timeline_event = MagicMock()

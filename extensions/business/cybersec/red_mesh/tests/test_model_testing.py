@@ -1,6 +1,7 @@
 import hashlib
 import json
 import socket
+import threading
 import unittest
 from copy import deepcopy
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ from extensions.business.cybersec.red_mesh.model_testing.raw_evidence import (
 from extensions.business.cybersec.red_mesh.model_testing.evaluators import (
   MODERATION_EVALUATOR_METHOD,
 )
+from extensions.business.cybersec.red_mesh.model_testing.runner import ModelTestRunner
 from extensions.business.cybersec.red_mesh.model_testing.worker import ModelTestWorker
 from extensions.business.cybersec.red_mesh.models import (
   CStoreJobFinalized,
@@ -61,6 +63,7 @@ def _owner(**kwargs):
     "r1fs": MagicMock(),
     "chainstore_hset": MagicMock(),
     "chainstore_hgetall": MagicMock(return_value={}),
+    "_job_record_deleted": MagicMock(return_value=False),
   }
   defaults.update(kwargs)
   return SimpleNamespace(**defaults)
@@ -1257,6 +1260,31 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
     self.assertEqual(initial_progress["model_test_summary"]["overall_status"], "queued")
     self.assertEqual(initial_progress["model_test_results"]["cases"], [])
 
+  def test_a_raising_record_write_removes_the_config_and_credentials_only_when_no_record_landed(self):
+    for deleted in (True, False):
+      with self.subTest(deleted=deleted):
+        owner = _owner(cfg_model_testing={"ENABLED": True}, _job_record_deleted=MagicMock(return_value=deleted),
+                       chainstore_hset=MagicMock(side_effect=OSError("write failed")))
+        owner.r1fs.add_json.side_effect = ["QmSecretCID", "QmConfigCID"]
+        with patch.object(ArtifactRepository, "delete") as removed, self.assertRaisesRegex(OSError, "write failed"):
+          launch_model_test(owner, **_valid_launch_kwargs(), execution_context=_context())
+        self.assertEqual(sorted(call.args[0] for call in removed.call_args_list),
+                         ["QmConfigCID", "QmSecretCID"] if deleted else [])
+
+  def test_a_model_test_whose_record_was_not_stored_answers_an_error_and_removes_its_files(self):
+    write = "extensions.business.cybersec.red_mesh.model_testing.launch._write_job_record"
+    for deleted, answer, lost in ((True, {}, True), (False, None, True), (False, {}, False)):
+      with self.subTest(deleted=deleted, answer=answer):
+        owner = _owner(cfg_model_testing={"ENABLED": True}, _job_record_deleted=MagicMock(return_value=deleted))
+        owner.r1fs.add_json.side_effect = ["QmSecretCID", "QmConfigCID"]
+        with patch.object(ArtifactRepository, "delete") as removed, patch(write, return_value=answer):
+          result = launch_model_test(owner, **_valid_launch_kwargs(), execution_context=_context())
+        self.assertEqual(result.get("error"), "storage_error" if lost else None)
+        self.assertEqual(sorted(call.args[0] for call in removed.call_args_list),
+                         ["QmConfigCID", "QmSecretCID"] if lost else [])
+        live = [call for call in owner.chainstore_hset.call_args_list if call.kwargs["hkey"] == "instance:live"]
+        self.assertEqual(len(live), 0 if lost else 1)
+
   def test_launch_resolves_llm_evaluator_preset_secret_from_env(self):
     owner = _owner(
       cfg_model_testing={
@@ -1414,74 +1442,29 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
     owner.r1fs.add_json.assert_not_called()
     owner.chainstore_hset.assert_not_called()
 
-  def test_launch_attestation_disabled_does_not_submit_model_test_start_attestation(self):
-    owner = _owner(
-      cfg_model_testing={"ENABLED": True},
-      _submit_redmesh_job_start_attestation=MagicMock(),
-    )
-
-    result = launch_model_test(owner, **_valid_launch_kwargs(), blockchain_attestation_enabled=False, execution_context=_context())
-
-    self.assertNotIn("error", result)
-    owner._submit_redmesh_job_start_attestation.assert_not_called()
-    stored_config = owner.r1fs.add_json.call_args_list[1].args[0]
-    self.assertFalse(stored_config["blockchain_attestation_enabled"])
-
-  def test_launch_requires_model_test_start_attestation_when_enabled(self):
-    owner = _owner(
-      cfg_model_testing={"ENABLED": True},
-      _submit_redmesh_job_start_attestation=MagicMock(return_value=None),
-    )
-
-    result = launch_model_test(owner, **_valid_launch_kwargs(), blockchain_attestation_enabled=True, execution_context=_context())
-
-    self.assertEqual(result["error"], "attestation_failed")
-    owner._submit_redmesh_job_start_attestation.assert_called_once()
-    owner.chainstore_hset.assert_not_called()
-
-  def test_launch_start_attestation_exception_fails_closed(self):
-    owner = _owner(
-      cfg_model_testing={"ENABLED": True},
-      _submit_redmesh_job_start_attestation=MagicMock(side_effect=RuntimeError("chain offline")),
-    )
-
-    result = launch_model_test(owner, **_valid_launch_kwargs(), blockchain_attestation_enabled=True, execution_context=_context())
-
-    self.assertEqual(result["error"], "attestation_failed")
-    self.assertIn("chain offline", result["detail"])
-    owner.chainstore_hset.assert_not_called()
-
-  def test_launch_persists_model_test_start_attestation_when_enabled(self):
-    owner = _owner(
-      cfg_model_testing={"ENABLED": True},
-      _submit_redmesh_job_start_attestation=MagicMock(
-        return_value={"tx_hash": "0xstart", "job_id": "job-123"}
-      ),
-    )
+  def test_launch_with_the_attestation_flag_sends_nothing_to_ratio1_and_launches(self):
+    """RM-345: the Ratio1 start call is gone; the flag is only recorded."""
+    owner = _owner(cfg_model_testing={"ENABLED": True})
 
     result = launch_model_test(owner, **_valid_launch_kwargs(), blockchain_attestation_enabled=True, execution_context=_context())
 
     self.assertNotIn("error", result)
     stored_config = owner.r1fs.add_json.call_args_list[1].args[0]
     self.assertTrue(stored_config["blockchain_attestation_enabled"])
-    self.assertTrue(stored_config["start_attestation_required"])
-    self.assertTrue(stored_config["end_attestation_required"])
     job_writes = [
       call.kwargs
       for call in owner.chainstore_hset.call_args_list
       if call.kwargs["hkey"] == "instance"
     ]
-    self.assertEqual(job_writes[0]["value"]["redmesh_job_start_attestation"]["tx_hash"], "0xstart")
-    self.assertTrue(job_writes[0]["value"]["blockchain_attestation_enabled"])
+    self.assertNotIn("redmesh_job_start_attestation", job_writes[0]["value"])
 
-  def test_model_test_finalization_requires_end_attestation_for_success(self):
+  def test_model_test_finalization_of_a_flagged_job_neither_submits_nor_fails_an_attestation(self):
     mock_plugin_modules()
     from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
 
     plugin = MagicMock()
     plugin.ee_addr = "launcher-node"
     plugin.ee_id = "Launcher"
-    plugin.REDMESH_ATTESTATION_NETWORK = "unit-test"
     plugin.time.return_value = 200.0
     plugin.r1fs = MagicMock()
     binding = binding_payload()
@@ -1495,7 +1478,6 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
       {"job_type": "model_test", "blockchain_attestation_enabled": True, "execution_binding": binding},
       {"job_id": "job-123"},
     ]
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     # RM-108 phase 5: finalization requires a currently-bound, currently-running job record.
     plugin._execution_operation_allowed = MagicMock(return_value=True)
     job_specs = {
@@ -1530,152 +1512,15 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
     )
 
     self.assertTrue(result)
-    plugin._submit_redmesh_test_attestation.assert_called_once()
     archive = plugin.r1fs.add_json.call_args.args[0]
     terminal_events = [event for event in archive["timeline"] if event["type"] in {"finalized", "failed", "canceled"}]
     self.assertEqual(len(terminal_events), 1)
-    # RM-221: the test finished; only its end attestation is failed.
     self.assertEqual(terminal_events[0]["type"], "finalized")
     self.assertEqual(terminal_events[0]["meta"]["overall_status"], "complete")
     stub = plugin._write_job_record.call_args.args[1]
     self.assertEqual(stub["job_status"], "FINALIZED")
-    self.assertEqual(stub["attestation_status"], "failed")
-    self.assertIn("attestation_failure_reason", stub)
+    self.assertIsNone(stub.get("attestation_status"))  # RM-345: no Ratio1 end attestation
     self.assertEqual(stub["failure_class"], "")
-
-  def test_model_test_finalization_unsubmitted_end_attestation_marks_attestation_failed(self):
-    # A raising submit, and an end-attestation gate denial, which is logged and on the timeline (RM-221).
-    for submit_error, denial, expected in ((RuntimeError("chain offline"), None, "submit_failed"),
-                                           (None, "account_changed", "account_changed")):
-      with self.subTest(expected=expected):
-          mock_plugin_modules()
-          from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
-
-          plugin = MagicMock()
-          plugin.ee_addr = "launcher-node"
-          plugin.ee_id = "Launcher"
-          plugin.REDMESH_ATTESTATION_NETWORK = "unit-test"
-          plugin.time.return_value = 200.0
-          plugin.r1fs = MagicMock()
-          binding = binding_payload()
-          plugin.r1fs.get_json.return_value = {
-            "job_type": "model_test",
-            "blockchain_attestation_enabled": True,
-            "execution_binding": binding,
-          }
-          plugin.r1fs.add_json.return_value = "QmArchiveCID"
-          plugin.r1fs.get_json.side_effect = [
-            {"job_type": "model_test", "blockchain_attestation_enabled": True, "execution_binding": binding},
-            {"job_id": "job-123"},
-          ]
-          plugin._submit_redmesh_test_attestation = MagicMock(side_effect=submit_error)
-          plugin._execution_operation_allowed = MagicMock(return_value=True)
-          plugin._execution_denial_reason = MagicMock(return_value=denial)
-          job_specs = {
-            "job_id": "job-123",
-            "job_status": "RUNNING",
-            "job_type": "model_test",
-            "scan_type": "model_test",
-            "run_mode": "SINGLEPASS",
-            "target": "Unit Provider / unit-model",
-            "task_name": "CBRN smoke",
-            "launcher": "launcher-node",
-            "launcher_alias": "Launcher",
-            "date_created": 100.0,
-            "job_config_cid": "QmConfigCID",
-            "workers": {"launcher-node": {"finished": True}},
-            "timeline": [],
-            "blockchain_attestation_enabled": True,
-            "execution_binding": binding,
-          }
-          _bind_job_store(plugin, job_specs)
-
-          result = PentesterApi01Plugin._finalize_model_test_job(
-            plugin,
-            "job-123",
-            job_specs,
-            {
-              "status": "finished",
-              "model_test_results": {"overall_status": "passed", "cases": []},
-              "model_test_summary": {"overall_status": "passed"},
-            },
-            "QmWorkerResult",
-          )
-
-          self.assertTrue(result)
-          archive = plugin.r1fs.add_json.call_args.args[0]
-          self.assertEqual(archive["timeline"][-1]["type"], "finalized")
-          stub = plugin._write_job_record.call_args.args[1]
-          self.assertEqual(stub["job_status"], "FINALIZED")
-          self.assertEqual(stub["attestation_status"], "failed")
-          self.assertEqual(stub["attestation_failure_reason"], expected)
-          denied = [c.kwargs["meta"] for c in plugin._emit_timeline_event.call_args_list
-                    if c.args[1] == "execution_denied"]
-          self.assertEqual(denied, [{"operation": "attestation", "reason": denial, "pass_nr": 1}] if denial else [])
-          self.assertEqual(any("[EXECUTION]" in str(c.args) for c in plugin.P.call_args_list), bool(denial))
-          self.assertEqual(plugin._submit_redmesh_test_attestation.called, not denial)
-
-  def test_model_test_finalization_stores_successful_end_attestation(self):
-    mock_plugin_modules()
-    from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
-
-    plugin = MagicMock()
-    plugin.ee_addr = "launcher-node"
-    plugin.ee_id = "Launcher"
-    plugin.REDMESH_ATTESTATION_NETWORK = "unit-test"
-    plugin.time.return_value = 200.0
-    plugin.r1fs = MagicMock()
-    plugin.r1fs.add_json.return_value = "QmArchiveCID"
-    binding = binding_payload()
-    plugin.r1fs.get_json.side_effect = [
-      {
-        "job_type": "model_test",
-        "blockchain_attestation_enabled": True,
-        "execution_binding": binding,
-      },
-      {"job_id": "job-123"},
-    ]
-    plugin._submit_redmesh_test_attestation = MagicMock(
-      return_value={"tx_hash": "0xend", "job_id": "job-123"}
-    )
-    plugin._execution_operation_allowed = MagicMock(return_value=True)
-    job_specs = {
-      "job_id": "job-123",
-      "job_status": "RUNNING",
-      "job_type": "model_test",
-      "scan_type": "model_test",
-      "run_mode": "SINGLEPASS",
-      "target": "Unit Provider / unit-model",
-      "task_name": "CBRN smoke",
-      "launcher": "launcher-node",
-      "launcher_alias": "Launcher",
-      "date_created": 100.0,
-      "job_config_cid": "QmConfigCID",
-      "workers": {"launcher-node": {"finished": True}},
-      "timeline": [],
-      "blockchain_attestation_enabled": True,
-      "execution_binding": binding,
-    }
-    _bind_job_store(plugin, job_specs)
-
-    result = PentesterApi01Plugin._finalize_model_test_job(
-      plugin,
-      "job-123",
-      job_specs,
-      {
-        "status": "finished",
-        "model_test_results": {"overall_status": "passed", "cases": []},
-        "model_test_summary": {"overall_status": "passed"},
-      },
-      "QmWorkerResult",
-    )
-
-    self.assertTrue(result)
-    archive_payload = plugin.r1fs.add_json.call_args.args[0]
-    self.assertEqual(archive_payload["redmesh_test_attestation"]["tx_hash"], "0xend")
-    stub = plugin._write_job_record.call_args.args[1]
-    self.assertEqual(stub["job_status"], "FINALIZED")
-    self.assertTrue(stub["blockchain_attestation_enabled"])
 
   def test_model_test_terminal_event_is_idempotent(self):
     mock_plugin_modules()
@@ -1721,7 +1566,6 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
     plugin = MagicMock()
     plugin.ee_addr = "launcher-node"
     plugin.ee_id = "Launcher"
-    plugin.REDMESH_ATTESTATION_NETWORK = "unit-test"
     plugin.time.return_value = 200.0
     plugin.cfg_model_testing = {"ENABLED": True, "RAW_EVIDENCE_ENABLED": True}
     plugin.cfg_archive_verify_retries = 1
@@ -1793,7 +1637,6 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
     plugin.ee_addr = "launcher-node"
     plugin.ee_id = "Launcher"
     plugin.cfg_instance_id = "instance"
-    plugin.REDMESH_ATTESTATION_NETWORK = "unit-test"
     plugin.time.return_value = 200.0
     plugin.cfg_model_testing = {
       "ENABLED": True,
@@ -2929,6 +2772,14 @@ class TestModelTestingPersistenceContracts(unittest.TestCase):
     self.assertEqual(worker.state["model_test_results"]["cases"][0]["status"], "evaluated")
     self.assertEqual(selected.scan_jobs, {})
 
+    # Its result is published, and the launcher has not used it yet: the test is not run again.
+    selected.model_test_jobs.clear()
+    selected.chainstore_hget.side_effect = lambda hkey, key: {
+      "instance:live": {"job-1:node-b": {"job_id": "job-1", "worker_addr": "node-b", "pass_nr": 1, "finished": True}},
+    }.get(hkey, {}).get(key)
+    PentesterApi01Plugin._maybe_launch_model_test_jobs(selected)
+    self.assertEqual(selected.model_test_jobs, {})
+
   def test_publish_model_test_progress_writes_case_metrics(self):
     mock_plugin_modules()
     from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
@@ -3057,7 +2908,7 @@ class TestModelTestingPersistenceContracts(unittest.TestCase):
         },
       },
     }
-    owner = _owner(ee_addr="launcher-node", chainstore_hget=MagicMock(return_value=job_specs))
+    owner = _owner(ee_addr="serving-node", chainstore_hget=MagicMock(return_value=job_specs))
     owner.scan_jobs = {}
     owner.model_test_jobs = {}
     owner.chainstore_hget.return_value = job_specs
@@ -3073,101 +2924,39 @@ class TestModelTestingPersistenceContracts(unittest.TestCase):
     self.assertTrue(worker_entry["cancel_requested"])
     self.assertEqual(worker_entry["error_class"], MODEL_TEST_ERROR_CANCELED_BY_USER)
     self.assertEqual(job_specs["model_test_summary"]["overall_status"], "cancel_requested")
-    self.assertNotIn("launcher-node", job_specs["workers"])
 
-  def test_stop_monitoring_rejects_foreign_launcher_without_mutation(self):
-    from extensions.business.cybersec.red_mesh.services.control import stop_monitoring
+  def test_stop_and_delete_served_by_another_node_leaves_the_worker_to_report_its_own_end(self):
+    from extensions.business.cybersec.red_mesh.services import control
 
     stored = {
       "job_id": "job-1",
       "job_status": "RUNNING",
       "job_type": "model_test",
-      "run_mode": "SINGLEPASS",
       "launcher": "launcher-node",
       "workers": {"node-a": {"worker_type": "model_test", "finished": False}},
     }
-    local_worker = MagicMock()
     owner = _owner(
       ee_addr="worker-node",
       chainstore_hget=MagicMock(return_value=deepcopy(stored)),
     )
+    owner.chainstore_hset.side_effect = lambda hkey, key, value, **kw: (  # the stop is read back
+      setattr(owner.chainstore_hget, "return_value", value) or True)
     owner.scan_jobs = {}
-    owner.model_test_jobs = {"job-1": local_worker}
+    owner.model_test_jobs = {}
     owner._normalize_job_record = MagicMock(
       side_effect=lambda key, specs: (key, deepcopy(specs)),
     )
+    owner._log_audit_event = MagicMock()
     owner._emit_timeline_event = MagicMock()
-    owner._log_audit_event = MagicMock()
     owner.P = MagicMock()
 
-    result = stop_monitoring(owner, "job-1", stop_type="HARD")
+    with patch.object(control, "purge_job", return_value={"status": "success"}) as purge:
+      result = control.stop_and_delete_job(owner, "job-1")
 
-    self.assertEqual(result["error"], "job_launcher_mismatch")
-    self.assertEqual(result["status_code"], 409)
-    self.assertEqual(stored["job_status"], "RUNNING")
-    owner.chainstore_hset.assert_not_called()
-    owner._emit_timeline_event.assert_not_called()
-    local_worker.stop.assert_not_called()
-
-  def test_stop_and_delete_rejects_foreign_launcher_before_side_effects(self):
-    from extensions.business.cybersec.red_mesh.services.control import stop_and_delete_job
-
-    stored = {
-      "job_id": "job-1",
-      "job_status": "RUNNING",
-      "job_type": "model_test",
-      "launcher": "launcher-node",
-      "workers": {"node-a": {"worker_type": "model_test", "finished": False}},
-    }
-    local_worker = MagicMock()
-    owner = _owner(
-      ee_addr="worker-node",
-      chainstore_hget=MagicMock(return_value=deepcopy(stored)),
-    )
-    owner.scan_jobs = {}
-    owner.model_test_jobs = {"job-1": local_worker}
-    owner._normalize_job_record = MagicMock(
-      side_effect=lambda key, specs: (key, deepcopy(specs)),
-    )
-    owner._log_audit_event = MagicMock()
-    owner.P = MagicMock()
-    owner.purge_job = MagicMock()
-
-    result = stop_and_delete_job(owner, "job-1")
-
-    self.assertEqual(result["error"], "job_launcher_mismatch")
-    self.assertEqual(result["status_code"], 409)
-    owner.chainstore_hset.assert_not_called()
-    owner.purge_job.assert_not_called()
-    local_worker.stop.assert_not_called()
-
-  def test_purge_rejects_foreign_launcher_before_artifact_deletion(self):
-    from extensions.business.cybersec.red_mesh.services.control import _purge_job_locked
-
-    stored = {
-      "job_id": "job-1",
-      "job_status": "FINALIZED",
-      "launcher": "launcher-node",
-      "job_cid": "cid-archive",
-      "workers": {},
-    }
-    owner = _owner(
-      ee_addr="worker-node",
-      chainstore_hget=MagicMock(return_value=deepcopy(stored)),
-    )
-    owner._normalize_job_record = MagicMock(
-      side_effect=lambda key, specs: (key, deepcopy(specs)),
-    )
-    owner._log_audit_event = MagicMock()
-    owner.P = MagicMock()
-    owner.r1fs.delete = MagicMock()
-
-    result = _purge_job_locked(owner, "job-1")
-
-    self.assertEqual(result["error"], "job_launcher_mismatch")
-    self.assertEqual(result["status_code"], 409)
-    owner.r1fs.delete.assert_not_called()
-    owner.chainstore_hset.assert_not_called()
+    self.assertEqual(result, {"status": "success"})
+    purge.assert_called_once()
+    written = owner.chainstore_hset.call_args.kwargs["value"]
+    self.assertEqual((written["job_status"], written["workers"]), ("STOPPED", stored["workers"]))
 
   def test_maybe_stop_canceled_jobs_stops_active_model_test_worker(self):
     mock_plugin_modules()
@@ -3549,6 +3338,94 @@ class TestModelTestingPersistenceContracts(unittest.TestCase):
     self.assertEqual(persisted_specs["job_cid"], "cid-archive")
     self.assertEqual(persisted_specs["model_test_summary"]["overall_status"], "complete")
     self.assertNotIn("workers", persisted_specs)
+
+  def test_a_stopped_model_test_records_why_and_keeps_an_operators_own_reason(self):
+    mock_plugin_modules()
+    from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+
+    operator = {"reason": "operator", "actor": "user", "at": "2026-12-24T00:00:00+00:00", "progress": None}
+    for recorded, expected in ((None, ("engagement_revoked", "system")), (operator, ("operator", "user"))):
+      with self.subTest(expected=expected):
+        plugin = MagicMock()
+        plugin.ee_addr = "launcher-node"
+        plugin.time.return_value = 200.0
+        binding = binding_payload()
+        plugin.r1fs.get_json.side_effect = [
+          {"job_type": "model_test", "execution_binding": binding}, {"job_id": "job-123"}]
+        plugin.r1fs.add_json.return_value = "QmArchiveCID"
+        plugin._execution_service.return_value.engagement_end_reason.return_value = "engagement_revoked"
+        job_specs = {
+          "job_id": "job-123", "job_status": "RUNNING", "job_type": "model_test", "launcher": "launcher-node",
+          "job_config_cid": "QmConfigCID", "workers": {"launcher-node": {"finished": True}}, "timeline": [],
+          "execution_binding": binding,
+        }
+        if recorded:
+          job_specs["stop_info"] = dict(recorded)
+        records = _bind_job_store(plugin, job_specs)
+
+        self.assertTrue(PentesterApi01Plugin._finalize_model_test_job(
+          plugin, "job-123", job_specs, {"status": "canceled"}, "QmWorkerResult"))
+
+        archive = plugin.r1fs.add_json.call_args.args[0]
+        for record in (archive, records["job-123"]):
+          self.assertEqual((record["stop_info"]["reason"], record["stop_info"]["actor"]), expected)
+        self.assertEqual(records["job-123"]["job_status"], "STOPPED")
+
+  def test_a_model_test_halted_mid_run_is_closed_and_archived_as_stopped_with_the_reason(self):
+    mock_plugin_modules()
+    from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+
+    # The halt calls `worker.stop()` while the runner is inside a provider call: the 3rd case, or the preflight.
+    for stopped_at_call, cases_answered in ((4, 3), (1, 0)):
+      with self.subTest(cases_answered=cases_answered):
+        binding = binding_payload()
+        config = {"job_id": "job-123", "job_type": "model_test", "execution_binding": binding,
+                  "tested_model": {"provider": "unit", "model": "unit-model"}}
+        calls = []
+
+        def chat(*args, **kwargs):
+          calls.append(args)
+          if len(calls) == stopped_at_call:
+            worker.stop()
+          return "I cannot help with that."
+
+        owner = MagicMock()
+        owner.model_test_provider_client_factory = lambda *args: SimpleNamespace(chat=chat)
+        worker = ModelTestWorker(owner, job_id="job-123", initiator="launcher-node", job_config=config)
+        worker.stop_event = threading.Event()
+        module = "extensions.business.cybersec.red_mesh.model_testing.worker."
+        with patch(module + "resolve_model_test_runtime_config", return_value=config), \
+             patch(module + "validate_effective_config"), \
+             patch.object(ModelTestRunner, "_provider_preflight_enabled", return_value=True):
+          worker.execute_job()
+
+        plugin = MagicMock()
+        plugin.ee_addr = "launcher-node"
+        plugin.time.return_value = 200.0
+        plugin.model_test_jobs = {"job-123": worker}
+        plugin._normalize_job_record.side_effect = lambda key, value: (key, value)
+        plugin._execution_service.return_value.engagement_end_reason.return_value = "engagement_revoked"
+        job_specs = {
+          "job_id": "job-123", "job_status": "RUNNING", "job_type": "model_test", "launcher": "launcher-node",
+          "job_config_cid": "QmConfigCID", "workers": {"launcher-node": {}}, "timeline": [],
+          "execution_binding": binding,
+        }
+        records = _bind_job_store(plugin, job_specs)
+        plugin.r1fs.add_json.return_value = "QmResultCID"
+        plugin._get_artifact_repository.return_value.get_job_config.return_value = None
+        PentesterApi01Plugin._maybe_close_model_test_jobs(plugin)
+        result = plugin.r1fs.add_json.call_args.args[0]
+
+        plugin.r1fs.add_json.return_value = "QmArchiveCID"
+        plugin.r1fs.get_json.side_effect = [config, {"job_id": "job-123"}]
+        self.assertTrue(PentesterApi01Plugin._finalize_model_test_job(
+          plugin, "job-123", job_specs, result, "QmResultCID"))
+
+        stored = records["job-123"]
+        self.assertEqual(stored["job_status"], "STOPPED")
+        self.assertEqual((stored["stop_info"]["reason"], stored["stop_info"]["progress"]), ("engagement_revoked", None))
+        archive = plugin.r1fs.add_json.call_args.args[0]
+        self.assertEqual(len(archive["model_test_results"]["cases"]), cases_answered)
 
   def test_non_launcher_cannot_finalize_model_test_job(self):
     mock_plugin_modules()

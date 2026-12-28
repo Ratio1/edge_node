@@ -4,7 +4,7 @@ Verification is a local read-back, not a distributed transaction or freshness gu
 """
 import json
 
-from ..ports import TenantStoreError
+from ..ports import TenantStoreError, TenantStoreUnavailable
 from ..nodes import validate_node_assignment
 from ..engagements import validate_engagement
 from ..drafts import validate_tenant_draft
@@ -35,9 +35,29 @@ _KINDS = frozenset({"tenant", "receipt", "domain", "tenant_node", "integration",
 
 
 class CstoreTenantAdministrationStore:
-  def __init__(self, owner, namespace):
+  """`lenient` (the background anchor pass and the backfill only): `list_tenants`, `list_engagements` and
+  `list_supporting_documents` skip a row they refuse, or that is listed but reads None, instead of failing the read,
+  and `list_tenants` also lists the tenants marked `deleting`. Every other reader, a delete included, fails closed.
+  `refused` holds the `(kind, ids)` of each row skipped so far. A store that answers None for every row is down."""
+
+  def __init__(self, owner, namespace, lenient=False):
     self._owner = owner
     self._namespace = namespace
+    self._lenient = lenient
+    self.refused = []
+
+  def _rows(self, kind, fields, decode):
+    for ids, raw in fields:
+      try:
+        row = decode(raw, kind, ids)
+      except TenantStoreError as exc:
+        if not self._lenient:
+          raise
+        self.refused.append((kind, ids))
+        self._owner.P(f"[TENANT] refused {kind} row skipped by the anchor pass: {exc}", color='y')
+        continue
+      if row is not None:
+        yield row
 
   @property
   def namespace(self):
@@ -57,7 +77,7 @@ class CstoreTenantAdministrationStore:
     try:
       raw = self._owner.chainstore_hget(hkey=hkey, key=key)
     except Exception as exc:
-      raise TenantStoreError("Tenant storage cannot be read") from exc
+      raise TenantStoreUnavailable("Tenant storage cannot be read") from exc
     if raw is None:
       return None
     return self._validate(raw, kind, ids)
@@ -212,15 +232,30 @@ class CstoreTenantAdministrationStore:
     try:
       records = self._owner.chainstore_hgetall(hkey=hkey)
     except Exception as exc:
-      raise TenantStoreError("Tenant storage cannot be enumerated") from exc
+      raise TenantStoreUnavailable("Tenant storage cannot be enumerated") from exc
     if not isinstance(records, dict) or len(records) > MAX_ENUMERATED_RECORDS:
-      raise TenantStoreError("Tenant storage enumeration is unavailable")
+      raise TenantStoreUnavailable("Tenant storage enumeration is unavailable")
+    if self._lenient and None in records.values():
+      listed = self._listed()  # a field deleted since is not listed any more; one still listed failed to read
+      records = {key: raw for key, raw in records.items() if raw is not None or key in listed}
+      if records and all(raw is None for raw in records.values()):
+        raise TenantStoreUnavailable("Tenant storage cannot be read")
     return records
+
+  def _listed(self):
+    try:
+      return set(self._owner.chainstore_hkeys(hkey=self._location("tenant", ("enumeration",))[0]))
+    except Exception as exc:
+      raise TenantStoreUnavailable("Tenant storage cannot be enumerated") from exc
+
+  def unread(self, kind, *ids):
+    """True when a row `get` answered None for is still listed: its read failed."""
+    return self._location(kind, ids)[1] in self._listed()
 
   def _fields(self, kind, tenant_id=None, node_address=None):
     for key, raw in self._records().items():
       # A deleted record (RM-107 `delete`) is a tombstone, not a row.
-      if raw is None:
+      if raw is None and not self._lenient:
         continue
       try:
         field = json.loads(key) if isinstance(key, str) else None
@@ -235,8 +270,16 @@ class CstoreTenantAdministrationStore:
         # corruption cannot block an unrelated assignment.
         if node_address is not None and (len(field) < 4 or field[3] != node_address):
           continue
-        if key != self._location(kind, field[2:])[1]:
-          raise TenantStoreError("Invalid tenant storage field")
+        try:
+          if key != self._location(kind, field[2:])[1]:
+            raise TenantStoreError("Invalid tenant storage field")
+        except TenantStoreError:
+          if not self._lenient:
+            raise
+          raw = None  # skipped, as a row that cannot be read
+        if raw is None:
+          self.refused.append((kind, field[2:]))
+          continue
         yield field[2:], raw
 
   def list_node_assignments(self, tenant_id):
@@ -254,13 +297,13 @@ class CstoreTenantAdministrationStore:
 
   def list_engagements(self, tenant_id):
     self._location("engagement", (tenant_id,))
-    return [self._validate(raw, "engagement", ids) for ids, raw in self._fields("engagement", tenant_id)]
+    return list(self._rows("engagement", self._fields("engagement", tenant_id), self._validate))
 
   def list_supporting_documents(self, tenant_id, owner_id):
     """RM-261. One owner's supporting documents, oldest first; a malformed one fails the read closed."""
     self._location("supporting_document", (tenant_id, owner_id))
-    rows = [self._validate(raw, "supporting_document", ids)
-            for ids, raw in self._fields("supporting_document", tenant_id) if ids[0:2] == [tenant_id, owner_id]]
+    rows = list(self._rows("supporting_document", ((ids, raw) for ids, raw in self._fields("supporting_document", tenant_id)
+                                                   if ids[0:2] == [tenant_id, owner_id]), self._validate))
     return sorted(rows, key=lambda row: (row["uploaded_at"], row["document_id"]))
 
   def list_tenant_drafts(self):
@@ -298,24 +341,25 @@ class CstoreTenantAdministrationStore:
     return found
 
   def list_tenants(self):
-    rows = []
-    for ids, raw in self._fields("tenant"):
-      try:
-        decoded = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
-      except (ValueError, UnicodeError, RecursionError) as exc:
-        raise TenantStoreError("Invalid tenant storage record") from exc
-      # Foundation projections have no administration DTO fields and were never published here.
-      if isinstance(decoded, dict) and "kind" not in decoded and "ids" not in decoded:
-        if (len(ids) == 1 and type(decoded.get("schemaVersion")) is int
-            and decoded["schemaVersion"] == 1 and decoded.get("namespace") == self._namespace
-            and decoded.get("tenant_id") == ids[0] and type(decoded.get("active")) is bool
-            and type(decoded.get("allow_pentester")) is bool):
-          continue
-        raise TenantStoreError("Invalid tenant storage record")
-      row = self._validate(decoded, "tenant", ids)
-      if type(row.get("active")) is not bool or type(row.get("allow_pentester")) is not bool:
-        raise TenantStoreError("Invalid tenant storage record")
-      if row["active"]:
-        rows.append(row)
-    return rows
+    """The active tenants; lenient (the anchor pass), those marked `deleting` too."""
+    return [row for row in self._rows("tenant", self._fields("tenant"), self._tenant_row)
+            if row["active"] or (self._lenient and isinstance(row.get("deleting"), dict))]
+
+  def _tenant_row(self, raw, kind, ids):
+    try:
+      decoded = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+    except (ValueError, UnicodeError, RecursionError) as exc:
+      raise TenantStoreError("Invalid tenant storage record") from exc
+    # Foundation projections have no administration DTO fields and were never published here.
+    if isinstance(decoded, dict) and "kind" not in decoded and "ids" not in decoded:
+      if (len(ids) == 1 and type(decoded.get("schemaVersion")) is int
+          and decoded["schemaVersion"] == 1 and decoded.get("namespace") == self._namespace
+          and decoded.get("tenant_id") == ids[0] and type(decoded.get("active")) is bool
+          and type(decoded.get("allow_pentester")) is bool):
+        return None
+      raise TenantStoreError("Invalid tenant storage record")
+    row = self._validate(decoded, kind, ids)
+    if type(row.get("active")) is not bool or type(row.get("allow_pentester")) is not bool:
+      raise TenantStoreError("Invalid tenant storage record")
+    return row
 

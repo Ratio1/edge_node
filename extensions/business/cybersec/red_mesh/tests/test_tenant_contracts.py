@@ -12,15 +12,19 @@ from extensions.business.cybersec.red_mesh.tenancy.administration import _contra
 from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
 from extensions.business.cybersec.red_mesh.services.tenant_contract import (
   ContractRefused, resolve_contract, resolve_draft_document, resolve_engagement_pack, resolve_tenant_contract_document)
+from extensions.business.cybersec.red_mesh.services.pdf_signature import verify_signed_pdf
+from extensions.business.cybersec.red_mesh.services.tenant_contract import document_signer
+from .signed_pdf_fixture import signed_variant
 from .asset_fixture import pick
+from .engagement_fixture import legacy_plugin_engagement
 from .contract_fixture import FakeDocumentStore, envelope
 from .test_engagement_drafts import COMPLETE
 from .test_tenant_draft_setup import OWN_NODE, _SetupCase
 from .test_tenant_drafts import GENERATED_AT, TENANCY_HKEY, ok, refused, snapshot_of
 
-SIGNED_2 = b"%PDF-1.7\n%fixture signed second contract\n%%EOF\n"
+SIGNED_2 = signed_variant("fixture signed second contract")
 GENERATED_2 = b"%PDF-1.7\n%fixture generated second contract\n%%EOF\n"
-SIGNED_3 = b"%PDF-1.7\n%fixture signed third contract\n%%EOF\n"
+SIGNED_3 = signed_variant("fixture signed third contract")
 GENERATED_3 = b"%PDF-1.7\n%fixture generated third contract\n%%EOF\n"
 SHARED_A = {"node_address": "Node-A", "mode": "shared"}
 PRIVATE_B = {"node_address": "Node-B", "mode": "private"}
@@ -54,7 +58,7 @@ class _ContractSetCase(_SetupCase):
     return self.plugin.upload_tenant_contract_document(actor or self.actor, tenant_id, contract_id, "signed.pdf",
                                                        base64.b64encode(raw).decode("ascii"))
 
-  def ready_contract(self, tenant_id, nodes, signed=SIGNED_2, generated=GENERATED_2, effective_from="2027-01-01"):
+  def ready_contract(self, tenant_id, nodes, signed=SIGNED_2, generated=GENERATED_2, effective_from="2026-10-01"):
     """A contract draft with its dates, plan, generated pack and signed copy: ready to activate."""
     contract_id = ok(self, self.contract_draft(tenant_id))["contract_id"]
     ok(self, self.update_contract(tenant_id, contract_id, {"effective_from": effective_from, "nodes": nodes}))
@@ -75,10 +79,11 @@ class _ContractSetCase(_SetupCase):
     return sorted((row["node_address"], row["mode"], row["active"]) for row in self.repo.list_node_assignments(tenant_id))
 
   def engagement(self, tenant_id, request_id=None, actor=None, **extra):
+    """An engagement from before RM-361: no signed pack. Where the creation matters, activate a draft."""
     asset = self.asset_in(tenant_id)
-    return self.plugin.create_engagement(actor or self.actor, tenant_id, request_id or str(uuid4()),
-                                         COMPLETE["display_name"], COMPLETE["valid_from"], COMPLETE["valid_until"],
-                                         COMPLETE["context"], [pick(asset)], **extra)
+    return legacy_plugin_engagement(self.plugin, actor or self.actor, tenant_id, request_id or str(uuid4()),
+                                    COMPLETE["display_name"], COMPLETE["valid_from"], COMPLETE["valid_until"],
+                                    COMPLETE["context"], [pick(asset)], **extra)
 
   def admission_service(self):
     """The launch gate's service with its clock pinned inside the `COMPLETE` engagement window."""
@@ -86,10 +91,10 @@ class _ContractSetCase(_SetupCase):
     service.clock = lambda: datetime(2026, 10, 15, tzinfo=timezone.utc)
     return service
 
-  def second_contract_tenant(self, nodes=(SHARED_A,)):
+  def second_contract_tenant(self, nodes=(SHARED_A,), effective_from="2026-10-01"):
     """An active, contract-fixed tenant with `c_2` activated for `nodes`: (tenant_id, c_2)."""
     _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
-    contract_id = self.ready_contract(tenant_id, list(nodes))
+    contract_id = self.ready_contract(tenant_id, list(nodes), effective_from=effective_from)
     ok(self, self.activate_contract(tenant_id, contract_id))
     return tenant_id, contract_id
 
@@ -200,7 +205,7 @@ class TestLifecycle(_ContractSetCase):
     tenant = self.tenant_row(tenant_id)
     block = tenant["contracts"][contract_id]
     self.assertEqual(set(block), {"contract", "contract_generated", "effective_from", "effective_until", "nodes", "note",
-                                  "activated_by", "activated_at", "supersedes", "superseded_by"})
+                                  "activated_by", "activated_at", "committed_at", "supersedes", "superseded_by"})
     self.assertEqual((block["contract"], block["contract_generated"]["nodes"], block["effective_from"],
                       block["effective_until"], block["nodes"], block["activated_by"], block["supersedes"], block["superseded_by"]),
                      (signed["document"], [SHARED_A, PRIVATE_B], "2027-01-01", "2027-12-31", [SHARED_A, PRIVATE_B],
@@ -218,7 +223,7 @@ class TestLifecycle(_ContractSetCase):
     self.assertIsNone(self.stored_contract(tenant_id, contract_id))
 
   def test_the_tenant_lists_its_contracts_to_every_member_without_file_names(self):
-    tenant_id, contract_id = self.second_contract_tenant(nodes=[SHARED_A, PRIVATE_B])
+    tenant_id, contract_id = self.second_contract_tenant(nodes=[SHARED_A, PRIVATE_B], effective_from="2026-10-02")
     self.store.grant("acme.admin", tenant_id)
     for actor in (self.actor, {"account_id": "acme.admin"}):
       with self.subTest(actor=actor["account_id"]):
@@ -229,10 +234,10 @@ class TestLifecycle(_ContractSetCase):
         # RM-249: the replaced `c_1` is archived, the contract in force active.
         self.assertEqual([entry["state"] for entry in contracts], ["archived", "active"])
         self.assertEqual(contracts[0]["nodes"], [{"nodeAddress": "Node-A", "mode": "shared"}])
-        self.assertEqual(contracts[0]["effectiveFrom"], "2026-11-01")
+        self.assertEqual(contracts[0]["effectiveFrom"], "2026-10-01")
         self.assertEqual(contracts[1]["nodes"], [{"nodeAddress": "Node-A", "mode": "shared"}, {"nodeAddress": "Node-B", "mode": "private"}])
         self.assertEqual((contracts[1]["effectiveFrom"], contracts[1]["sha256"]),
-                         ("2027-01-01", hashlib.sha256(SIGNED_2).hexdigest()))
+                         ("2026-10-02", hashlib.sha256(SIGNED_2).hexdigest()))
         self.assertEqual((contracts[1]["supersedes"], contracts[1]["supersededBy"]), ("c_1", None))
     # The file name and the download stay on the platform-only per-contract read.
     record = ok(self, self.plugin.get_tenant_contract(self.actor, tenant_id, contract_id))
@@ -290,6 +295,37 @@ class TestLifecycle(_ContractSetCase):
     self.assertIsNone(self.stored_contract(tenant_id, contract_id))
     self.assertEqual(self.events[-1][0], "tenant_contract_draft_deleted")
     del refs
+
+  def test_a_changed_term_makes_the_pack_stale_and_a_signed_copy_locks_it(self):
+    _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
+    contract_id = self.ready_contract(tenant_id, [SHARED_A])
+    longer = {"effective_until": "2028-12-31"}
+    refused(self, self.update_contract(tenant_id, contract_id, longer), 409, "term_locked")
+    ok(self, self.update_contract(tenant_id, contract_id, {"effective_from": "2026-10-01"}))  # the same date still saves
+    ok(self, self.update_contract(tenant_id, contract_id, {"state": "missing"}))
+    ok(self, self.update_contract(tenant_id, contract_id, longer))
+    # The signed old pack does not activate under the new term.
+    ok(self, self.upload_contract(tenant_id, contract_id))
+    result = self.activate_contract(tenant_id, contract_id)
+    refused(self, result, 409, "draft_incomplete")
+    self.assertEqual(result["missing"], ["item:contract_stale"])
+
+  def test_a_changed_term_makes_a_pack_without_a_recorded_term_stale_until_it_is_set_back(self):
+    _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
+    contract_id = self.ready_contract(tenant_id, [SHARED_A])
+    ok(self, self.update_contract(tenant_id, contract_id, {"state": "missing"}))
+    row = self.stored_contract(tenant_id, contract_id)
+    del row["generated"]["term"]
+    self.repo.put("tenant_contract_draft", tenant_id, contract_id, record=row)
+    ok(self, self.update_contract(tenant_id, contract_id, {"effective_until": "2028-12-31"}))
+    ok(self, self.upload_contract(tenant_id, contract_id))
+    result = self.activate_contract(tenant_id, contract_id)
+    refused(self, result, 409, "draft_incomplete")
+    self.assertEqual(result["missing"], ["item:contract_stale"])
+    ok(self, self.update_contract(tenant_id, contract_id, {"state": "missing"}))
+    ok(self, self.update_contract(tenant_id, contract_id, {"effective_until": None}))
+    ok(self, self.upload_contract(tenant_id, contract_id))
+    ok(self, self.activate_contract(tenant_id, contract_id))
 
   def test_the_id_forms_of_generation_are_exclusive_and_the_plan_is_bound(self):
     draft_id, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
@@ -390,7 +426,7 @@ class TestInUseAndDelete(_ContractSetCase):
     refused(self, self.upload_contract(tenant_id, same, raw=SIGNED_2), 409, "contract_in_use")
     self.assertEqual(self.stored_contract(tenant_id, same)["state"], "missing")
     # And a contract draft's own files, before activation, hold their refs too.
-    fourth = self.ready_contract(tenant_id, [SHARED_A], signed=b"%PDF-1.7\n%four\n%%EOF\n", generated=b"%PDF-1.7\n%gen four\n%%EOF\n")
+    fourth = self.ready_contract(tenant_id, [SHARED_A], signed=signed_variant("four"), generated=b"%PDF-1.7\n%gen four\n%%EOF\n")
     held = self.stored_contract(tenant_id, fourth)["document"]
     result = service.prepare_tenant(self.actor, str(uuid4()), "Other", "other", "initial-2",
                                     legal={"name": "Other SRL", "registration_id": "RO2", "signer_name": "A", "signer_role": "B"},
@@ -415,21 +451,12 @@ class TestInUseAndDelete(_ContractSetCase):
 
 
 class TestEngagementsPickAContract(_ContractSetCase):
-  def test_an_engagement_binds_to_the_picked_contract_and_replays(self):
+  def test_an_engagement_names_its_contract_and_one_outside_the_set_is_a_damaged_record(self):
     tenant_id, contract_id = self.second_contract_tenant()
     tenant = self.tenant_row(tenant_id)
-    request_id = str(uuid4())
-    second = ok(self, self.engagement(tenant_id, request_id, contract_id=contract_id))
+    second = ok(self, self.engagement(tenant_id, contract_id=contract_id))
     self.assertEqual(second["contractSha256"], tenant["contracts"][contract_id]["contract"]["sha256"])
     self.assertEqual(second["contractId"], contract_id)  # RM-248: the read names the contract
-    # Replays: the intent carries the pick only when it was sent.
-    self.assertEqual(ok(self, self.engagement(tenant_id, request_id, contract_id=contract_id))["replayed"], True)
-    refused(self, self.engagement(tenant_id, request_id), 409, "contract_superseded")
-    for label, bad in {"unknown": "c_9", "malformed": "two", "first id spelled": "c_01"}.items():
-      with self.subTest(label):
-        refused(self, self.engagement(tenant_id, contract_id=bad), 400, "contract_unknown")
-    # `c_1` spelled out is the default, and archived.
-    refused(self, self.engagement(tenant_id, contract_id="c_1"), 409, "contract_superseded")
     service = self.admission_service()
     self.store.grant("acme.admin", tenant_id)
     service.resolve_execution_admission(self.actor, tenant_id, second["engagementId"], "ea_1")
@@ -513,14 +540,14 @@ class TestRevisions(_ContractSetCase):
     self.assertEqual(tenant["contracts"][second]["superseded_by"], third)
     self.assertEqual(tenant["contracts"][third]["supersedes"], second)
     self.assertIsNone(tenant["contracts"][third]["superseded_by"])
+    # RM-338: the signer recorded at upload is read back from the activated contract's envelope.
+    self.assertEqual(document_signer(self.documents, tenant["contracts"][third]["contract"]), verify_signed_pdf(SIGNED_3))
     contracts = ok(self, self.plugin.get_tenant(self.actor, tenant_id))["contracts"]
     self.assertEqual([(entry["contractId"], entry["supersedes"], entry["supersededBy"], entry["state"]) for entry in contracts],
                      [("c_1", None, second, "archived"), (second, "c_1", third, "archived"), (third, second, None, "active")])
     self.assertEqual(ok(self, self.plugin.get_tenant_contract(self.actor, tenant_id))["superseded_by"], second)
-    # RM-249: the engagement on the replaced contract is flagged and cannot launch; a new one on it is refused.
+    # RM-249: the engagement on the replaced contract is flagged and cannot launch.
     self.assertIs(ok(self, self.plugin.get_engagement(self.actor, tenant_id, picked["engagementId"]))["engagement"]["contractArchived"], True)
-    refused(self, self.engagement(tenant_id), 409, "contract_superseded")
-    refused(self, self.engagement(tenant_id, contract_id=second), 409, "contract_superseded")
     on_third = ok(self, self.engagement(tenant_id, contract_id=third))
     self.assertEqual(on_third["contractSha256"], tenant["contracts"][third]["contract"]["sha256"])
     self.assertIs(on_third["contractArchived"], False)
@@ -530,7 +557,7 @@ class TestRevisions(_ContractSetCase):
   def test_a_contract_is_replaced_once_and_a_revision_of_a_replaced_one_is_refused(self):
     tenant_id, second = self.second_contract_tenant()
     first = self.revision(tenant_id, second)
-    rival = self.revision(tenant_id, second, signed=b"%PDF-1.7\n%rival\n%%EOF\n", generated=b"%PDF-1.7\n%gen rival\n%%EOF\n")
+    rival = self.revision(tenant_id, second, signed=signed_variant("rival"), generated=b"%PDF-1.7\n%gen rival\n%%EOF\n")
     ok(self, self.activate_contract(tenant_id, first["contract_id"]))
     tenant_before = self.tenant_row(tenant_id)
     refused(self, self.activate_contract(tenant_id, rival["contract_id"]), 409, "contract_superseded")

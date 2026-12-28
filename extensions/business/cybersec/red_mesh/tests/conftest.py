@@ -1,3 +1,4 @@
+import importlib
 import json
 import sys
 import struct
@@ -147,10 +148,20 @@ def private_ok_client(*args, **kwargs):
   return GrayboxHttpClient(*args, **kwargs)
 
 
+# The modules whose plugin class derives from a naeural_core base class.
+PLUGIN_MODULES = (
+  'extensions.business.cybersec.red_mesh.pentester_api_01',
+  'extensions.business.cybersec.red_mesh.redmesh_llm_agent_api',
+)
+
+
 def mock_plugin_modules():
-  """Install mock modules so pentester_api_01 can be imported without naeural_core."""
+  """Import the plugin modules over a stub base class, so that they need no naeural_core.
+
+  The stubs leave sys.modules again: a later test in the same process can need the real core.
+  """
   install_pymisp_stub()
-  if 'extensions.business.cybersec.red_mesh.pentester_api_01' in sys.modules:
+  if all(name in sys.modules for name in PLUGIN_MODULES):
     return  # Already imported successfully
 
   # Build a real class to avoid metaclass conflicts
@@ -195,5 +206,11 @@ def mock_plugin_modules():
     'naeural_core.business.default.web_app': MagicMock(),
     'naeural_core.business.default.web_app.fast_api_web_app': mock_module,
   }
-  for mod_name, mod in modules_to_mock.items():
-    sys.modules.setdefault(mod_name, mod)
+  added = [name for name in modules_to_mock if name not in sys.modules]
+  sys.modules.update({name: modules_to_mock[name] for name in added})
+  try:
+    for name in PLUGIN_MODULES:
+      importlib.import_module(name)
+  finally:
+    for name in added:
+      sys.modules.pop(name, None)

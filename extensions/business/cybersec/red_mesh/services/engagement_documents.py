@@ -1,20 +1,22 @@
 """RM-095 phase 2, RM-107: the documents an engagement is created around.
 
-Each is uploaded first through `upload_engagement_document` (Super-Tenant Admin only, owner
-2026-09-28; tenant- and uploader-stamped envelopes of their own kind) with its kind, title and
-comment, and bound here by reference. A job-level `upload_authorization` envelope cannot be bound.
+Each is uploaded first (tenant- and uploader-stamped envelopes of their own kind) with its kind, title and
+comment, and bound by reference when an engagement draft that holds it is activated (RM-261).
+`upload_engagement_document` stores nothing: it refuses, as `create_engagement` does. A job-level `upload_authorization` envelope cannot be bound.
 Storage I/O happens outside the administration lock, as for the tenant contract
 (`tenant_contract.py`, whose `contract_result` shapes these responses too); the administration
 service only sees the verified document references.
 """
+import base64
 from datetime import datetime, timezone
 
 from .authorization_upload import AuthorizationUploadError, validate_document
-from .tenant_contract import CONTRACT_KIND, ContractRefused
+from .pdf_signature import NOT_PDF, log_refusal
+from .tenant_contract import CONTRACT_KIND, ContractRefused, check_signed_pdf
 from ..tenancy.engagements import EngagementInvalid, normalize_document_labels
 
 ENGAGEMENT_DOCUMENT_KIND = "redmesh_engagement_document"
-# RM-107: every document kind may be a PDF, PNG or JPEG (a signed agreement is often a scan).
+# RM-107: every document kind may be a PDF, PNG or JPEG; RM-338: kind `agreement` is then narrowed to a signed PDF.
 DOCUMENT_FORMATS = None
 # The envelope's `kind` names the envelope type, so the document's own kind is `document_kind`.
 # Envelopes written before RM-107 (1.0) carry no labels and are never bound.
@@ -31,12 +33,21 @@ def _labels(kind, title, comment):
 
 def store_engagement_document(documents, *, filename, content_b64, tenant_id, uploaded_by, kind, title,
                               comment="", now_fn=None):
-  """Validate one engagement document (PDF, PNG or JPEG) and its labels, store it; return its reference."""
+  """Validate one engagement document (PDF, PNG or JPEG) and its labels, store it; return its reference.
+
+  RM-338: kind `agreement` takes only a signed PDF (checked before storage; the signers go in the
+  envelope, read back by `tenant_contract.document_signer`); the other kinds are unchanged."""
   labels = _labels(kind, title, comment)
   try:
     document = validate_document(filename, content_b64, accepted=DOCUMENT_FORMATS)
   except AuthorizationUploadError as exc:
-    raise ContractRefused(400, exc.code) from None
+    if labels["kind"] == "agreement":
+      log_refusal(NOT_PDF if exc.code == "bad_mime" else exc.code)
+    raise ContractRefused(400, NOT_PDF if labels["kind"] == "agreement" and exc.code == "bad_mime" else exc.code) from None
+  signer = None
+  if labels["kind"] == "agreement":
+    signer, document = check_signed_pdf(document)
+    content_b64 = base64.b64encode(document.raw).decode("ascii")
   uploaded_at = (now_fn or (lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))()
   envelope = {
     "kind": ENGAGEMENT_DOCUMENT_KIND, "schema_version": ENVELOPE_SCHEMA_VERSION, "tenant_id": tenant_id,
@@ -45,6 +56,8 @@ def store_engagement_document(documents, *, filename, content_b64, tenant_id, up
     "sha256": document.sha256_hex, "uploaded_at": uploaded_at, "uploaded_by": uploaded_by,
     "content_b64": content_b64 if isinstance(content_b64, str) else "",
   }
+  if signer is not None:
+    envelope["signer"] = signer
   ref = documents.put(envelope)
   return {"ref": ref, **labels, **{key: envelope[key] for key in _REF_FIELDS}}
 

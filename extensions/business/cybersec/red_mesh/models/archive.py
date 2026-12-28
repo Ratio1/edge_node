@@ -554,6 +554,8 @@ class JobArchive:
   stix_export: dict = None
   opencti_export: dict = None
   taxii_export: dict = None
+  # RM-269 K: {reason, actor, at, progress} of a STOPPED job, recorded at the real stop site; absent otherwise.
+  stop_info: dict = None
   _execution_binding: ExecutionBinding | None = field(init=False, repr=False)
 
   def __post_init__(self):
@@ -594,4 +596,5 @@ class JobArchive:
       stix_export=d.get("stix_export"),
       opencti_export=d.get("opencti_export"),
       taxii_export=d.get("taxii_export"),
+      stop_info=d.get("stop_info"),
     )

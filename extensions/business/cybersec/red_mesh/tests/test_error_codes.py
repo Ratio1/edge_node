@@ -12,7 +12,7 @@ CATALOGUE = ROOT / "references" / "static" / "error-codes.json"
 CODE = re.compile(r"[a-z][a-z0-9_]*\Z")
 # Dynamic `error` expressions (including `exc.code`) need an explicit catalogue entry.
 DYNAMIC_CODES = (
-  "anonymous_credentials_refused", "anonymous_mode_unavailable", "anonymous_not_allowed", "approve_blocked",
+  "anonymous_credentials_refused", "anonymous_mode_unavailable", "anonymous_not_allowed",
   "archive_unavailable", "artifact_not_found", "invalid_messages", "invalid_profile",
   "invalid_review_actor", "invalid_review_answer", "job_not_finalized", "llm_request_failed",
   "misp_export_failed", "note_required", "purge_force_purged", "purge_refused",
@@ -76,7 +76,7 @@ def literal_codes(root=ROOT):
         name = node.func.id if isinstance(node.func, ast.Name) else (
           node.func.attr if isinstance(node.func, ast.Attribute) else None)
         positions = {"_denied": 1, "_refuse": 0, "AssessmentInvalid": 0,
-                     "TenantStoreError": 0, "_manual_analysis_error": 0,
+                     "TenantStoreError": 0, "_manual_analysis_error": 0, "LlmCallError": 0,
                      **error_helpers}
         if name == "_error" and name not in error_helpers:
           failures.append(f"{path}:{node.lineno}: _error has no local code signature")
@@ -173,6 +173,15 @@ class TestErrorCodes(unittest.TestCase):
                         'def reply():\n  return _error(404, "signature_code")\n', encoding="utf-8")
       self.assertEqual(literal_codes(Path(directory)), {"signature_code"})
 
+  def test_the_code_of_a_raised_call_error_requires_a_catalogue_entry(self):
+    with tempfile.TemporaryDirectory() as directory:
+      source = Path(directory) / "calls.py"
+      source.write_text('MISSING = "missing_constant_code"\ndef call(error):\n'
+                        '  if error:\n    raise LlmCallError(error.code, "x")\n'
+                        '  if error is None:\n    raise LlmCallError(MISSING, "x")\n'
+                        '  raise LlmCallError("missing_raised_code", "x")\n', encoding="utf-8")
+      self.assertEqual(literal_codes(Path(directory)), {"missing_constant_code", "missing_raised_code"})
+
   def test_dynamic_codes_are_exported(self):
     self.assertFalse(set(DYNAMIC_CODES) - self.codes)
 
@@ -195,7 +204,6 @@ class TestErrorCodes(unittest.TestCase):
     self.assertEqual(params["scope_exceeded"], {"ports", "tests"})
     self.assertEqual(params["unknown_feature"], {"features"})
     self.assertEqual(params["environment_dune_floor"], {"environment", "min_seconds", "max_seconds"})
-    self.assertNotIn("approve_blocked", params["approve_blocked"])
 
 
 if __name__ == "__main__":

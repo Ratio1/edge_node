@@ -318,7 +318,7 @@ class TestArtifactRepository(unittest.TestCase):
       run_gc=True,
       cleanup_local_files=True,
       show_logs=True,
-      raise_on_error=False,
+      raise_on_error=True,  # only the error says why the relay refused (I-503)
     )
 
   def test_artifact_repository_supports_typed_models(self):

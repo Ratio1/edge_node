@@ -3,7 +3,6 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from extensions.business.cybersec.red_mesh.services.event_hooks import (
-  emit_attestation_status_event,
   emit_export_status_event,
   emit_finding_event,
   emit_lifecycle_event,
@@ -227,7 +226,7 @@ class TestEventLifecycleHooks(unittest.TestCase):
     self.assertEqual(owner._emit_timeline_event.call_count, 1)
 
   @patch("extensions.business.cybersec.red_mesh.services.event_hooks.deliver_redmesh_event")
-  def test_export_attestation_and_finding_hooks_use_specific_event_types(self, deliver):
+  def test_export_and_finding_hooks_use_specific_event_types(self, deliver):
     seen = []
 
     def _sent(_owner, event, integration_id="wazuh", tenant_id=None):
@@ -245,12 +244,9 @@ class TestEventLifecycleHooks(unittest.TestCase):
 
     emit_finding_event(owner, job_specs, finding={"finding_id": "f-1", "title": "Finding", "severity": "HIGH"}, event_action="created")
     emit_export_status_event(owner, job_specs, adapter_type="misp", status="completed", destination_label="misp")
-    emit_attestation_status_event(owner, job_specs, state="submitted", network="sepolia", tx_hash="0xtx")
 
     self.assertIn("redmesh.finding.created", seen)
     self.assertIn("redmesh.export.misp.completed", seen)
-    self.assertIn("redmesh.attestation.submitted", seen)
-    self.assertEqual(job_specs["soc_event_status"]["last_attestation_event_status"], "sent")
 
 
 if __name__ == "__main__":

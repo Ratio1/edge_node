@@ -170,6 +170,16 @@ class CStoreJobRunning:
   safety_profile: str = None
   # RM-165 stop-all: the snapshot's `engagement_stop_generation`, so every node's tick compares it without a config read.
   engagement_stop_generation: int = None
+  # RM-269 K: why, by whom, when and how far a STOPPED job was stopped; absent on any other job.
+  stop_info: dict = None
+  # RM-341: scan-event anchors not yet queued (`attestation_v2.scan_events`); the plugin tick drains them.
+  anchor_intents: list = None
+  # A running single-pass scan whose engagement ended: `{reason, at}`. Gone once the job ends. A worker excused for
+  # that end (its report could not be stored) has the reason on its own entry too.
+  engagement_end: dict = None
+  # The launcher is building the pass report: `{since, tries, retry_at, left_out, reason}` (finalization
+  # `_start_collecting`). Gone once the pass is finished.
+  collecting: dict = None
   execution_binding: ExecutionBinding | None = None
 
   def __post_init__(self):
@@ -233,6 +243,10 @@ class CStoreJobRunning:
       ),
       safety_profile=d.get("safety_profile"),
       engagement_stop_generation=d.get("engagement_stop_generation"),
+      engagement_end=d.get("engagement_end"),
+      collecting=d.get("collecting"),
+      stop_info=d.get("stop_info"),
+      anchor_intents=d.get("anchor_intents"),
     )
 
 
@@ -284,6 +298,8 @@ class CStoreJobFinalized:
   model_test_summary: dict = None
   model_test_node_selection: dict = None
   model_test_raw_evidence: dict = None
+  stop_info: dict = None            # RM-269 K: kept from the job record so the stub shows why the job stopped
+  anchor_intents: list = None  # RM-341: see CStoreJobRunning
   execution_binding: ExecutionBinding | None = None
 
   def __post_init__(self):
@@ -344,6 +360,8 @@ class CStoreJobFinalized:
       model_test_raw_evidence=_sanitize_raw_evidence_if_present(
         d.get("model_test_raw_evidence") or d.get("model_test_raw_evidence_metadata")
       ),
+      stop_info=d.get("stop_info"),
+      anchor_intents=d.get("anchor_intents"),
     )
 
 
@@ -391,6 +409,8 @@ class WorkerProgress:
   model_test_results: dict = None
   model_test_summary: dict = None
   threads: dict = None              # {thread_id: {phase, ports_scanned, ports_total, open_ports_found}}
+  upload_pending_since: float = None  # the node finished its scan and still tries to store the report
+  engagement_halt: str = None       # the engagement end this node saw, on a row without a report
 
   def to_dict(self) -> dict:
     payload = asdict(self)
@@ -453,4 +473,6 @@ class WorkerProgress:
       model_test_results=d.get("model_test_results"),
       model_test_summary=d.get("model_test_summary"),
       threads=d.get("threads"),
+      upload_pending_since=d.get("upload_pending_since"),
+      engagement_halt=d.get("engagement_halt"),
     )

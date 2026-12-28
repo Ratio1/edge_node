@@ -605,28 +605,6 @@ def launch_model_test(
     engagement_stop_generation=(engagement or {}).get("stop_all_generation"),
     execution_binding=execution_binding,
   ).to_dict()
-  if blockchain_attestation_enabled:
-    submit_start_attestation = getattr(owner, "_submit_redmesh_job_start_attestation", None)
-    try:
-      redmesh_job_start_attestation = (
-        submit_start_attestation(job_id, job_specs, workers)
-        if callable(submit_start_attestation)
-        else None
-      )
-    except Exception as exc:
-      return {
-        "error": "attestation_failed",
-        "detail": f"Blockchain attestation is required but the model-test start attestation failed: {exc}",
-      }
-    if not (
-      isinstance(redmesh_job_start_attestation, dict)
-      and redmesh_job_start_attestation.get("tx_hash")
-    ):
-      return {
-        "error": "attestation_failed",
-        "detail": "Blockchain attestation is required but the model-test start attestation failed.",
-      }
-    job_specs["redmesh_job_start_attestation"] = redmesh_job_start_attestation
   _emit_timeline(
     owner,
     job_specs,
@@ -643,7 +621,23 @@ def launch_model_test(
     actor=getattr(owner, "ee_id", ""),
     actor_type="node",
   )
-  persisted_specs = _write_job_record(owner, job_id, job_specs)
+  def remove_files():
+    for cid in (job_config_cid, secret_ref):
+      _artifact_repo(owner).delete(cid, purge=True)
+
+  try:
+    persisted_specs = _write_job_record(owner, job_id, job_specs)
+  except Exception:
+    # The write may have landed before it raised: the files go only when the store's listing shows no record.
+    if owner._job_record_deleted(job_id) is True:
+      remove_files()
+    raise
+  if persisted_specs is None or owner._job_record_deleted(job_id) is True:  # not stored, as for a scan launch
+    remove_files()
+    return {
+      "error": "storage_error",
+      "detail": "Failed to store the model test job record",
+    }
   _write_initial_progress(owner, job_id, execution_node, created_at)
   return {
     "job_specs": persisted_specs,

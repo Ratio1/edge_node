@@ -119,6 +119,14 @@ class TestPurgeAdmission(PurgeAdmissionCase):
       self.call("purge_all_redmesh_data")
     self.assertEqual(purge.call_args.kwargs["tenant_id"], self.tenant_id)
 
+  def test_a_purge_hands_on_the_admitted_record_so_a_later_failed_read_is_not_job_not_found(self):
+    self.as_role("super_tenant_admin")
+    import sys
+    module = sys.modules[self.Plugin.__module__]
+    with patch.object(module, "purge_job", return_value={"status": "success"}) as purge:
+      self.call("purge_job")
+    self.assertEqual(purge.call_args.kwargs["known_job"]["job_id"], "job-1")
+
   def test_every_other_tenant_role_is_refused(self):
     for role in ("super_pentester", "tenant_admin", "tenant_pentester", "tenant_user"):
       for name in NAMES:
@@ -302,12 +310,27 @@ class TestPerItemOutcomes(unittest.TestCase):
     outcomes = {row["job_id"]: row for row in result["outcomes"]}
     self.assertEqual(outcomes["legacy"]["outcome"], "force_purged", result)
 
-  def test_a_foreign_launcher_job_is_reported_as_refused_and_never_touched(self):
-    jobs = {"theirs": {"job_id": "theirs", "job_status": "FINALIZED", "launcher": "node-b"}}
-    result, calls = self._run(jobs, {})
-    outcomes = {row["job_id"]: row for row in result["outcomes"]}
-    self.assertEqual(outcomes["theirs"]["outcome"], "refused", result)
-    self.assertEqual(calls, [], "a foreign-launcher job was purged")
+  def test_a_running_job_whose_record_cannot_be_read_is_refused_and_not_counted_as_purged(self):
+    jobs = {name: {"job_id": name, "job_status": "RUNNING", "launcher": "node-a"} for name in ("read", "lost")}
+    owner = self._owner(jobs)
+    owner.scan_jobs = {}
+    owner.chainstore_hget.side_effect = lambda *, hkey, key: jobs[key] if key == "read" else None
+    with patch.object(self.control, "stop_and_delete_job", return_value={"status": "success"}) as stop:
+      result = self.control.purge_all_jobs(owner, checked_jobs=jobs)
+    stop.assert_called_once_with(owner, "read", checked_job=jobs["read"])  # not read a second time, so no new gap
+    self.assertEqual({row["job_id"]: row["outcome"] for row in result["outcomes"]},
+                     {"read": "purged", "lost": "refused"}, result)
+    self.assertEqual((result["jobs_succeeded"], result["jobs_failed"], result["jobs_force_purged"]), (1, 1, 0))
+    self.assertIn("could not be read", result["errors"][0]["detail"])
+
+  def test_a_finished_job_another_node_launched_is_purged(self):
+    for status in ("FINALIZED", "STOPPED", "FAILED"):
+      with self.subTest(status=status):
+        jobs = {"theirs": {"job_id": "theirs", "job_status": status, "launcher": "node-b"}}
+        with patch.object(self.control, "stop_and_delete_job", side_effect=AssertionError("already ended")), \
+             patch.object(self.control, "purge_job", return_value={"status": "success"}):
+          result = self.control.purge_all_jobs(self._owner(jobs), checked_jobs=jobs)
+        self.assertEqual(result["outcomes"][0]["outcome"], "purged", result)
 
   def test_the_outcomes_account_for_every_job_and_agree_with_the_counters(self):
     """The counters stay for compatibility, so they must not be able to drift from the list."""
@@ -379,7 +402,6 @@ class TestSweepsStayInsideTheAdmittedTenant(unittest.TestCase):
     wrong reason."""
     self._run(checked_jobs=True)
     self.assertIn(("test-instance:live", "job-a:w1"), self.tombstoned, self.tombstoned)
-    self.assertIn(("test-instance", "job-a"), self.tombstoned, self.tombstoned)
 
   def test_an_internal_whole_node_purge_still_sweeps_everything(self):
     """`checked_jobs=None` is the legacy internal path and keeps its whole-node behaviour."""
@@ -414,7 +436,9 @@ class TestTheLedgerIsLiveOnThePurgePath(unittest.TestCase):
     owner.chainstore_hgetall.side_effect = lambda *, hkey: {}
     owner._normalize_job_record.side_effect = lambda k, r, **kw: (k, r)
     owner.r1fs.delete_file.return_value = delete_ok
+    owner.chainstore_hset.return_value = True
     owner.r1fs.get_json.return_value = {"passes": []}
+    owner.chainstore_hget.side_effect = lambda *, hkey, key: self._job() if (hkey, key) == ("test-instance", "job-1") else None
     return owner
 
   def _job(self):
@@ -454,21 +478,21 @@ class TestPurgeInformationalCodes(unittest.TestCase):
     from unittest.mock import MagicMock
     owner = MagicMock()
     repo = MagicMock()
-    repo.get_job.return_value = None
     with patch.object(self.control, "_job_repo", return_value=repo):
-      missing = self.control._purge_job_locked(owner, "absent")
+      missing = self.control._purge_job_locked(owner, "absent", None, {})
     self.assertEqual(missing["error_code"], "job_not_found")
     self.assertNotIn("error", missing)
 
-    repo.get_job.return_value = {"job_id": "job-1"}
     owner._normalize_job_record.return_value = ("job-1", None)
     with patch.object(self.control, "_job_repo", return_value=repo):
-      invalid = self.control._purge_job_locked(owner, "job-1")
+      invalid = self.control._purge_job_locked(owner, "job-1", {"job_id": "job-1"}, {})
     self.assertEqual(invalid["error_code"], "job_not_found")
     self.assertNotIn("error", invalid)
 
-    running = self.control._purge_job_locked(owner, "job-1", checked_job={
-      "job_status": "RUNNING", "workers": {"worker": {"finished": False}}})
+    owner._normalize_job_record.return_value = None
+    owner._normalize_job_record.side_effect = lambda k, r: (k, r)
+    running = self.control._purge_job_locked(owner, "job-1", {  # every worker is done, its launcher is not
+      "job_status": "FINALIZING", "workers": {"worker": {"finished": True}}}, {})
     self.assertEqual(running["error_code"], "job_running")
     self.assertNotIn("error", running)
 
@@ -481,10 +505,11 @@ class TestPurgeInformationalCodes(unittest.TestCase):
       "job-1:profile": {"submissions": [{"cid": "shared-cid"}]}}
     repo = MagicMock()
     repo.list_jobs.return_value = {"job-2": {"job_config_cid": "shared-cid"}}
+    owner._normalize_job_record.side_effect = lambda k, r: (k, r)
     job = {"job_status": "FINALIZED", "launcher": "node-a", "workers": {}}
     with patch.object(self.control, "_job_repo", return_value=repo), \
          patch.object(self.control, "_artifact_repo", return_value=MagicMock()):
-      result = self.control._purge_job_locked(owner, "job-1", checked_job=job)
+      result = self.control._purge_job_locked(owner, "job-1", job, {})
     self.assertEqual(result["error_code"], "submission_artifacts_shared")
     self.assertEqual(result["status"], "partial")
     self.assertNotIn("error", result)
@@ -519,11 +544,12 @@ class TestPurgeKeepsEverythingWhenAChildIsUnreadable(unittest.TestCase):
     owner._normalize_job_record.side_effect = lambda k, r, **kw: (k, r)
     owner.r1fs.delete_file.return_value = True
     store = {} if store is None else store
-    owner.chainstore_hget.side_effect = lambda *, hkey, key: store.get((hkey, key))
     owner.chainstore_hset.side_effect = lambda *, hkey, key, value: (
       store.pop((hkey, key), None) if value is None else store.__setitem__((hkey, key), value))
     job = {"job_id": "job-1", "job_status": "FINALIZED", "launcher": "node-a",
            "job_cid": "cid-archive", "workers": {}}
+    # the record the purge reads under its lock
+    owner.chainstore_hget.side_effect = lambda *, hkey, key: job if (hkey, key) == ("test-instance", "job-1") else store.get((hkey, key))
     if with_pass_report:
       job["pass_reports"] = [{"report_cid": "cid-pass"}]
     artifacts = MagicMock()
@@ -540,7 +566,7 @@ class TestPurgeKeepsEverythingWhenAChildIsUnreadable(unittest.TestCase):
       else:
         target.return_value = value
     with patch.object(self.control, "_artifact_repo", return_value=artifacts), \
-         patch.object(self.control, "_delete_job_record") as delete_record:
+         patch.object(self.control, "_delete_job_record", return_value=True) as delete_record:
       result = self.control.purge_job(owner, "job-1", checked_job=job)
     return result, artifacts, delete_record
 

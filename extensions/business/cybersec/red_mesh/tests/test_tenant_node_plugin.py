@@ -8,7 +8,7 @@ from uuid import uuid4
 from pydantic import create_model
 
 from .test_tenant_administration import FakeAdministrationStore
-from .contract_fixture import install_contract
+from .contract_fixture import install_contract, install_attestation
 from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
 
 
@@ -30,6 +30,7 @@ class TestTenantNodePlugin(unittest.TestCase):
     self.plugin.cfg_instance_id = "pentester-api-01"
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.storage, name))
+    install_attestation(self.plugin)  # RM-339: an activation queues its anchor
     self.actor = {"account_id": "creator"}
     self.tenant = self.create_tenant("one")
 

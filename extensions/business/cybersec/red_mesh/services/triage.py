@@ -38,9 +38,6 @@ def _write_job_record(owner, job_id, job_specs, context):
   writer = getattr(type(owner), "_write_job_record", None)
   if callable(writer):
     return writer(owner, job_id, job_specs, context=context)
-  launcher = job_specs.get("launcher") if isinstance(job_specs, dict) else None
-  if launcher and launcher != getattr(owner, "ee_addr", None):
-    return None
   return _job_repo(owner).put_job(job_id, job_specs)
 
 
@@ -288,7 +285,8 @@ def update_finding_triage(owner, job_id: str, finding_ids, status: str, note: st
   state and audit entry again, and emits the event, before it reports or replaces the record. A change whose writes
   were confirmed but whose event failed is kept too; the next request emits only the event. After a launcher
   restart only a missing audit entry marks a change unfinished: an audit entry stored locally but never
-  confirmed then reads as finished, and its finding event is not emitted. A purge drops the unfinished changes
+  confirmed then reads as finished, and its finding event is not emitted. A repair of another node's record writes the audit entry only,
+  never the state, so a state the peers did not get before a restart is not sent again. A purge drops the unfinished changes
   of the tenants it sweeps on its own node; on another launcher a change is dropped when its record is found
   deleted, unless another launcher wrote the finding again first. Known limits, accepted for v1
   (owner, 2026-11-18).
@@ -429,10 +427,6 @@ def _update_finding_triage_locked(owner, job_id, job, scope, ids, status, note, 
     return _error("not_available", f"Job {job_id} has no target to triage findings against.")
   if not job.get("job_cid"):
     return _error("not_available", f"Job {job_id} is still running (triage requires archived findings).")
-  launcher = job.get("launcher")
-  if launcher and launcher != getattr(owner, "ee_addr", None):
-    return _error("job_launcher_mismatch", "Finding triage must be handled by the job launcher.",
-                  status_code=409, job_id=job_id)
   if checked:
     archive = TenantJobArtifacts(job, _artifact_repo(owner).get_json, snapshot_mode="tenant_bound").archive()
   else:
@@ -469,7 +463,7 @@ def _update_finding_triage_locked(owner, job_id, job, scope, ids, status, note, 
     # - this launcher wrote its state and the store confirmed it, but not its audit entry: the entry is written again,
     #   whatever the record holds now (a sibling job's launcher may have replaced it since);
     # - this launcher wrote its state but the store did not confirm it, and the record still holds it: both again;
-    # - otherwise the record's audit entry is missing (after a restart, or written by another node): both again.
+    # - otherwise the record's audit entry is missing (after a restart, or written by another node): the entry only.
     # A state write that stored nothing, or that a newer change replaced before it was confirmed, was reported
     # `write_failed` and is dropped. A record without the id (an older node wrote it) is left as is. Known limit: a
     # node that sees the state before the audit field replicates finishes it too; the entry is the same field and
@@ -493,7 +487,8 @@ def _update_finding_triage_locked(owner, job_id, job, scope, ids, status, note, 
       if own or not repo.has_host_triage_audit_entry(tenant_id, host, finding_id, stored_id):
         finish = _stored_state(stored)
         if finish is not None:
-          finishes.append((finish, {}))
+          # Another node's record may be older than the stored one: only its audit entry (its own field) is written.
+          finishes.append((finish, {} if own else {"write_state": False}))
     # A write keeps an earlier confirmation unless it is a new one or the finding is dismissed as a false positive.
     kept = isinstance(stored, dict) and stored.get("confirmed") is True and status != "false_positive"
     confirmed = True if confirm or kept else None

@@ -187,6 +187,11 @@ class VulndbReader:
     vuln = self._vulns.get(cve_id)
     return None if vuln is None else bool(vuln[Match._fields.index("kev") - Match._fields.index("title")])
 
+  def title(self, cve_id):
+    """Title of `cve_id` in this build, or None when the build has no `vuln` row for it."""
+    vuln = self._vulns.get(cve_id)
+    return None if vuln is None else vuln[0]
+
   def exposure_rows(self):
     """`{id: ExposureRow}` of the valid `exposure` rows of this build; empty for a build without the table."""
     return dict(self._exposure)

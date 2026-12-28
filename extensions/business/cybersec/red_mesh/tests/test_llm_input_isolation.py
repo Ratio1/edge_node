@@ -505,6 +505,11 @@ class TestLengthCaps(unittest.TestCase):
 
 class TestFindingsSortAndCap(unittest.TestCase):
 
+  def test_confidence_reason_reaches_the_model(self):
+    out = build_llm_input(findings=[{"severity": "MEDIUM", "title": "t", "confidence": "tentative",
+                                     "confidence_reason": "banner_only"}])
+    self.assertEqual(out.findings[0]["confidence_reason"], "banner_only")
+
   def test_findings_sorted_by_severity_then_confidence(self):
     findings = [
       {"severity": "LOW", "title": "low", "confidence": "firm"},

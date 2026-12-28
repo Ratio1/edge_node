@@ -507,35 +507,3 @@ def build_export_status_event(
     hmac_secret=hmac_secret,
     redmesh_tenant_id=job_tenant_id(job_specs),
   )
-
-
-def build_attestation_event(
-  job_specs,
-  *,
-  state,
-  hmac_secret,
-  tenant_id="",
-  environment="",
-  network=None,
-  tx_hash=None,
-  pass_nr=None,
-):
-  job_specs = job_specs or {}
-  return build_redmesh_event(
-    event_type=f"redmesh.attestation.{state}",
-    event_action=str(state or "unknown"),
-    event_outcome=_outcome_from_status(state),
-    severity="INFO",
-    job_id=job_specs.get("job_id", ""),
-    pass_nr=pass_nr if pass_nr is not None else job_specs.get("job_pass"),
-    scan_type=job_specs.get("scan_type", "network"),
-    run_mode=job_specs.get("run_mode"),
-    authorized=bool(job_specs.get("authorized", False)),
-    target=build_target_ref(job_specs.get("target"), hmac_secret=hmac_secret),
-    attestation={"network": network, "tx_hash": tx_hash, "state": state},
-    tenant_id=tenant_id,
-    environment=environment,
-    hmac_secret=hmac_secret,
-    redmesh_tenant_id=job_tenant_id(job_specs),
-    dedupe_fingerprint=tx_hash or state,
-  )

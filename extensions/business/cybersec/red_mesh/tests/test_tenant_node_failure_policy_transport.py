@@ -8,7 +8,7 @@ from pydantic import create_model
 
 from .conftest import mock_plugin_modules
 from .test_tenant_administration import FakeAdministrationStore
-from .contract_fixture import install_contract
+from .contract_fixture import install_contract, install_attestation
 
 
 class TestNodeFailurePolicyTransport(unittest.TestCase):
@@ -24,6 +24,7 @@ class TestNodeFailurePolicyTransport(unittest.TestCase):
     self.plugin._stream_id = "deployment"
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.store, name))
+    install_attestation(self.plugin)  # RM-339: an activation queues its anchor
     self.creator = {"account_id": "creator"}
     request = str(uuid4())
     prepared = self.plugin.prepare_tenant(self.creator, request, "Tenant", "tenant", "initial", **install_contract(self.plugin))
