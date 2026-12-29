@@ -199,8 +199,9 @@ class TestDeploymentNodeReads(unittest.TestCase):
 
   def test_lists_the_configured_peers_in_configured_order_with_names(self):
     self.assertEqual(self.service.list_deployment_nodes(self.actor), {"success": True, "status_code": 200, "data": {
-      "nodes": [{"nodeAddress": "0xai_rm4", "alias": None, "tags": [], "ip": None, "readiness": UNKNOWN},
-                {"nodeAddress": "0xai_rm3", "alias": "rm3", "tags": ["KYB", "DC:google", "CT:BE"], "ip": None,
+      "nodes": [{"nodeAddress": "0xai_rm4", "alias": None, "tags": [], "ip": None, "readiness": UNKNOWN,
+                 "eth_address": None},
+                {"nodeAddress": "0xai_rm3", "eth_address": None, "alias": "rm3", "tags": ["KYB", "DC:google", "CT:BE"], "ip": None,
                  "readiness": UNKNOWN}], "notInDeployment": []}})
 
   def test_the_deployment_list_carries_readiness_from_the_monitor(self):
@@ -211,6 +212,19 @@ class TestDeploymentNodeReads(unittest.TestCase):
     self.assertEqual({address: (r["state"], r["online"], r["inDeployment"]) for address, r in states.items()},
                      {"0xai_rm3": ("ready", True, True), "0xai_rm4": ("offline", False, True)})
     self.assertIsNotNone(states["0xai_rm4"]["lastSeen"])
+
+  def test_each_node_carries_its_derived_eth_address_or_none(self):
+    derived = "0x" + "aB" * 20
+    def derive(address):
+      if address == "0xai_bad":
+        raise ValueError("not a public key")
+      return {"0xai_rm3": derived, "0xai_rm4": "not an address"}[address]
+    self.peers = ["0xai_rm4", "0xai_bad", "0xai_rm3"]
+    self.netmon = None  # an offline or never-seen node is derived all the same
+    self.service.eth_address_reader = derive
+    nodes = self.service.list_deployment_nodes(self.actor)["data"]["nodes"]
+    self.assertEqual([(node["nodeAddress"], node["eth_address"]) for node in nodes],
+                     [("0xai_rm4", None), ("0xai_bad", None), ("0xai_rm3", derived)])
 
   def test_only_a_full_portfolio_super_tenant_admin_reads_the_list(self):
     tenant = self.create_tenant()
@@ -239,8 +253,8 @@ class TestDeploymentNodeReads(unittest.TestCase):
     for reader in (None, explode, lambda addresses: "not a dict"):
       self.service.node_directory_reader = reader
       self.assertEqual(self.service.list_deployment_nodes(self.actor)["data"]["nodes"],
-                       [{"nodeAddress": "0xai_rm4", "alias": None, "tags": [], "ip": None, "readiness": UNKNOWN},
-                        {"nodeAddress": "0xai_rm3", "alias": None, "tags": [], "ip": None, "readiness": UNKNOWN}])
+                       [{"nodeAddress": address, "eth_address": None, "alias": None, "tags": [], "ip": None,
+                         "readiness": UNKNOWN} for address in ("0xai_rm4", "0xai_rm3")])
 
   def test_the_tenants_own_rows_carry_the_same_names(self):
     tenant = self.create_tenant()
@@ -289,10 +303,13 @@ class TestDeploymentNodesPlugin(unittest.TestCase):
 
   def test_the_endpoint_names_the_peers_from_the_network_monitor(self):
     self.plugin.netmon = NETMON
+    # RM-404: the plugin derives each ETH address with its own blockchain engine.
+    self.plugin.bc.node_address_to_eth_address = lambda address: "0x" + ("3" if address == "0xai_rm3" else "4") * 40
     self.assertEqual(self.plugin.list_deployment_nodes(self.actor)["data"]["nodes"], [
-      {"nodeAddress": "0xai_rm3", "alias": "rm3", "tags": ["KYB", "DC:google", "CT:BE"], "ip": None,
+      {"nodeAddress": "0xai_rm3", "eth_address": "0x" + "3" * 40, "alias": "rm3", "tags": ["KYB", "DC:google", "CT:BE"], "ip": None,
        "readiness": UNKNOWN},
-      {"nodeAddress": "0xai_rm4", "alias": None, "tags": [], "ip": None, "readiness": UNKNOWN}])
+      {"nodeAddress": "0xai_rm4", "eth_address": "0x" + "4" * 40, "alias": None, "tags": [], "ip": None,
+       "readiness": UNKNOWN}])
 
   def test_the_endpoint_carries_the_public_ip_each_peer_published(self):
     self.plugin.netmon = NETMON
