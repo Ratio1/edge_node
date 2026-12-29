@@ -2387,6 +2387,86 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
   def test_restore_clears_terminal_competing_retirement_without_target_intent(self):
     self.test_restore_clears_expired_competing_reservation_without_target_intent(terminal=True)
 
+  def test_overlapping_failed_settings_restore_the_predecessor_once(self):
+    """Restore a shared predecessor after each exact failed settings attempt stops.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      Checks signed dispatch, restoration publication and a subsequent edit.
+
+    Examples
+    --------
+    >>> case.test_overlapping_failed_settings_restore_the_predecessor_once()  # doctest: +SKIP
+    """
+    self.admit()
+    self.finalize(self.operation())  # Publish the live one-worker job through custody.
+    primary = self.coordinator
+    contender = Coordinator(self.state)
+    contender.configure(self.state, "contender")
+    contender.known = primary.known
+    self.dauth.engine.web3_get_oracles = primary.engine.web3_get_oracles = contender.engine.web3_get_oracles = (
+      lambda: ["0xoracle", "0xcontender"]
+    )
+    edits = []
+    for oracle, request_id in ((primary, "primary-settings"), (contender, "contender-settings")):
+      self.coordinator = oracle
+      # Each ingress admits and executes against the original publication before the other edit replicates.
+      read = oracle._operation_records
+      hidden = {edit["operation_id"] for edit in edits}
+      with patch.object(oracle, "_operation_records", side_effect=lambda **scope: {
+        key: row for key, row in read(**scope).items() if key not in hidden
+      }):
+        edit = self.move(["A"], request_id)
+        oracle._advance_deployment_operation(edit)
+        report(self.state, edit, "retire", "stopped")
+        oracle._advance_deployment_operation(edit)
+        oracle._advance_deployment_operation(edit)  # Dispatch the settings revision.
+      report(self.state, edit, "deploy", "failed")
+      oracle._advance_deployment_operation(edit)
+      report(self.state, edit, "deploy", "stopped")
+      oracle._advance_deployment_operation(edit)  # The exact failed deployment is now stopped.
+      self.assertEqual(deployment_operation_phase(edit), "restoring_previous")
+      edits.append(edit)
+      self.state.now += 1  # Rank the earlier restore first when both snapshots become visible.
+
+    winner, loser = edits
+    contender_commands = len(contender.commands)
+    contender._advance_deployment_operation(loser)
+    self.assertEqual(len(contender.commands), contender_commands)
+    with patch.dict(self.state.public):
+      # Signed worker evidence of a live competing restoration overrides a lagging coordinator's snapshot.
+      report(self.state, loser, "restore", "ready")
+      primary_commands = len(primary.commands)
+      primary._advance_deployment_operation(winner)
+      self.assertEqual(len(primary.commands), primary_commands)
+
+    primary._advance_deployment_operation(winner)
+    self.assertEqual(len(primary.commands), primary_commands + 1)
+    self.assertEqual(primary.commands[-1][1]["DEEPLOY_OPERATION"]["attempt"], "restore")
+    contender._advance_deployment_operation(loser)
+    self.assertEqual(len(contender.commands), contender_commands)
+    report(self.state, winner, "restore", "ready")
+    primary._advance_deployment_operation(winner)
+    primary._advance_deployment_operation(winner)  # The signed custody publication is the settlement authority.
+    self.assertEqual((winner["outcome"], winner["recovery"]), ("failed", "completed"))
+    self.assertEqual(self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"], winner["restore_publication"])
+
+    self.coordinator = primary
+    self.running(winner, "previous_configs")
+    # Admission and publication can proceed while the losing coordinator is still offline.
+    self.assertIsNone(primary._find_request_operation(dict(job_id=7, request_id="settings-after-restore"), "owner", "update"))
+    after = self.move(["A"], "settings-after-restore")
+    self.finalize(after)
+    self.assertEqual(after["outcome"], "succeeded")
+    contender._advance_deployment_operation(loser)
+    self.assertEqual((loser["phase"], loser["unconfirmed_nodes"]), ("completed", []))
+    self.assertEqual(len(contender.commands), contender_commands)
+
   def test_same_oracle_restore_can_pass_expired_scale_up_and_no_start_cleanup(self):
     """Clear exact pre-START competitors during same-oracle rollback.
 

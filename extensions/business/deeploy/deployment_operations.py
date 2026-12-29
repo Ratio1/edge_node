@@ -2435,8 +2435,8 @@ class _DeploymentOperationsMixin:
       if pending and not (check_current_placement and only_published_replacement_stops(pending)):
         raise DeploymentConflictError("A previous recovery has unconfirmed workers. Review replacement or delete the entire job.")
     settled = set()
-    if kind in ("update", "delete") and any(row["phase"] != "completed" and row.get("predecessor_pointer_signature")
-                                            for row in records):
+    if kind in ("update", "delete") and any(row["phase"] != "completed" and (
+        row.get("predecessor_pointer_signature") or row.get("restore_dispatched_nodes") == []) for row in records):
       pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", job_id)
       settled = restored_placement_settlements(self, pointer, {row["operation_id"]: row for row in records})
     if any(record["phase"] != "completed" and (not repair_parent or record["operation_id"] != repair_parent)
@@ -4283,7 +4283,9 @@ class _DeploymentOperationsMixin:
       pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(operation["job_id"]))
       if (isinstance(pointer, dict) and pointer.get("operation_id") != operation["operation_id"]
           and (pointer.get("EE_SIGN") != predecessor if predecessor
-               else pointer.get("pipeline_cid") != operation["previous_pipeline_cid"])):
+               else pointer.get("pipeline_cid") != operation["previous_pipeline_cid"]
+               or (type(pointer.get("revision")) is int and pointer["revision"] > operation["previous_revision"]))):
+        # A restore can supersede an unpinned settings edit even when it republishes the same CID.
         history = self._operation_records(job_id=operation["job_id"])
         history[operation["operation_id"]] = operation
         if operation["operation_id"] in restored_placement_settlements(self, pointer, history):
@@ -4840,6 +4842,9 @@ class _DeploymentOperationsMixin:
     """
     readiness_timeout = self.cfg_deployment_readiness_timeout  # Keep both deadlines on the same readiness interval.
     deadline = self.time() + readiness_timeout  # The existing readiness phase precedes its extra grace.
+    if uses_placement_publication(operation) and set(operation["nodes"]) == set(operation["previous_nodes"]):
+      # At this transition the failed attempt is stopped, and no restore START has been sent yet.
+      operation.setdefault("restore_dispatched_nodes", [])
     operation.update(restore_deadline=deadline, recovery="in_progress",
                      restore_grace_deadline=deadline + readiness_timeout * BLOCKED_RECOVERY_GRACE_PERIODS)
     self._save_operation(operation, "restoring_previous", message)
