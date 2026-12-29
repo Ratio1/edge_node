@@ -56,6 +56,13 @@ GENERATED_PACK_TITLE = "Generated engagement pack (unsigned)"
 # because the anchors and the DTO tell a pack from a document by its title.
 SIGNED_PACK_TITLE = "Engagement pack"
 RESERVED_TITLES = (SIGNED_PACK_TITLE, GENERATED_PACK_TITLE)
+
+
+def signed_pack(documents):
+  """The signed pack among an engagement's documents (stored rows or their DTOs), else None. The activation
+  anchor names this file's hash."""
+  return next((document for document in documents
+               if document["kind"] == "agreement" and document["title"] == SIGNED_PACK_TITLE), None)
 # The signed pack's comment names the generated pack it was signed from (activation writes it).
 BASELINE_PREFIX = "baseline sha256 "
 

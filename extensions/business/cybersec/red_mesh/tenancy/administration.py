@@ -19,6 +19,7 @@ from .policy import (PLATFORM_ROLES, TENANT_LOCAL_ROLES, TenantPolicyContext, au
                      resolve_operation_roles, valid_account_scope)
 from .execution import CurrentExecutionFacts, ExecutionBinding, ResolvedExecutionContext
 from .ports import TenantStoreError
+from ..attestation_v2.body import activation_key, document_key, slot_document_id
 from .nodes import NODE_ASSIGNMENT_MODES, node_assignment_mode, valid_node_address
 from .deployment_nodes import global_ip, ip_reason, named_entry, node_readiness
 from .assets import canonical_digest, normalize_name, valid_digest
@@ -1190,8 +1191,7 @@ class TenantAdministrationService:
     for row in rows:
       contract_id, _ = self._engagement_contract(tenant, row["contract_sha256"])
       fleet = next((entry for entry in facts["contracts"] if entry["id"] == contract_id), {"nodes": [], "node_ips": {}})
-      pack = next((doc for doc in row["documents"]
-                   if doc["kind"] == "agreement" and doc["title"] == engagement_drafts.SIGNED_PACK_TITLE), None)
+      pack = engagement_drafts.signed_pack(row["documents"])
       generated = [doc for doc in row["documents"] if doc["title"] == engagement_drafts.GENERATED_PACK_TITLE]
       facts["engagements"].append({
         "id": row["engagement_id"], "at": row["created_at"], "committed_at": row.get("committed_at"),
@@ -1906,6 +1906,127 @@ class TenantAdministrationService:
     self._supporting_owner(actor, tenant_id, owner_id, "engagements:documents")
     row = self._supporting_row(tenant_id, owner_id, document_id)
     return {key: row[key] for key in ("store", "ref", "sha256", "filename", "size_bytes")}
+
+  # RM-116: every document bound to a tenant, read from the records above. Nothing is written and no file is
+  # read. A document is named by `(owner_id, document_id)`: a contract file by its contract id, a `c_1` slot by
+  # `slot_document_id`, the others by their own ids.
+
+  def _contract_documents(self, tenant):
+    """`(contract id, document id, kind, stored reference)` of every activated contract file."""
+    if tenant.get("contract") is None:
+      return
+    for contract_id in (tenant_contracts.FIRST_CONTRACT_ID, *_contract_blocks(tenant)):
+      if contract_id == tenant_contracts.FIRST_CONTRACT_ID:
+        refs = {kind: tenant.get(kind) for kind in _TENANT_DOCUMENT_KINDS}
+      else:
+        refs = {"contract": _contract_blocks(tenant)[contract_id]["contract"]}
+      for kind, ref in refs.items():
+        if ref is None:
+          continue
+        if not _valid_contract(ref):
+          raise TenantStoreError("Invalid tenant contract record")
+        yield contract_id, contract_id if kind == "contract" else slot_document_id(contract_id, kind), kind, ref
+
+  @staticmethod
+  def _document_row(source, owner_id, document_id, kind, title, sha256, uploaded_at, can_download, **more):
+    """One row of the list; `more` holds the keys only some rows have. `proof` is filled by the caller."""
+    return {"source": source, "document_id": document_id, "owner_id": owner_id, "kind": kind, "title": title,
+            "sha256": sha256, "uploaded_at": uploaded_at, "can_download": can_download, **more,
+            "proof": {"status": "not_anchored"}, "content_check": {"status": "unchecked"}}
+
+  @_endpoint
+  def list_tenant_documents(self, actor, tenant_id):
+    """`proof_keys` holds, per row, the anchor event keys that are the file's own proof; the plugin reads the
+    anchors outside this lock and never answers the keys."""
+    tenant, account = self._authorized_tenant(actor, tenant_id)
+    admin = holds_platform_role(account)
+    platform = any(membership.role in PLATFORM_ROLES for membership in account.tenant_memberships)
+    documents_right = self._permission(account, tenant, "engagements:documents")
+    rows, keys = [], []
+
+    def add(proof_keys, *args, **more):
+      rows.append(self._document_row(*args, **more))
+      keys.append(proof_keys)
+
+    def supporting(owner_id, detail, can_download, **parent):
+      for row in stored_supporting.get(owner_id, ()):
+        view = supporting_documents.dto(row, detail, admin)
+        more = {snake: view[camel] for camel, snake in (("comment", "comment"), ("filename", "filename"),
+                                                        ("mime", "mime"), ("sizeBytes", "size_bytes"),
+                                                        ("uploadedBy", "uploaded_by")) if camel in view}
+        if view["withdrawn"] is not None:
+          more["withdrawn"] = view["withdrawn"]
+        add([document_key(owner_id, row["document_id"], event) for event in ("activated", "uploaded")],
+            "supporting_document", owner_id, row["document_id"], row["document_kind"], row["title"], row["sha256"],
+            row["uploaded_at"], can_download, **more, **parent)
+
+    # Read once for the tenant: a read per owner would scan the whole namespace under the lock each time.
+    stored_supporting = {}
+    for row in self.store.list_supporting_documents(tenant_id):
+      stored_supporting.setdefault(row["owner_id"], []).append(row)
+
+    def file_facts(ref):
+      return {"filename": ref["filename"], "mime": ref["mime"], "size_bytes": ref["size_bytes"],
+              **({"uploaded_by": ref["uploaded_by"]} if platform else {})}
+
+    if admin:
+      contracts = {}
+      for contract_id, document_id, kind, ref in self._contract_documents(tenant):
+        _, superseded_by, _, _ = self._contract_lineage(tenant, contract_id)
+        contracts[contract_id] = {"contract_id": contract_id,
+                                  **({"superseded_by": superseded_by} if superseded_by else {})}
+        proof = (activation_key(tenant_id, contract_id, tenant_contracts.contract_no(contract_id))
+                 if kind == "contract" else document_key(contract_id, document_id, "activated"))
+        add([proof], "tenant_contract", contract_id, document_id, kind, ref["filename"], ref["sha256"],
+            ref["uploaded_at"], True, contract=contracts[contract_id], **file_facts(ref))
+      for contract_id, contract in contracts.items():
+        supporting(contract_id, True, True, contract=contract)
+
+    engagements = self.store.list_engagements(tenant_id)
+    replacements = self._replacements(engagements)
+    for engagement in engagements:
+      engagement_id = engagement["engagement_id"]
+      superseded_by = engagement.get("superseded_by") or replacements.get(engagement_id)
+      parent = {"engagement_id": engagement_id, "display_name": engagement["display_name"],
+                "active": engagement["active"],
+                **({"revoked_at": engagement["revoked_at"]} if not engagement["active"] else {}),
+                **({"superseded_by": superseded_by} if superseded_by else {})}
+      # The activation anchor names the signed pack's hash, so it is that file's own proof (`_attest_engagement`).
+      pack = engagement_drafts.signed_pack(engagement["documents"])
+      for document in engagement["documents"]:
+        proof = (activation_key(tenant_id, engagement_id, 1) if document is pack
+                 else document_key(engagement_id, document["document_id"], "activated"))
+        add([proof], "engagement_document", engagement_id, document["document_id"], document["kind"],
+            document["title"], document["sha256"], document["uploaded_at"], documents_right,
+            comment=document["comment"], engagement=parent, **file_facts(document))
+      supporting(engagement_id, admin or documents_right, documents_right, engagement=parent)
+
+    order = sorted(range(len(rows)), key=lambda index: rows[index]["uploaded_at"], reverse=True)
+    return {"tenant_id": tenant_id, "documents": [rows[index] for index in order],
+            "proof_keys": [keys[index] for index in order]}
+
+  @_endpoint
+  def tenant_document_ref(self, actor, tenant_id, owner_id, document_id):
+    """The stored reference of one listed document, for the signature read: visible as its row is, and an
+    engagement's supporting file, whose facts need `engagements:documents`, needs it here too."""
+    if not isinstance(document_id, str) or not (tenant_contracts.valid_contract_id(owner_id)
+                                                or valid_engagement_id(owner_id)):
+      raise AdministrationDenied(400, "invalid_request")
+    if supporting_documents.valid_document_id(document_id):
+      self._supporting_owner(actor, tenant_id, owner_id, "engagements:documents")
+      ref = self._supporting_row(tenant_id, owner_id, document_id)
+    elif tenant_contracts.valid_contract_id(owner_id):
+      tenant, _ = self._platform_tenant(actor, tenant_id)
+      ref = next((ref for owner, named, _, ref in self._contract_documents(tenant)
+                  if (owner, named) == (owner_id, document_id)), None)
+    else:
+      self._authorized_tenant(actor, tenant_id)
+      row = self.store.get("engagement", tenant_id, owner_id)
+      ref = None if row is None else next(
+        (document for document in row["documents"] if document["document_id"] == document_id), None)
+    if ref is None:
+      raise AdministrationDenied(404, "not_found")
+    return {key: ref[key] for key in ("store", "ref", "sha256")}
 
   def _assignment_conflict(self, tenant_id, node_address, mode):
     """RM-102 conflict precedence for (tenant, node, mode), over every tenant's live row for the
