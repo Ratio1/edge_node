@@ -367,12 +367,15 @@ class _DeploymentMutationsMixin:
     canonical_record = self.chainstore_hget(DEEPLOY_JOBS_CSTORE_HKEY, str(request["job_id"]))
     failed_force_writer = None
     if adopted:
-      # Use the placement writer for the confirmed replacement and its exact inherited retirement.
       writer = self._published_placement_writer(request["job_id"], canonical_record)
-      if not writer or any(row["coordinator"] != writer and row["operation_id"] not in adopted
-                           for rows in outstanding.values() for row in rows):
+      if not writer:
         raise DeploymentConflictError("The previous handoff writers must reconcile this job before deletion.")
-      writers = {writer}
+      if any(row["coordinator"] != writer and row["operation_id"] not in adopted for rows in outstanding.values() for row in rows):
+        # A foreign failed Force writer can send its own STOP and retire the separately verified lineage.
+        failed_force_writer = failed_force_delete_writer(self, outstanding, canonical_record, inherited=adopted)
+        if not failed_force_writer:
+          raise DeploymentConflictError("The previous handoff writers must reconcile this job before deletion.")
+      writers = {failed_force_writer or writer}
     elif not writers:
       writer = self._published_placement_writer(request["job_id"], canonical_record)
       if writer:
@@ -679,7 +682,8 @@ class _DeploymentMutationsMixin:
     exact_nodes = operation.get("handoff_retirements", {})
     if operation.get("failed_force_delete") is True:
       # Each noncanonical target is covered by its own authenticated, attempt-scoped STOP.
-      needs_retirement.difference_update(exact_nodes)
+      needs_retirement.difference_update(node for node, binding in exact_nodes.items()
+                                         if binding["source_operation_id"] == binding["expected_operation_id"])
       exact_nodes = operation.get("handoff_sources", {})
     for node in exact_nodes:
       report = reports.get(node) or {}
@@ -699,7 +703,7 @@ class _DeploymentMutationsMixin:
                          message="Deletion is waiting for confirmed shutdown on every node.", retryable=True))
         self._save_operation(operation)
       # On a shared address, the normal retirement may need to remove the current occupant before the older one can be checked.
-      eligible = (needs_retirement - pending) | (parallel_retirements - set(operation.get("handoff_retirements", {})))
+      eligible = needs_retirement - (pending - parallel_retirements)
       self._send_operation_commands(operation, {node: cfg for node, cfg in plan["previous_configs"].items() if node in eligible},
                                     "retire", "retire", reports)
       return

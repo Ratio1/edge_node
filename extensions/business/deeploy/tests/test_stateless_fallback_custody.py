@@ -890,6 +890,114 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self.new._advance_delete_operation(deletion)
     self.assertIs(self.state.public[POINTERS, "7"]["deleted"], True)
 
+  def test_failed_force_delete_also_covers_a_successful_foreign_force(self):
+    """Retire the live publication and every distinct attempt across Force writers.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      Checks both a moved publication with an older unresolved worker and a retained publication after expired settings.
+
+    Examples
+    --------
+    >>> case.test_failed_force_delete_also_covers_a_successful_foreign_force()  # doctest: +SKIP
+    """
+    for retained in (False, True):
+      with self.subTest(retained=retained):
+        self.setUp()  # Each publication has a separate signed history and grants.
+        baseline, _, first, first_plan = self._scenario(linked=False)
+        current = SAVED if retained else TARGET
+        if retained:
+          first_config = first_plan["configs"].pop(TARGET)
+          first_config["DEEPLOY_SPECS"]["current_target_nodes"] = [current]
+          first_plan["configs"][current] = first_config
+          first.update(nodes=[current], instances={current: required_instances(first_config)},
+                       replacement_licenses={current: first["replacement_licenses"][TARGET]})
+        first.update(replacement_mode="force_edit_v1", plan_cid=self.state.blobs.add_json(first_plan))
+        self._save_row(self.new, first)
+        self._custody("prepare", first)
+        pointer = self._publication(first, first_plan)
+        self._custody("commit", first, pointer=pointer)
+        first.update(phase="completed", outcome="succeeded", recovery="completed", sequence=3)
+        self._save_row(self.new, first)
+
+        later = Coordinator(self.state)
+        later.configure(self.state, "later")
+        later.engine.web3_get_oracles = lambda: self.registered
+        later.engine.web3_get_job_details = self.dauth.engine.web3_get_job_details
+        self.registered.append("0xlater")
+        auth = {"escrow_owner": "owner"}
+        saved = self.state.blobs.get_json(pointer["pipeline_cid"])
+        revision = pointer["revision"]
+        if retained:
+          later.known = {current: [saved]}
+          accepted = later._admit_prepared_deployment(
+            dict(job_id=7, expected_revision=revision, request_id="expired-settings"), auth,
+            "app", {current: saved}, saved, False,
+          )
+          settings = later._operation_records(operation_id=accepted["operation_id"])[accepted["operation_id"]]
+          later._advance_deployment_operation(settings)
+          self.state.now = settings["deadline"] + STOP_GRACE_SECONDS
+          later._advance_deployment_operation(settings)  # Its original shutdown remains unconfirmed.
+          later._reconcile_coordinator_operations()
+          self.assertEqual((settings["phase"], settings["outcome"]), ("completed", "failed"))
+          self.assertEqual(self.state.public[POINTERS, "7"], pointer)
+          revision = settings["target_revision"]
+
+        failed_id = hashlib.sha256(later.bc.address.encode()).hexdigest()[:16] + "-failed-force"
+        config = copy.deepcopy(saved)
+        config["DEEPLOY_SPECS"].update(revision=revision + 1, secret_revision=failed_id + ":deploy", current_target_nodes=[NEXT])
+        plan = dict(configs={NEXT: config}, previous_configs={}, handoff_previous={current: saved},
+                    stateless_prior_pointer=pointer, stateless_prior_snapshot=first)
+        reviewed = sorted({current, SAVED})
+        failed = dict(first, operation_id=failed_id, coordinator=later.bc.address, sequence=1,
+                      request_id="failed-force", target_revision=revision + 1, previous_revision=pointer["revision"],
+                      previous_operation_id=first["operation_id"], previous_secret_revision=first["operation_id"] + ":deploy",
+                      previous_pipeline_cid=pointer["pipeline_cid"], predecessor_pointer_signature=pointer["EE_SIGN"],
+                      nodes=[NEXT], instances={NEXT: required_instances(config)}, replacement_licenses={NEXT: [71, "license-owner"]},
+                      reviewed_previous_nodes=reviewed, unconfirmed_previous_nodes=reviewed, handoff_previous_nodes=[current],
+                      plan_cid=self.state.blobs.add_json(plan), phase="stateless_fallback_v1_preparing", recovery=None,
+                      outcome=None, dispatched_nodes=[], preparation_deadline=self.state.now + 1)
+        failed.pop("replacement_publication")
+        self._save_row(later, failed)
+        self._custody("prepare", failed, signer=later)
+        failed.update(phase="completed", outcome="failed", recovery="blocked", blocked_phase="stopping_failed_rollout",
+                      error={"code": BLOCKED_OPERATION_ENDED}, unconfirmed_nodes=[NEXT], dispatched_nodes=[NEXT], sequence=2)
+        self._save_row(later, failed)
+
+        request = dict(job_id=7, request_id="delete-after-foreign-force", expected_revision=pointer["revision"])
+        with patch.dict(self.state.blobs.data):
+          later._deployment_plans.pop(first["plan_cid"], None)
+          del self.state.blobs.data[first["plan_cid"]]  # An unverifiable inherited scope cannot authorize any dispatch.
+          with self.assertRaises((DeleteScopeUnavailable, RuntimeError)):
+            later._admit_delete_operation(request, auth)
+        accepted = later._admit_delete_operation(request, auth)
+        deletion = later._operation_records(operation_id=accepted["operation_id"])[accepted["operation_id"]]
+        later._advance_delete_operation(deletion)
+        commands = {(node, metadata["action"]) for node, cmd in later.commands if (metadata := cmd.get("DEEPLOY_OPERATION"))}
+        self.assertIn((NEXT, "stop"), commands)
+        self.assertIn((current, "retire"), commands)  # Delete must reach the current app before the failed target replies.
+        if not retained:
+          self.assertIn((SAVED, "retire"), commands)  # A separate retirement for the earlier worker remains necessary.
+
+        report(self.state, deletion, "retire", "stopped")
+        later._advance_delete_operation(deletion)
+        self.assertEqual(self.state.public[POINTERS, "7"], pointer)
+        report(self.state, failed, "deploy", "stopped")
+        if not retained:
+          later._advance_delete_operation(deletion)  # The old worker's revision still needs its own exact receipt.
+          self.assertEqual(self.state.public[POINTERS, "7"], pointer)
+          prior = dict(deletion, previous_nodes=[SAVED], previous_revision=baseline["revision"])
+          report(self.state, prior, "retire", "stopped")
+        later._advance_delete_operation(deletion)
+        self.assertIs(self.state.public[POINTERS, "7"]["deleted"], True)
+        for operation in (first, failed):
+          self.assertTrue(self.state.secrets[REVISIONS, f"7|{operation['operation_id']}:deploy"]["revoked"])
+
   def test_stateless_fallback_then_move_releases_whole_job(self):
     _, _, first, plan = self._scenario(linked=False)
     config = plan["configs"].pop(TARGET)

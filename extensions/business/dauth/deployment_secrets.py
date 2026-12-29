@@ -880,36 +880,54 @@ class _DauthDeploymentSecretsMixin:
               continue
           raise RuntimeError("The accepted offline replacement history is pending for deletion.")
     grants = set()
+    historical_plans = {}  # One verified source plan can cover more than one historical worker.
+    if offline_delete or failed_force_delete:
+      self._require_offline_delete_placement(job_id, operation, plan, pointer, require_placement_writer=not failed_force_delete)
     if offline_delete:
       if not lineage:
         raise RuntimeError("The accepted offline replacement history is unavailable for deletion.")
-      self._require_offline_delete_placement(job_id, operation, plan, pointer)
       for parent in (*established.values(), *(row for row, _ in lineage.values())):
         # A late STOP can remove the remaining worker obligation without erasing the original attempt's grants.
         grants.update(_revision_ref(parent, attempt) for attempt in ("deploy", "restore"))
     if failed_force_delete:
-      self._require_offline_delete_placement(job_id, operation, plan, pointer, require_placement_writer=False)
       sources = operation.get("handoff_sources", {})
-      if sources != plan.get("handoff_sources") or offline_delete:
+      retirements = operation.get("handoff_retirements", {})
+      if sources != plan.get("handoff_sources") or retirements != plan.get("handoff_retirements"):
         raise ValueError("Deletion changed the failed Force worker scope.")
+      inherited = {source: dict(row, blocked_phase="published_previous") for source, (row, _) in lineage.items()}
+      inherited.update({source: dict(row, blocked_phase="retiring_previous") for source, row in established.items()})
       bound = {}
-      target_retirements = {}  # Only the failed Force's exact target STOP can stand in for retirement.
+      target_retirements, inherited_retirements = {}, {}
+      canonical_nodes = set()
       for node, bindings in sources.items():
         for binding in bindings:
-          row = latest.get(binding["source_operation_id"])
-          if row is None or not row.get("blocked_phase") or handoff_retirement(row)[1] != binding:
+          parent = inherited.get(binding["source_operation_id"])
+          row = parent or latest.get(binding["source_operation_id"])
+          if (row is None or row.get("app_id") != operation["app_id"] or not row.get("blocked_phase")
+              or handoff_retirement(row)[1] != binding):
             raise RuntimeError("The exact failed Force deletion history is unavailable.")
-          if row["coordinator"] != operation["coordinator"] and not canonical_delete_covers_retirement(
+          if parent is not None:
+            roster = "handoff_previous_nodes" if binding.get("published_previous") else "previous_nodes"
+            if node not in row.get(roster, ()):
+              raise ValueError("Deletion changed the inherited retirement scope.")
+            grants.update(self._offline_delete_grants(job_id, operation, plan, node, row, historical_plans))
+            if retirements.get(node) == binding:
+              inherited_retirements[node] = binding  # This fresh retirement still needs its own signed receipt.
+          elif row["coordinator"] != operation["coordinator"] and not canonical_delete_covers_retirement(
               operation, plan, node, row, binding):
             raise ValueError("Deletion changed the foreign retirement scope.")
-          if row.get("blocked_phase") == "stopping_failed_rollout" and node not in row.get("handoff_previous_nodes", ()):
-            target_retirements[node] = binding  # A retained worker still needs its separate canonical retirement.
+          if row.get("blocked_phase") == "stopping_failed_rollout":
+            previous = row.get("handoff_previous_nodes", ())
+            canonical_nodes.update(previous)
+            if node not in previous:
+              target_retirements[node] = binding  # A retained worker still needs its separate canonical retirement.
           bound.setdefault(node, []).append(row)
           grants.update(_revision_ref(row, attempt) for attempt in ("deploy", "restore"))
-      if failed_force_delete_writer(self, bound, plan["canonical_record"]) != operation["coordinator"]:
+      if failed_force_delete_writer(self, bound, plan["canonical_record"], inherited=inherited) != operation["coordinator"]:
         raise ValueError("The failed Force writer and predecessor do not match the deletion.")
-      if operation.get("handoff_retirements") != target_retirements:
-        raise ValueError("Deletion changed the failed Force target retirement bindings.")
+      if (not canonical_nodes <= set(plan["previous_configs"]) or canonical_nodes.intersection(retirements)
+          or retirements != {**target_retirements, **inherited_retirements}):
+        raise ValueError("Deletion changed the failed Force or canonical retirement bindings.")
     if operation.get("current_placement_edit") is True:
       prior = plan.get("current_placement_pointer")
       restoring = operation["phase"] == "finalizing_recovery"
@@ -947,7 +965,6 @@ class _DauthDeploymentSecretsMixin:
                            and all(row.get("app_id") == operation["app_id"] for rows in pending.values() for row in rows))
       # Fresh Force edit already proves the current publication and grant through _require_stateless_fallback.
       affected = set(operation["nodes"]) | set(operation.get("handoff_previous_nodes", ())) if independent_force else set()
-      historical_plans = {}  # One verified source plan can cover more than one missing worker.
       for node, rows in pending.items():
         if independent_force and node not in affected:
           continue  # Keep off-placement worker obligations in pending so the protected scope still records them.

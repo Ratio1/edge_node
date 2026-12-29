@@ -963,7 +963,7 @@ def handoff_retirement(row):
                revision=row["target_revision" if failed else "previous_revision"]))
 
 
-def failed_force_delete_writer(plugin, pending, pointer):
+def failed_force_delete_writer(plugin, pending, pointer, *, inherited=()):
   """Find the writer who can stop a failed Force edit and the canonical job.
 
   A foreign expired retirement can share the canonical retirement only when
@@ -974,6 +974,8 @@ def failed_force_delete_writer(plugin, pending, pointer):
   ----------
   plugin, pending, pointer
     Reading oracle, authenticated worker obligations and canonical pointer.
+  inherited : collection, optional
+    Source IDs already authenticated as part of the published replacement lineage.
 
   Returns
   -------
@@ -1003,10 +1005,11 @@ def failed_force_delete_writer(plugin, pending, pointer):
     return None  # Other cross-writer combinations still require reconciliation.
   source = failed[0]
   previous = source.get("handoff_previous_nodes", ())
-  if not previous or not any(row["coordinator"] != source["coordinator"] for row in rows.values()):
+  if not previous or not (inherited or any(row["coordinator"] != source["coordinator"] for row in rows.values())):
     return None
   if all(
       (row["operation_id"] == source["operation_id"] and node in row.get("dispatched_nodes", ()))
+      or (row["operation_id"] in inherited and row.get("blocked_phase") in ("published_previous", "retiring_previous"))
       or (node in previous and matches_force_predecessor_retirement(row, source))
       for node, obligations in pending.items() for row in obligations):
     return source["coordinator"]
