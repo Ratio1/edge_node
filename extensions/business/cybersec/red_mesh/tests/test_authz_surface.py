@@ -137,6 +137,9 @@ ENDPOINT_FIRST_ARGS = {
   'withdraw_supporting_document': 'actor',
   'list_supporting_documents': 'actor',
   'download_supporting_document': 'actor',
+  # RM-111: the document content check, Super-Tenant Admin only.
+  'confirm_document_content': 'actor',
+  'recheck_document_content': 'actor',
   'authorize_tenant_membership': 'actor',
   # RM-083: an account is approved together with its one tenant membership.
   'authorize_tenant_account_creation': 'actor',

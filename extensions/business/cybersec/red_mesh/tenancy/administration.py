@@ -10,6 +10,7 @@ from functools import wraps
 from collections import namedtuple
 import copy
 import json
+import logging
 import re
 from threading import RLock
 from uuid import UUID, uuid4
@@ -31,7 +32,7 @@ from .engagements import (MAX_ENGAGEMENT_DOCUMENTS, SUSPEND_STATE_KEYS, Engageme
                           normalize_local_window, normalize_window_tz, stop_all_generation, target_excluded,
                           HOST_CREDENTIALS, WINRM_UNSUPPORTED, host_credential_of, host_credential_view,
                           normalize_host_credential_entry)
-from . import (account_profile, drafts, engagement_drafts, super_tenant_branding, super_tenant_integrations, super_tenant_profile,
+from . import (account_profile, document_checks, drafts, engagement_drafts, super_tenant_branding, super_tenant_integrations, super_tenant_profile,
                supporting_documents, tenant_assets, tenant_contracts)
 
 
@@ -2128,7 +2129,8 @@ class TenantAdministrationService:
   # RM-139: the retired tenant `integration` rows are deleted at plugin start, not here.
   # RM-261: the supporting documents of its engagements and contracts go with it, rows and files.
   # RM-335 R5d: the supporting rows go first, while their parents still give their anchors a source.
-  _DELETABLE_KINDS = ("supporting_document", "engagement", "tenant_node", "tenant_contract_draft")
+  _DELETABLE_KINDS = ("supporting_document", "engagement", "tenant_node", "tenant_contract_draft",
+                      "document_check", "document_scope_check")
 
   def _tenant_for_delete(self, actor, tenant_id):
     account = self._actor(actor)
@@ -2238,6 +2240,13 @@ class TenantAdministrationService:
     tenant, _ = self._tenant_for_delete(actor, tenant_id)
     if not isinstance(tenant.get("deleting"), dict) or self._tenant_document_refs(tenant):
       raise AdministrationDenied(409, "conflict")
+    # RM-111: check records under draft ids, which the kinds below do not reach: open drafts, and the drafts of
+    # engagements whose records an activation could not move. Before the engagement rows go.
+    drafts_ = {ids[-1] for ids in self.store.child_record_ids("engagement_draft", {"tenant_id": tenant_id})}
+    drafts_ |= {"ted_" + ids[-1][3:] for ids in self.store.tenant_record_ids("engagement", tenant_id)
+                if valid_engagement_id(ids[-1])}
+    for draft_id in sorted(drafts_):
+      document_checks.drop_draft_records(self.store, draft_id)
     counts = {}
     for kind in self._DELETABLE_KINDS:
       ids = self.store.tenant_record_ids(kind, tenant_id)
@@ -3328,6 +3337,7 @@ class TenantAdministrationService:
     row = self._unlocked_engagement_draft(engagement_draft_id)
     if not set(engagement_drafts.document_refs(row)) <= set(deleted_refs):
       raise AdministrationDenied(409, "conflict")
+    document_checks.drop_draft_records(self.store, engagement_draft_id)
     self.store.delete("engagement_draft", engagement_draft_id)
     return {"engagement_draft_id": engagement_draft_id}
 
@@ -3776,7 +3786,7 @@ class TenantAdministrationService:
         return None
       revoked = self._finish_replacement(existing)
       if not keep_draft:
-        self.store.delete("engagement_draft", engagement_draft_id)
+        self._close_activated_draft(engagement_draft_id, tenant_id, engagement_id)
       return {"engagementId": engagement_id, "tenantId": tenant_id, "replayed": True,
               "engagementHash": existing["engagement_hash"], "actor": account.account_id, "revoked": revoked}
     if replay_only:
@@ -3857,9 +3867,107 @@ class TenantAdministrationService:
     self.store.put("engagement", tenant_id, engagement_id, record=record)
     revoked = self._finish_replacement(record)
     if not keep_draft:
-      self.store.delete("engagement_draft", engagement_draft_id)
+      self._close_activated_draft(engagement_draft_id, tenant_id, engagement_id)
     return {"engagementId": engagement_id, "tenantId": tenant_id, "replayed": False,
             "engagementHash": record["engagement_hash"], "actor": account.account_id, "revoked": revoked}
+
+  def _close_activated_draft(self, engagement_draft_id, tenant_id, engagement_id):
+    """The activated draft's content-check records move to the engagement, then the row goes."""
+    try:
+      document_checks.move_draft_records(self.store, engagement_draft_id, tenant_id, engagement_id)
+    except TenantStoreError as exc:  # advisory records: they never block an activation
+      logging.getLogger(__name__).warning("content check records not moved: %s", type(exc).__name__)
+    self.store.delete("engagement_draft", engagement_draft_id)
+
+  # RM-111: the document content check. The plugin reads and parses the file outside this lock; these operations
+  # name the files an owner holds and write and read the records.
+
+  def _checked_owner(self, tenant_id, owner_id):
+    """`(scope tenant, row)` of an engagement draft (scope: its own id) or an engagement."""
+    if engagement_drafts.valid_engagement_draft_id(owner_id):
+      return owner_id, self._engagement_draft(owner_id)
+    row = self.store.get("engagement", tenant_id, self._engagement_id(owner_id))
+    if row is None:
+      raise AdministrationDenied(404, "not_found")
+    return tenant_id, row
+
+  def _checked_file(self, tenant_id, owner_id, sha256):
+    if not document_checks.valid_sha256(sha256):
+      raise AdministrationDenied(400, "invalid_request")
+    scope, row = self._checked_owner(tenant_id, owner_id)
+    files = document_checks.owner_files(self.store, scope, owner_id, row)
+    if sha256 not in files:
+      raise AdministrationDenied(404, "not_found")
+    return scope, row, files
+
+  def _check_answer(self, scope, owner_id, sha256, row, files):
+    return {"sha256": sha256, "contentCheck": document_checks.document_state(
+      self.store, scope, owner_id, sha256, row, files)}
+
+  @_endpoint
+  def content_check_targets(self, actor, tenant_id, owner_id):
+    """The owner's files and targets, for the check the plugin runs after a write."""
+    self._actor(actor, creator=True)
+    scope, row = self._checked_owner(tenant_id, owner_id)
+    files = document_checks.owner_files(self.store, scope, owner_id, row)
+    # `due`: no record yet, or one made for other targets.
+    due = [sha for sha, file in files.items()
+           if document_checks.needs_check(self.store, scope, owner_id, sha, row, file["kind"])]
+    return {"scope": scope, "files": files, "due": due, "targets": document_checks.targets_of(row)}
+
+  @_endpoint
+  def authorize_content_check(self, actor, tenant_id, owner_id, sha256):
+    self._actor(actor, creator=True)
+    scope, row, files = self._checked_file(tenant_id, owner_id, sha256)
+    return {"scope": scope, "file": files[sha256], "targets": document_checks.targets_of(row)}
+
+  @_endpoint
+  def record_content_check(self, actor, tenant_id, owner_id, sha256, result):
+    self._actor(actor, creator=True)
+    scope, row, files = self._checked_file(tenant_id, owner_id, sha256)
+    document_checks.record_result(self.store, scope, owner_id, sha256, files[sha256]["kind"], result,
+                                  files[sha256]["baseline"])
+    return self._check_answer(scope, owner_id, sha256, row, files)
+
+  @_endpoint
+  def confirm_document_content(self, actor, tenant_id, owner_id, sha256, reason, text_sha256=None):
+    """A Super-Tenant Admin records that they read this file: only one with warnings checked for the owner's
+    targets, or one that could not be checked. A scan with no text names its checked text version."""
+    account = self._actor(actor, creator=True)
+    scope, row, files = self._checked_file(tenant_id, owner_id, sha256)
+    kind = files[sha256]["kind"]
+    state = document_checks.document_state(self.store, scope, owner_id, sha256, row, files)["state"]
+    if state != "not_checkable" and (state != "warnings" or document_checks.needs_check(
+        self.store, scope, owner_id, sha256, row, kind)):
+      raise AdministrationDenied(409, "nothing_to_confirm")
+    if text_sha256 is not None or self.store.get(document_checks.CHECK, scope, sha256, kind)["reason"] == "no_text":
+      text = None
+      if document_checks.valid_sha256(text_sha256) and text_sha256 != sha256 and text_sha256 in files:
+        text = self.store.get(document_checks.CHECK, scope, text_sha256, files[text_sha256]["kind"])
+      if text is None or text["status"] != "checked":
+        raise AdministrationDenied(400, "text_version_invalid")
+    try:
+      document_checks.record_confirmation(self.store, scope, owner_id, sha256, kind, account.account_id, reason,
+                                          text_sha256)
+    except (ValueError, TypeError):
+      raise AdministrationDenied(400, "invalid_request") from None
+    return {**self._check_answer(scope, owner_id, sha256, row, files), "tenantId": row.get("tenant_id"),
+            "accountId": account.account_id}
+
+  @_endpoint
+  def content_check_states(self, actor, tenant_id, owner_id):
+    """`{sha256: state}` of an owner's files. A draft is the Super-Tenant Admin's; an engagement's states are
+    read with its reports, the findings only with its documents."""
+    if engagement_drafts.valid_engagement_draft_id(owner_id):
+      self._actor(actor, creator=True)
+      detail = True
+    else:
+      tenant, account = self._authorized_tenant(actor, tenant_id)
+      detail = holds_platform_role(account) or self._permission(account, tenant, "engagements:documents")
+    scope, row = self._checked_owner(tenant_id, owner_id)
+    files = document_checks.owner_files(self.store, scope, owner_id, row)
+    states = {sha: document_checks.document_state(self.store, scope, owner_id, sha, row, files) for sha in files}
+    return states if detail else {sha: {"state": value["state"]} for sha, value in states.items()}
 
   # RM-133 step 2: contract drafts, a tenant's further contracts prepared on the active tenant. A
   # full-portfolio Super-Tenant Admin only, after the tenant check (as `get_tenant_contract`). The
