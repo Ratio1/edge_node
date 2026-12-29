@@ -143,10 +143,21 @@ def _scope_of(store, tenant_id, owner_id, sha256, targets):
   return scope
 
 
+def _outdated(owner_id, row, sha256, scope):
+  """True when a draft's signed file was compared with a generated pack the draft no longer holds."""
+  if not valid_engagement_draft_id(owner_id) or scope is None or scope["baseline"] is None:
+    return False
+  slot = row["document"]
+  return (slot["document"] is not None and slot["document"]["sha256"] == sha256
+          and scope["baseline"]["sha256"] != (slot["generated"] or {}).get("sha256"))
+
+
 def needs_check(store, tenant_id, owner_id, sha256, row, kind):
   """True when the file was never checked as this kind, or its targets were not checked for this owner."""
   check = store.get(CHECK, tenant_id, sha256, kind)
   if check is None or check["status"] == "unchecked":
+    return True
+  if check["status"] == "checked" and _outdated(owner_id, row, sha256, store.get(SCOPE_CHECK, tenant_id, owner_id, sha256)):
     return True
   targets = targets_of(row) if check["status"] == "checked" and check["profile"] == "authorization" else []
   return bool(targets) and _scope_of(store, tenant_id, owner_id, sha256, targets) is None
@@ -172,13 +183,14 @@ def document_state(store, tenant_id, owner_id, sha256, row=None, files=None):
   if check is None:
     return answer
   held = store.get(SCOPE_CHECK, tenant_id, owner_id, sha256)
-  baseline = None if held is None else held["baseline"]
+  outdated = check["status"] == "checked" and _outdated(owner_id, row, sha256, held)
+  baseline = None if held is None or outdated else held["baseline"]
   answer.update(profile=check["profile"], reason=check["reason"], found=check["found"], missing=check["missing"],
                 checkedAt=check["checked_at"] if check["status"] != "unchecked" else None,
                 baseline=None if baseline is None else {
                   "matches": baseline["matches"], "addedLines": baseline["added_lines"], "sha256": baseline["sha256"],
                   "snapshotSha256": baseline["snapshot_sha256"]})
-  stale = False
+  stale = outdated
   if check["status"] == "checked" and check["profile"] == "authorization" and (targets := targets_of(row)):
     scope = _scope_of(store, tenant_id, owner_id, sha256, targets)
     # Checked against other targets than the owner holds now: that result says nothing.
@@ -255,16 +267,24 @@ def drop_draft_records(store, engagement_draft_id):
 
 
 def move_draft_records(store, engagement_draft_id, tenant_id, engagement_id):
-  """At activation: the draft's records become the tenant's and the engagement's. Safe to repeat."""
+  """At activation: the draft's records become the tenant's and the engagement's. Safe to repeat. A comparison with
+  a replaced generated pack is dropped, with the confirmation read against it."""
+  draft = store.get("engagement_draft", engagement_draft_id)
+  outdated = {sha256 for _, _, sha256 in store.tenant_record_ids(SCOPE_CHECK, engagement_draft_id)
+              if draft is not None and _outdated(engagement_draft_id, draft, sha256, store.get(
+                SCOPE_CHECK, engagement_draft_id, engagement_draft_id, sha256))}
   for _, sha256, kind in store.tenant_record_ids(CHECK, engagement_draft_id):
     row = store.get(CHECK, engagement_draft_id, sha256, kind)
     if row is None:
       continue
     held = store.get(CHECK, tenant_id, sha256, kind)
     confirmations = dict(held["confirmations"]) if held else {}
-    mine = row["confirmations"].get(engagement_draft_id)
+    mine = None if sha256 in outdated else row["confirmations"].get(engagement_draft_id)
     if held and (held["status"], held["reason"]) != (row["status"], row["reason"]):
-      if held["status"] == "checked":  # the tenant's result stands; the draft's confirmation was read against another
+      # The tenant's result stands (a passing failure says nothing about the bytes); the draft's confirmation was
+      # read against another.
+      if held["status"] == "checked" or (
+          row["reason"] in _PASSING and held["status"] != "unchecked" and held["reason"] not in _PASSING):
         row, mine = held, None
       else:
         confirmations = {}
@@ -277,5 +297,6 @@ def move_draft_records(store, engagement_draft_id, tenant_id, engagement_id):
     if row is not None:
       store.put(SCOPE_CHECK, tenant_id, engagement_id, sha256, record={
         **row, "tenant_id": tenant_id, "engagement_id": engagement_id,
+        "baseline": None if sha256 in outdated else row["baseline"],
         "ids": [tenant_id, engagement_id, sha256]})
   drop_draft_records(store, engagement_draft_id)

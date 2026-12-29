@@ -217,6 +217,10 @@ class TestHostileInput(unittest.TestCase):
         if expected:
           with self.assertRaises(expected):
             report_identify.run_child(child, b"", 3)
+          # A loaded host can kill the child before it noted the helper: one longer run.
+          if not (note.exists() and note.read_text()):
+            with self.assertRaises(expected):
+              report_identify.run_child(child, b"", 20)
         else:
           self.assertEqual(report_identify.run_child(child, b"", 20), {})
         pid = int(note.read_text())
@@ -456,6 +460,42 @@ class TestContentCheckFlow(_EngagementDraftCase):
       new = self.sign_and_activate(second, pdf(["another pack"]))
     check = self.engagement(tenant_id, new)["contentChecks"][sha]
     self.assertEqual((check["state"], check["confirmation"]), ("warnings", None))
+
+  def test_a_timed_out_draft_check_does_not_replace_the_tenants_result_at_activation(self):
+    _, tenant_id = self.active_tenant()
+    scan = pdf(["Digitally signed"], image=True)
+    first = self.filled(tenant_id)
+    _, text_sha = self.add(first, document())
+    _, sha = self.add(first, scan, title="Signed scan")
+    old = self.sign_and_activate(first, document())
+    ok(self, self.confirm(old, sha, tenant_id, text=text_sha))
+    second = self.filled(tenant_id)
+    with patch.object(content, "run_check", return_value=content.not_checkable("timeout")):
+      self.add(second, scan, title="Signed scan")
+    ok(self, self.confirm(second, sha))
+    with patch.object(content, "run_check", side_effect=RuntimeError):
+      new = self.sign_and_activate(second, pdf(["another pack"]))
+    self.assertEqual(self.engagement(tenant_id, old)["contentChecks"][sha]["state"], "confirmed")
+    check = self.engagement(tenant_id, new)["contentChecks"][sha]
+    self.assertEqual((check["reason"], check["confirmation"]), ("no_text", None))
+
+  def test_a_comparison_with_a_replaced_generated_pack_is_not_shown(self):
+    _, tenant_id = self.active_tenant()
+    draft_id = self.filled(tenant_id)
+    signed = build_signed(document())
+    sha = hashlib.sha256(signed).hexdigest()
+    self.generate_pack(draft_id, raw=document(extra=["First clause"]))
+    ok(self, self.upload_pack(draft_id, signed))
+    ok(self, self.confirm(draft_id, sha))
+    ok(self, self.update_child(draft_id, {"document": {"state": "missing"}}))
+    self.generate_pack(draft_id, raw=document(extra=["Second clause"]))
+    with patch.object(content, "run_check", return_value=content.not_checkable("timeout")):
+      check = ok(self, self.upload_pack(draft_id, signed))["contentChecks"][sha]
+      self.assertEqual((check["state"], check["baseline"], check["confirmation"]), ("unchecked", None, None))
+      refused(self, self.confirm(draft_id, sha), 409, "nothing_to_confirm")
+      engagement_id = ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))["engagementId"]
+    check = self.engagement(tenant_id, engagement_id)["contentChecks"][sha]
+    self.assertEqual((check["baseline"], check["confirmation"]), (None, None))
 
   def test_a_failing_check_never_fails_an_upload_or_an_activation(self):
     _, tenant_id = self.active_tenant()
