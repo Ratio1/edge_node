@@ -6,10 +6,11 @@ import uuid
 from .deeploy_const import DEEPLOY_KEYS
 from .deeploy_mixin import COCKROACHDB_CERT_ENV_KEYS, COCKROACHDB_BOOTSTRAP_CERT_ENV_KEYS
 from .deeploy_job_mixin import DEEPLOY_JOBS_CSTORE_HKEY
-from .deployment_operations import (BLOCKED_OPERATION_ENDED, STATELESS_MUTATIONS, STOP_GRACE_SECONDS,
+from .deployment_operations import (BLOCKED_OPERATION_ENDED, FORCE_EDIT_MODE, STATELESS_MUTATIONS, STOP_GRACE_SECONDS,
                                     DeploymentConflictError, DeploymentCustodyError, failed_deploy_stopped,
                                     canonical_delete_covers_retirement, failed_force_delete_writer,
-                                    handoff_retirement, outstanding_handoffs, report_confirms_retirement, request_digest, required_instances)
+                                    handoff_retirement, matches_force_predecessor_retirement, outstanding_handoffs,
+                                    report_confirms_retirement, request_digest, required_instances)
 from .relink_placement import relink_configs
 # Delete plans hold the same oracle-only configuration as update plans.
 from . import r1fs_documents
@@ -366,7 +367,20 @@ class _DeploymentMutationsMixin:
     writers = {row["coordinator"] for rows in outstanding.values() for row in rows}
     canonical_record = self.chainstore_hget(DEEPLOY_JOBS_CSTORE_HKEY, str(request["job_id"]))
     failed_force_writer = None
-    if adopted:
+    # A recorded late STOP removes its source from outstanding, but Delete still needs that exact prior identity.
+    earlier_retirements = {
+      node: [prior for prior in history if node in prior.get("late_handoff_stops", ()) and any(
+        force.get("replacement_mode") == FORCE_EDIT_MODE and force.get("blocked_phase") == "stopping_failed_rollout"
+        and node in force.get("handoff_previous_nodes", ()) and prior["coordinator"] != force["coordinator"]
+        and matches_force_predecessor_retirement(prior, force) for force in rows
+      )] for node, rows in outstanding.items()
+    }
+    if any(earlier_retirements.values()):
+      extended = {node: rows + earlier_retirements[node] for node, rows in outstanding.items()}
+      failed_force_writer = failed_force_delete_writer(self, extended, canonical_record, inherited=adopted)
+      if failed_force_writer:
+        outstanding, writers = extended, {failed_force_writer}  # Keep the signed binding so the actual worker receipt can be verified.
+    if adopted and not failed_force_writer:
       writer = self._published_placement_writer(request["job_id"], canonical_record)
       if not writer:
         raise DeploymentConflictError("The previous handoff writers must reconcile this job before deletion.")

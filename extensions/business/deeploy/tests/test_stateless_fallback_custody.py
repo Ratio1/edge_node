@@ -721,14 +721,36 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
       retained_worker=True, target_stops_first=True, historical_retirement=True,
     )
 
+  def test_delete_binds_only_the_retained_workers_exact_earlier_retirement(self):
+    """Keep the exact earlier receipt usable when its writer recorded it before Delete.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      Confirms that another predecessor is excluded and the bound source still needs worker evidence.
+
+    Examples
+    --------
+    >>> case.test_delete_binds_only_the_retained_workers_exact_earlier_retirement()  # doctest: +SKIP
+    """
+    self.test_delete_waits_for_expired_retirement_and_failed_force_target(
+      retained_worker=True, target_stops_first=True, historical_retirement=True, retirement_before_admission=True,
+    )
+
   def test_delete_waits_for_expired_retirement_and_failed_force_target(
-      self, *, retained_worker=False, target_stops_first=False, historical_retirement=False):
+      self, *, retained_worker=False, target_stops_first=False, historical_retirement=False, retirement_before_admission=False):
     """Require both canonical retirement and scoped failed Force shutdown.
 
     Parameters
     ----------
     retained_worker, target_stops_first, historical_retirement : bool, optional
       Reuse the canonical worker, select the confirmation order and use the exact earlier retirement receipt.
+    retirement_before_admission : bool, optional
+      Let the original coordinator record the exact worker receipt before Delete admits.
 
     Returns
     -------
@@ -790,14 +812,23 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
                  error={"code": BLOCKED_OPERATION_ENDED}, unconfirmed_nodes=[target], dispatched_nodes=[target],
                  sequence=force["sequence"] + 1)
     self._save_row(self.new, force)
+    if retirement_before_admission:
+      report(self.state, retired, "retire", "stopped")
+      receipt = self.state.public[NODE_OPERATIONS_HKEY, f"{SAVED}|retire"]
+      receipt.update(job_id=7)
+      Engine(SAVED).sign(receipt)
+      self.assertTrue(self.old._record_late_handoff_stops(retired))
+      unrelated = dict(retired, operation_id=retired["operation_id"] + "-other", previous_operation_id=force["operation_id"])
+      self._save_row(self.old, unrelated)  # Its signed late confirmation was for a different predecessor.
 
     request = dict(job_id=7, request_id="delete-after-dead-force", expected_revision=1)
     with self.assertRaises(DeploymentConflictError):
       self.new._find_request_operation(request, "owner", "update")
-    self.new.netmon.epoch_manager = self.dauth.netmon.epoch_manager
-    with self.assertRaises(DeploymentConflictError) as refused:
-      _JobRepairMixin._stateless_replacement_proposal(self.new, 7, "owner", force_edit=True)
-    self.assertIn("unconfirmed workers", str(refused.exception))
+    if not retirement_before_admission:
+      self.new.netmon.epoch_manager = self.dauth.netmon.epoch_manager
+      with self.assertRaises(DeploymentConflictError) as refused:
+        _JobRepairMixin._stateless_replacement_proposal(self.new, 7, "owner", force_edit=True)
+      self.assertIn("unconfirmed workers", str(refused.exception))
     self.assertTrue(all(row["phase"] == "completed" for row in self.new._operation_records(job_id=7).values()))
     accepted = self.new._admit_delete_operation(request, {"escrow_owner": "owner"})
     deletion = self.new._operation_records(operation_id=accepted["operation_id"])[accepted["operation_id"]]
@@ -805,7 +836,13 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     commands = {(node, metadata["operation_id"], metadata["action"]) for node, cmd in self.new.commands
                 if (metadata := cmd.get("DEEPLOY_OPERATION"))}
     self.assertIn((target, force["operation_id"], "stop"), commands)
-    self.assertIn((SAVED, deletion["operation_id"], "retire"), commands)
+    if retirement_before_admission:
+      self.assertEqual({binding["source_operation_id"] for binding in deletion["handoff_sources"][SAVED]},
+                       {retired["operation_id"], force["operation_id"]})
+      self.assertNotIn((SAVED, deletion["operation_id"], "retire"), commands)
+      del self.state.public[NODE_OPERATIONS_HKEY, f"{SAVED}|retire"]  # The source snapshot cannot replace the worker receipt.
+    else:
+      self.assertIn((SAVED, deletion["operation_id"], "retire"), commands)
     first, first_attempt = (force, "deploy") if target_stops_first else (deletion, "retire")
     second, second_attempt = (deletion, "retire") if target_stops_first else (force, "deploy")
     report(self.state, first, first_attempt, "stopped")
@@ -859,7 +896,7 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self.assertTrue(self.state.public[POINTERS, "7"]["deleted"])
     self.assertTrue(self.state.secrets[active_key]["revoked"])
     self.assertTrue(self.state.secrets[grant_key]["revoked"])
-    self.assertEqual(self.state.public[OPERATIONS_HKEY, f"{retired['operation_id']}|7"], retired)
+    self.assertEqual(self.state.public[OPERATIONS_HKEY, f"{retired['operation_id']}|{retired['sequence'] % 8}"], retired)
     self.assertEqual(self.state.public[OPERATIONS_HKEY, f"{force['operation_id']}|2"], force)
 
   def test_settings_after_fallback_still_allow_whole_job_delete(self):
