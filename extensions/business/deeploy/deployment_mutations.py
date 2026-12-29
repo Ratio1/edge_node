@@ -498,15 +498,15 @@ class _DeploymentMutationsMixin:
         history[original["operation_id"]] = original  # The shared history reader preserves the original signing bytes.
     return list(history.values()), adopted, missing
 
-  def _stop_handoff_attempts(self, deletion, plan, *, foreign_pending=None):
+  def _stop_handoff_attempts(self, deletion, plan, *, parallel_retirements=None):
     """Abort individually tracked attempts on behalf of an explicitly authorized whole-job delete.
 
     Parameters
     ----------
     deletion, plan : dict
       Signed delete and its immutable per-worker source bindings.
-    foreign_pending : set, optional
-      Receives workers whose inherited STOP runs alongside their canonical retirement.
+    parallel_retirements : set, optional
+      Receives workers whose exact historical STOP runs alongside their canonical retirement.
 
     Returns
     -------
@@ -554,8 +554,8 @@ class _DeploymentMutationsMixin:
           elif (deletion.get("handoff_retirements", {}).get(node) != binding
                 and not self._stop_offline_handoff_attempt(deletion, node, retirement, binding)):
             pending.add(node)
-            if foreign_pending is not None:
-              foreign_pending.add(node)
+            if parallel_retirements is not None:
+              parallel_retirements.add(node)
           continue
         if not source or source.get("phase") != "completed":
           pending.add(node)  # A lagging replica cannot skip a recorded source.
@@ -579,6 +579,8 @@ class _DeploymentMutationsMixin:
         if stopped:
           continue  # A pre-existing signed STOP or a late report also satisfies this exact source/worker.
         pending.add(node)
+        if parallel_retirements is not None and failed_force and attempt == "deploy":
+          parallel_retirements.add(node)  # The canonical occupant may need to stop before the failed attempt can reply.
         if self.time() < deletion["deadline"] + DELETE_STOP_GRACE_SECONDS:
           if attempt == "deploy" and source.get("mutation") in STATELESS_MUTATIONS:
             self._query_stateless_abort(source, [node])  # Give a historical fence a chance to publish its own evidence.
@@ -670,8 +672,8 @@ class _DeploymentMutationsMixin:
       started = self.time()
       operation.update(retirement_started_at=started, deadline=started + self.cfg_deployment_readiness_timeout)
       self._save_operation(operation)
-    foreign_pending = set()
-    pending = self._stop_handoff_attempts(operation, plan, foreign_pending=foreign_pending)
+    parallel_retirements = set()
+    pending = self._stop_handoff_attempts(operation, plan, parallel_retirements=parallel_retirements)
     reports = self._node_operation_reports(operation, "retire")
     needs_retirement = set(plan["previous_configs"])
     exact_nodes = operation.get("handoff_retirements", {})
@@ -697,7 +699,7 @@ class _DeploymentMutationsMixin:
                          message="Deletion is waiting for confirmed shutdown on every node.", retryable=True))
         self._save_operation(operation)
       # On a shared address, the normal retirement may need to remove the current occupant before the older one can be checked.
-      eligible = (needs_retirement - pending) | (foreign_pending - set(operation.get("handoff_retirements", {})))
+      eligible = (needs_retirement - pending) | (parallel_retirements - set(operation.get("handoff_retirements", {})))
       self._send_operation_commands(operation, {node: cfg for node, cfg in plan["previous_configs"].items() if node in eligible},
                                     "retire", "retire", reports)
       return

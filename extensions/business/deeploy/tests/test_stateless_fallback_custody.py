@@ -678,12 +678,36 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self.assertEqual([row["operation_id"] for row in outstanding_handoffs([tracked_force, mismatched_source])[SAVED]],
                      [force["operation_id"], mismatched_source["operation_id"]])
 
-  def test_delete_waits_for_expired_retirement_and_failed_force_target(self):
-    """Require both canonical retirement and scoped failed Force shutdown.
+  def test_delete_waits_for_both_attempts_on_a_retained_force_worker(self):
+    """Keep both signed STOP obligations when Force selected the existing worker.
 
     Parameters
     ----------
     None
+
+    Returns
+    -------
+    None
+      Both receipt orderings preserve the active grant until the other exact STOP arrives.
+
+    Examples
+    --------
+    >>> case.test_delete_waits_for_both_attempts_on_a_retained_force_worker()  # doctest: +SKIP
+    """
+    for target_stops_first in (True, False):
+      with self.subTest(target_stops_first=target_stops_first):
+        self.setUp()  # Use a fresh signed job and independent custody state for each ordering.
+        self.test_delete_waits_for_expired_retirement_and_failed_force_target(
+          retained_worker=True, target_stops_first=target_stops_first,
+        )
+
+  def test_delete_waits_for_expired_retirement_and_failed_force_target(self, *, retained_worker=False, target_stops_first=False):
+    """Require both canonical retirement and scoped failed Force shutdown.
+
+    Parameters
+    ----------
+    retained_worker, target_stops_first : bool, optional
+      Reuse the canonical worker and select the order of the two confirmations.
 
     Returns
     -------
@@ -696,6 +720,13 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     """
     pointer, _, force, plan = self._scenario(linked=False)
     self.registered.append("0xoriginal")
+    target = SAVED if retained_worker else TARGET
+    if retained_worker:
+      proposed = plan["configs"].pop(TARGET)
+      proposed["DEEPLOY_SPECS"]["current_target_nodes"] = [target]
+      plan["configs"][target] = proposed
+      force.update(nodes=[target], instances={target: required_instances(proposed)},
+                   replacement_licenses={target: force["replacement_licenses"][TARGET]})
     # Bind the ordinary and Force attempts to a published, credential-backed deployment.
     config = plan["handoff_previous"][SAVED]
     reference = pointer["operation_id"] + ":deploy"
@@ -725,7 +756,7 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
       previous_instances={SAVED: required_instances(plan["handoff_previous"][SAVED])},
       blocked_phase="retiring_previous", sequence=7, phase="completed", outcome="failed", recovery="blocked",
       unconfirmed_nodes=[SAVED], error={"code": BLOCKED_OPERATION_ENDED},
-      plan_cid=self.state.blobs.add_json({"previous_configs": plan["handoff_previous"]}),
+      plan_cid=self.state.blobs.add_json({"configs": {}, "previous_configs": plan["handoff_previous"]}),
     )
     self._save_row(self.old, retired)
     reference = retired["operation_id"] + ":deploy"
@@ -735,7 +766,7 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self._save_row(self.new, force)
     self._custody("prepare", force)  # Keep the actual prepared grant for the target that may still run.
     force.update(phase="completed", outcome="failed", recovery="blocked", blocked_phase="stopping_failed_rollout",
-                 error={"code": BLOCKED_OPERATION_ENDED}, unconfirmed_nodes=[TARGET], dispatched_nodes=[TARGET],
+                 error={"code": BLOCKED_OPERATION_ENDED}, unconfirmed_nodes=[target], dispatched_nodes=[target],
                  sequence=force["sequence"] + 1)
     self._save_row(self.new, force)
 
@@ -750,21 +781,25 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     accepted = self.new._admit_delete_operation(request, {"escrow_owner": "owner"})
     deletion = self.new._operation_records(operation_id=accepted["operation_id"])[accepted["operation_id"]]
     self.new._advance_delete_operation(deletion)
-    commands = {node: cmd["DEEPLOY_OPERATION"] for node, cmd in self.new.commands}
-    self.assertEqual((commands[TARGET]["operation_id"], commands[TARGET]["action"]), (force["operation_id"], "stop"))
-    self.assertEqual((commands[SAVED]["operation_id"], commands[SAVED]["action"]), (deletion["operation_id"], "retire"))
-    report(self.state, deletion, "retire", "stopped")
+    commands = {(node, metadata["operation_id"], metadata["action"]) for node, cmd in self.new.commands
+                if (metadata := cmd.get("DEEPLOY_OPERATION"))}
+    self.assertIn((target, force["operation_id"], "stop"), commands)
+    self.assertIn((SAVED, deletion["operation_id"], "retire"), commands)
+    first, first_attempt = (force, "deploy") if target_stops_first else (deletion, "retire")
+    second, second_attempt = (deletion, "retire") if target_stops_first else (force, "deploy")
+    report(self.state, first, first_attempt, "stopped")
     self.new._advance_delete_operation(deletion)
     self.assertEqual(self.state.public[POINTERS, "7"], pointer)
     active_key = REVISIONS, f"7|{pointer['operation_id']}:deploy"
     self.assertFalse(self.state.secrets[active_key].get("revoked", False))
     grant_key = REVISIONS, f"7|{force['operation_id']}:deploy"
     self.assertFalse(self.state.secrets[grant_key].get("revoked", False))
-    report(self.state, dict(force, target_revision=force["target_revision"] - 1), "deploy", "stopped")
+    revision = "target_revision" if second_attempt == "deploy" else "previous_revision"
+    report(self.state, dict(second, **{revision: second[revision] - 1}), second_attempt, "stopped")
     self.new._advance_delete_operation(deletion)
     self.assertEqual(self.state.public[POINTERS, "7"], pointer)  # Reject a different target revision's STOP.
     commands_before_confirmation = len(self.new.commands)
-    report(self.state, force, "deploy", "stopped")
+    report(self.state, second, second_attempt, "stopped")
     self.new._advance_delete_operation(deletion)
     self.assertEqual(len(self.new.commands), commands_before_confirmation)  # The exact STOP already confirms the abandoned target.
     self.assertTrue(self.state.public[POINTERS, "7"]["deleted"])

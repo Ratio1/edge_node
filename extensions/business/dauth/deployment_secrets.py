@@ -902,8 +902,8 @@ class _DauthDeploymentSecretsMixin:
           if row["coordinator"] != operation["coordinator"] and not canonical_delete_covers_retirement(
               operation, plan, node, row, binding):
             raise ValueError("Deletion changed the foreign retirement scope.")
-          if row.get("blocked_phase") == "stopping_failed_rollout":
-            target_retirements[node] = binding
+          if row.get("blocked_phase") == "stopping_failed_rollout" and node not in row.get("handoff_previous_nodes", ()):
+            target_retirements[node] = binding  # A retained worker still needs its separate canonical retirement.
           bound.setdefault(node, []).append(row)
           grants.update(_revision_ref(row, attempt) for attempt in ("deploy", "restore"))
       if failed_force_delete_writer(self, bound, plan["canonical_record"]) != operation["coordinator"]:

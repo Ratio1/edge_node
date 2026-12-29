@@ -1006,7 +1006,7 @@ def failed_force_delete_writer(plugin, pending, pointer):
   if not previous or not any(row["coordinator"] != source["coordinator"] for row in rows.values()):
     return None
   if all(
-      (row["operation_id"] == source["operation_id"] and node in row.get("dispatched_nodes", ()) and node not in previous)
+      (row["operation_id"] == source["operation_id"] and node in row.get("dispatched_nodes", ()))
       or (node in previous and matches_force_predecessor_retirement(row, source))
       for node, obligations in pending.items() for row in obligations):
     return source["coordinator"]
