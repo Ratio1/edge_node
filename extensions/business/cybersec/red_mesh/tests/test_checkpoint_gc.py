@@ -6,13 +6,15 @@ import sys
 import tempfile
 import time
 import unittest
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from .conftest import mock_plugin_modules
 from .test_checkpoint import _FakeOwner
+from extensions.business.cybersec.red_mesh.repositories import ArtifactRepository
 from extensions.business.cybersec.red_mesh.services import checkpoint as ckpt
-from extensions.business.cybersec.red_mesh.services import control
+from extensions.business.cybersec.red_mesh.services import control, finalization
 
 ME = "node-A"
 MAX_AGE = 1000
@@ -243,7 +245,8 @@ class TestCleanup(_Base):
       with self.subTest(status):
         self.save()
         ckpt.save_final_marker(self.owner, "job1", 1, _live_row())
-        files, _, _ = self.run_gc({"job1": self.job(status=status)})
+        # a STOPPED job keeps the marker until its worker is finished (TestStoredReportOfAJobStoppedDuringARestart)
+        files, _, _ = self.run_gc({"job1": self.job(status=status, finished=status == "STOPPED")})
         self.assertEqual(files, 2)
         self.assertEqual(self.files("job1"), [])
 
@@ -621,8 +624,10 @@ class TestRepublishFromMarker(_Fixture):
     plugin._PentesterApi01Plugin__last_checked_jobs = 0
     plugin.time.return_value = 1000.0
     plugin._get_worker_entry = lambda job_id, spec: self.Plugin._get_worker_entry(plugin, job_id, spec)
+    # RM-152: a soft-stopped job still gets the finished slice republished; the RUNNING gate comes after it.
     spec = self.spec(
       launcher="node-L", launcher_alias="rm1", execution_binding=binding_payload(),
+      job_status="SCHEDULED_FOR_STOP",
       workers={ME: {"start_port": 1, "end_port": 10, "assignment_revision": 1}},
     )
     plugin.chainstore_hgetall.return_value = {"job1": spec}
@@ -751,6 +756,218 @@ class TestMaybeCleanupCheckpoints(_Fixture):
     self.assertLess(process.index("self._maybe_close_jobs()"), process.index("_maybe_cleanup_checkpoints"))
 
 
+class TestStoredReportOfAJobStoppedDuringARestart(_Fixture):
+  """The node stored its report, then restarted without its `:live` row: only the final marker names the file."""
+
+  def setUp(self):
+    super().setUp()
+    from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
+    from extensions.business.cybersec.red_mesh.tests.test_execution_binding_models import binding_payload
+    plugin, self.store = self.plugin, {"test-instance": {}, "test-instance:live": {}}
+    plugin.chainstore_hset.side_effect = lambda hkey, key, value, **kw: (
+      self.store.setdefault(hkey, {}).__setitem__(key, value) or True)
+    plugin.chainstore_hget.side_effect = lambda hkey, key, **kw: self.store.get(hkey, {}).get(key)
+    plugin.chainstore_hgetall.side_effect = lambda hkey, **kw: dict(self.store.get(hkey, {}))
+    patcher = patch.object(self.Plugin, "_get_job_state_repository", lambda owner: JobStateRepository(owner))
+    patcher.start()
+    self.addCleanup(patcher.stop)
+    plugin.cfg_check_jobs_each = 15
+    plugin.scan_jobs, plugin.lst_completed_jobs, plugin._report_uploads, plugin._stored_report_cids = {}, [], {}, {}
+    plugin._active_execution_identities, plugin._execution_live_meta = {}, {}
+    plugin._foreign_jobs_logged = set()
+    plugin._get_worker_entry = lambda job_id, spec: self.Plugin._get_worker_entry(plugin, job_id, spec)
+    del plugin._checkpoint_gc_at
+    del plugin._checkpoint_gc_missing
+    self.record = {
+      "job_id": "job1", "job_pass": 1, "job_status": "STOPPED", "scan_type": "network", "launcher": "node-L",
+      "launcher_alias": "rm1", "execution_binding": binding_payload(),
+      "workers": {ME: {"start_port": 1, "end_port": 10, "assignment_revision": 1}}}
+    ckpt.save_final_marker(self.owner, "job1", 1, _live_row(cid="QmStored", revision=1))
+
+  def clean(self):
+    self.plugin._checkpoint_gc_at = float("-inf")
+    self.Plugin._maybe_cleanup_checkpoints(self.plugin)
+
+  def tick(self):
+    self.plugin._PentesterApi01Plugin__last_checked_jobs = 0
+    with patch("extensions.business.cybersec.red_mesh.pentester_api_01.launch_local_jobs") as launch:
+      self.Plugin._maybe_launch_jobs(self.plugin)
+    launch.assert_not_called()
+    return self.store["test-instance:live"].get(f"job1:{ME}")
+
+  def test_a_job_seen_stopped_only_after_the_warmup_publishes_its_stored_report(self):
+    self.clean()  # no record here yet
+    self.store["test-instance"]["job1"] = self.record
+    row = self.tick()
+    self.assertEqual((row["finished"], row["report_cid"], row["pass_nr"]), (True, "QmStored", 1))
+
+  def test_a_job_already_stopped_at_the_warmup_publishes_its_stored_report_and_then_loses_the_marker(self):
+    ckpt.save(self.owner, "job1", 1, "1", _payload())
+    self.store["test-instance"]["job1"] = self.record
+    self.clean()
+    self.assertEqual(self.files("job1"), ["final_1.pkl"])
+    row = self.tick()
+    self.assertEqual((row["finished"], row["report_cid"]), (True, "QmStored"))
+    self.record["workers"][ME].update(finished=True, report_cid="QmStored")  # the launcher took the row
+    self.clean()
+    self.assertFalse(os.path.isdir(os.path.join(self.root, "job1")))
+
+  def test_a_recovered_report_of_a_job_that_is_deleted_meanwhile_loses_its_row_and_its_file(self):
+    self.store["test-instance"]["job1"] = self.record
+    self.tick()
+    del self.store["test-instance"]["job1"]  # a purge that did not see the row
+    self.plugin.chainstore_hkeys.side_effect = lambda hkey, **kw: list(self.store.get(hkey, {}))
+    self.plugin.chainstore_hget.side_effect = lambda hkey, key, **kw: self.store.get(hkey, {}).get(key)
+    with patch.object(ArtifactRepository, "delete") as delete, \
+         patch.object(self.Plugin, "_get_artifact_repository", lambda owner: ArtifactRepository(owner)):
+      self.Plugin._maybe_drop_deleted_reports(self.plugin)
+    delete.assert_called_once_with("QmStored", purge=True)
+    self.assertIsNone(self.store["test-instance:live"][f"job1:{ME}"])
+
+  def test_a_recovered_report_is_canceled_unless_its_marker_says_that_the_scan_ended_by_itself(self):
+    self.store["test-instance"]["job1"] = self.record
+    for stored, canceled in ((True, True), (False, False), (None, True)):  # None: a marker of older code
+      with self.subTest(stored=stored):
+        self.store["test-instance:live"].clear()
+        ckpt.save_final_marker(self.owner, "job1", 1, {
+          key: value for key, value in _live_row(cid="QmStored", canceled=stored).items() if value is not None})
+        row = self.tick()
+        self.assertEqual((row["report_cid"], row["canceled"]), ("QmStored", canceled))
+
+  def test_a_hard_stop_served_by_the_restarted_node_names_the_stored_report_in_the_record(self):
+    self.record["job_status"] = "RUNNING"
+    self.store["test-instance"]["job1"] = self.record
+    result = control.stop_monitoring(self.plugin, "job1", "HARD", checked_job=self.record)
+    self.assertEqual(result.get("job_status"), "STOPPED", result)
+    entry = self.store["test-instance"]["job1"]["workers"][ME]
+    self.assertEqual((entry["finished"], entry["report_cid"], entry["canceled"]), (True, "QmStored", True))
+    self.assertEqual(self.files("job1"), [])
+    self.tick()
+    # the archive drops the worker entries: `stop_info.partial_reports` names the report for a later purge
+    stored = self.store["test-instance"]["job1"]
+    with patch.object(self.Plugin, "_write_job_record", lambda owner, key, record, context="": record, create=True):
+      self.assertTrue(finalization._stop_settled(self.plugin, "job1", stored))
+    self.assertEqual(stored["stop_info"]["partial_reports"], [{"report_cid": "QmStored"}])
+
+  def store_refuses_jobs(self, status):
+    """A job of this status behind the real record writer, in a store that answers copies. While `self.refused` holds
+    the job hash, its writes answer False and store nothing, as without a writable peer."""
+    self.store["test-instance"]["job1"] = {**self.record, "job_status": status, "job_revision": 1}
+    self.plugin.chainstore_hget.side_effect = lambda hkey, key, **kw: deepcopy(self.store.get(hkey, {}).get(key))
+    self.plugin.chainstore_hset.side_effect = lambda hkey, key, value, **kw: hkey not in self.refused and (
+      self.store.setdefault(hkey, {}).__setitem__(key, deepcopy(value)) or True)
+    self.refused = {"test-instance"}
+    writer = patch.object(type(self.plugin), "_write_job_record", self.Plugin._write_job_record, create=True)
+    writer.start()
+    self.addCleanup(writer.stop)
+
+  def test_a_hard_stop_refused_by_the_store_is_not_answered_as_stopped_and_a_repeat_succeeds(self):
+    self.store_refuses_jobs("RUNNING")
+    with patch.object(control, "emit_lifecycle_event") as emit:
+      result = control.stop_monitoring(self.plugin, "job1", "HARD")
+      self.assertEqual((result.get("status_code"), result.get("detail")), (503, "The stop could not be stored."), result)
+      emit.assert_not_called()
+      self.assertEqual(self.files("job1"), ["final_1.pkl"])
+      self.refused = set()
+      self.assertEqual(control.stop_monitoring(self.plugin, "job1", "HARD").get("job_status"), "STOPPED")
+      emit.assert_called_once()
+    self.assertEqual(self.store["test-instance"]["job1"]["workers"][ME]["report_cid"], "QmStored")
+    self.assertEqual(self.files("job1"), [])
+
+  def test_a_hard_stop_that_another_node_completes_before_it_is_read_back_is_stored(self):
+    for change, accepted in ((lambda job: {**job, "job_revision": job["job_revision"] + 1}, True),
+                             (lambda job: {"job_id": "job1", "job_status": "STOPPED", "job_cid": "QmArchive"}, True),
+                             (lambda job: {**job, "job_status": "RUNNING", "job_revision": job["job_revision"] + 1}, False)):
+      with self.subTest(accepted=accepted):
+        ckpt.save_final_marker(self.owner, "job1", 1, _live_row(cid="QmStored", revision=1))
+        self.store_refuses_jobs("RUNNING")
+
+        def write(hkey, key, value, **kw):  # the launcher sees the stored stop and writes its own update at once
+          self.store.setdefault(hkey, {})[key] = change(deepcopy(value)) if hkey == "test-instance" else value
+          return True
+        self.plugin.chainstore_hset.side_effect = write
+        with patch.object(control, "emit_lifecycle_event") as emit:
+          result = control.stop_monitoring(self.plugin, "job1", "HARD")
+        self.assertEqual((result.get("job_status"), emit.call_count, self.files("job1")),
+                         ("STOPPED", 1, []) if accepted else (None, 0, ["final_1.pkl"]), result)
+
+  def test_a_stop_and_delete_refused_by_the_store_keeps_the_marker_and_a_repeat_succeeds(self):
+    for status in ("RUNNING", "STOPPED"):  # STOPPED: the status alone does not show that the write was refused
+      with self.subTest(status=status):
+        ckpt.save_final_marker(self.owner, "job1", 1, _live_row(cid="QmStored", revision=1))
+        self.store_refuses_jobs(status)
+        with patch.object(control, "purge_job", return_value={"status": "success"}) as purge:
+          result = control.stop_and_delete_job(self.plugin, "job1")
+          self.assertEqual(result.get("status_code"), 503, result)
+          purge.assert_not_called()
+          self.assertEqual(self.files("job1"), ["final_1.pkl"])
+          self.refused = set()
+          self.assertEqual(control.stop_and_delete_job(self.plugin, "job1"), {"status": "success"})
+        self.assertEqual(self.store["test-instance"]["job1"]["workers"][ME]["report_cid"], "QmStored")
+        self.assertEqual(self.files("job1"), [])
+
+  def test_a_stop_and_delete_that_only_purges_keeps_the_marker_while_the_purge_is_incomplete(self):
+    self.store["test-instance"]["job1"] = {**self.record, "job_status": "FINALIZED"}
+    with patch.object(control, "purge_job", return_value={"status": "partial"}):
+      control.stop_and_delete_job(self.plugin, "job1")
+    self.assertEqual(self.files("job1"), ["final_1.pkl"])
+
+  def test_a_stop_and_delete_keeps_the_marker_of_a_record_it_could_not_read(self):
+    for listed, files in ((["job1"], ["final_1.pkl"]), ([], [])):
+      with self.subTest(listed=listed):
+        self.plugin.chainstore_hkeys.side_effect = lambda hkey, **kw: listed
+        control.stop_and_delete_job(self.plugin, "job1")
+        self.assertEqual(self.files("job1"), files)
+
+  def test_the_end_of_an_engagement_leaves_the_marker_until_the_record_that_names_its_report_is_stored(self):
+    self.record.update(job_status="RUNNING", run_mode="SINGLEPASS", workers={
+      **self.record["workers"], "node-B": {"finished": True, "report_cid": "QmB"}})
+    self.plugin._engagement_end_reason = lambda job: "engagement_expired"
+    self.plugin._engagement_checks = {"job1": {"ended_at": -1e9, "at": -1e9}}
+    self.assertFalse(finalization._stop_if_engagement_ended(self.plugin, self.record, due=True))
+    self.assertEqual(self.record["workers"][ME].get("report_cid"), "QmStored")
+    self.assertEqual(self.files("job1"), ["final_1.pkl"])
+    self.store["test-instance"]["job1"] = self.record  # stored: the regular cleanup takes the marker
+    self.clean()
+    self.assertEqual(self.files("job1"), [])
+
+  def test_a_stop_and_delete_served_by_the_restarted_node_hands_the_stored_report_to_the_purge(self):
+    self.record["job_status"] = "RUNNING"
+    self.store["test-instance"]["job1"] = self.record
+    with patch.object(control, "purge_job", return_value={"status": "success"}):
+      control.stop_and_delete_job(self.plugin, "job1", checked_job=self.record)
+    self.assertEqual(self.store["test-instance"]["job1"]["workers"][ME]["report_cid"], "QmStored")
+
+  def test_a_stop_names_no_report_of_another_pass_another_assignment_or_a_running_scan(self):
+    for change, running in (({"job_pass": 2}, False), ({"assignment_revision": 2}, False), ({}, True)):
+      with self.subTest(change=change, running=running):
+        ckpt.save_final_marker(self.owner, "job1", 1, _live_row(cid="QmStored", revision=1))
+        record = {**self.record, "job_status": "RUNNING", "job_pass": change.get("job_pass", 1), "workers": {
+          ME: {**self.record["workers"][ME], "assignment_revision": change.get("assignment_revision", 1)}}}
+        self.store["test-instance"]["job1"] = record
+        self.plugin.scan_jobs = {"job1": {"w": MagicMock()}} if running else {}
+        control.stop_monitoring(self.plugin, "job1", "HARD", checked_job=record)
+        self.assertIsNone(self.store["test-instance"]["job1"]["workers"][ME].get("report_cid"))
+
+  def test_the_marker_completes_a_finished_row_that_does_not_name_the_report(self):
+    self.store["test-instance"]["job1"] = self.record
+    self.store["test-instance:live"][f"job1:{ME}"] = {
+      **_live_row(cid=None, revision=1), "job_id": "job1", "worker_addr": ME, "pass_nr": 1, "progress": 100.0,
+      "phase": "done", "updated_at": 5.0, "finished": True}
+    self.assertEqual(self.tick()["report_cid"], "QmStored")
+
+  def test_the_marker_publishes_nothing_for_a_deleted_job_another_node_or_another_assignment(self):
+    self.store["test-instance"]["job1"] = self.record
+    with patch.object(self.plugin, "chainstore_hget", lambda hkey, key, **kw: None):  # deleted since the listing
+      self.assertIsNone(self.tick())
+    workers = self.record["workers"]
+    self.record["workers"] = {"node-other": workers[ME]}
+    self.assertIsNone(self.tick())
+    self.record["workers"] = {ME: {**workers[ME], "assignment_revision": 2}}
+    row = self.tick()
+    self.assertEqual((row["finished"], row["canceled"], row.get("report_cid")), (True, True, None))
+
+
 class TestStopPathsDeleteCheckpoints(_Base):
 
   def owner_mock(self):
@@ -760,6 +977,8 @@ class TestStopPathsDeleteCheckpoints(_Base):
     owner._normalize_job_record.side_effect = lambda job_id, raw: (job_id, raw)
     owner.get_data_folder.return_value = self.tmp
     owner._get_instance_data_subfolder.return_value = _Owner.INSTANCE
+    owner.chainstore_hset.side_effect = lambda hkey, key, value, **kw: (  # a stop is read back
+      setattr(owner.chainstore_hget, "return_value", value) or True)
     owner.diskapi_delete_file.side_effect = self.owner.diskapi_delete_file
     owner.diskapi_delete_directory.side_effect = self.owner.diskapi_delete_directory
     return owner

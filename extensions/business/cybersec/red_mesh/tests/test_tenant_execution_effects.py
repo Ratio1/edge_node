@@ -68,9 +68,10 @@ def test_real_endpoint_fresh_admission_conflict_denies_before_target_effects():
     fixture.ready()
     fixture.service.clock = lambda: datetime(2026, 10, 15, tzinfo=timezone.utc)
     from .asset_fixture import pick
+    from .engagement_fixture import legacy_engagement
     asset_id = fixture.net  # the fixture's registered network asset (`fixture.target`)
-    engagement = fixture.service.create_engagement(
-      fixture.actor, fixture.tenant, str(uuid4()), "Q4", "2026-10-01T00:00:00Z",
+    engagement = legacy_engagement(
+      fixture.service, fixture.actor, fixture.tenant, str(uuid4()), "Q4", "2026-10-01T00:00:00Z",
       "2026-10-31T00:00:00Z", {"client_name": "Example"}, [pick(asset_id)],
       [doc("1" * 64, "QmEngagementRoeRef"), doc("2" * 64, "QmEngagementAuthRef")])
     assert engagement["success"], engagement
@@ -424,6 +425,66 @@ def test_discovery_carries_captured_identity_and_does_not_start_stale_work(kind,
       else:
         model_worker.return_value.start.assert_called_once()
   assert "execution_identity" not in config
+
+
+@pytest.mark.parametrize("status, run_mode, closed, launched", [
+  ("SCHEDULED_FOR_STOP", "SINGLEPASS", False, False),
+  ("COLLECTING", "SINGLEPASS", False, False),
+  ("ANALYZING", "SINGLEPASS", False, False),
+  ("FINALIZING", "CONTINUOUS_MONITORING", True, False),
+  (None, "SINGLEPASS", False, False),
+  ("RUNNING", "CONTINUOUS_MONITORING", True, True),
+  ("RUNNING", "SINGLEPASS", False, True),
+])
+def test_launch_loop_starts_only_running_jobs(status, run_mode, closed, launched):
+  """RM-152: an unended, non-RUNNING job whose worker entry is still unfinished is skipped every tick, never logged
+  as `Starting job` nor refused at the execution guard; a RUNNING job, single-pass or a continuous-monitoring
+  next pass, still starts."""
+  plugin, owner, config, record, artifacts = _worker_identity_fixture("network")
+  record.update(job_status=status, run_mode=run_mode)
+  if status is None:
+    del record["job_status"]
+  record["workers"]["node-1"]["finished"] = False
+  owner.chainstore_hgetall.return_value = {"job": record}
+  owner._normalize_job_record.side_effect = lambda key, specs, **kwargs: (key, specs)
+  owner._get_worker_entry.side_effect = lambda job, specs: specs["workers"].get(owner.ee_addr)
+  owner._PentesterApi01Plugin__last_checked_jobs = 0
+  owner.cfg_check_jobs_each = 0
+  owner.scan_jobs, owner.completed_jobs_reports = {}, ({"job": {}} if closed else {})
+  owner.lst_completed_jobs = []
+  owner._get_job_config = lambda *args, **kwargs: plugin._get_job_config(owner, *args, **kwargs)
+  guard = MagicMock(side_effect=owner._require_worker_execution)
+  owner._require_worker_execution = guard
+  with patch.object(plugin, "_get_artifact_repository", return_value=artifacts), \
+       patch("extensions.business.cybersec.red_mesh.pentester_api_01.resolve_job_config_secrets", return_value=config), \
+       patch("extensions.business.cybersec.red_mesh.pentester_api_01.launch_local_jobs",
+             return_value={"worker": MagicMock()}) as launch:
+    plugin._maybe_launch_jobs(owner)
+  started = [c for c in owner.P.call_args_list if str(c.args[0]).startswith("Starting job")]
+  assert len(started) == int(launched)
+  assert guard.called is launched
+  assert launch.called is launched
+  assert not [c for c in owner.P.call_args_list if str(c.args[0]).startswith("Skipping job")]
+
+
+def test_a_lost_report_is_recorded_for_a_job_that_is_not_running():
+  """The RUNNING gate comes after the finished-row check: a stopping job's launcher still learns the report is lost."""
+  plugin, owner, _config, record, _artifacts = _worker_identity_fixture("network")
+  record.update(job_status="SCHEDULED_FOR_STOP")
+  record["workers"]["node-1"]["finished"] = False
+  owner.chainstore_hgetall.return_value = {"job": record}
+  owner._normalize_job_record.side_effect = lambda key, specs, **kwargs: (key, specs)
+  owner._get_worker_entry.side_effect = lambda job, specs: specs["workers"].get(owner.ee_addr)
+  owner._PentesterApi01Plugin__last_checked_jobs = 0
+  owner.cfg_check_jobs_each = 0
+  owner.scan_jobs, owner.completed_jobs_reports, owner.lst_completed_jobs = {}, {}, []
+  owner._get_active_execution_identity = lambda job_id: None
+  row = MagicMock(report_cid=None, error_class=None, upload_pending_since=-1e12, engagement_halt=None)
+  with patch.object(plugin, "_finished_row", return_value=row), \
+       patch.object(plugin, "_republish_final_marker", return_value=False), \
+       patch.object(plugin, "_mark_worker_terminal_error") as mark:
+    plugin._maybe_launch_jobs(owner)
+  mark.assert_called_once()
 
 
 def test_network_start_checks_actual_range_from_same_fresh_read():

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from extensions.business.cybersec.red_mesh.tenancy.assets import canonical_digest
 from .asset_fixture import pick
+from .engagement_fixture import legacy_plugin_engagement
 from .test_engagement_drafts import _EngagementDraftCase
 from .test_tenant_drafts import TENANCY_HKEY, ok, refused
 
@@ -307,8 +308,8 @@ class TestTenantAssetLinks(_AssetCase):
     """An engagement over `asset_id`, its window `start`..`end` days from now (no documents)."""
     now = datetime.now(timezone.utc)
     window = [(now + timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ") for days in (start, end)]
-    created = self.plugin.create_engagement(self.actor, tenant_id, str(uuid4()), "Q4", *window,
-                                            {"client_name": "Example"}, [pick(asset_id)], [])
+    created = legacy_plugin_engagement(self.plugin, self.actor, tenant_id, str(uuid4()), "Q4", *window,
+                                       {"client_name": "Example"}, [pick(asset_id)], [])
     return ok(self, created)
 
   def draft_over(self, parent, asset_id):

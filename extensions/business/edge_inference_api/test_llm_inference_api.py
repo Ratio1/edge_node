@@ -1,3 +1,4 @@
+import re
 import unittest
 from copy import deepcopy
 from inspect import signature
@@ -52,6 +53,12 @@ class _FakeBasePlugin:
   @staticmethod
   def _materialize_per_node_config(instance_config):
     return deepcopy(instance_config)
+
+  def _setup_semaphore_env(self):
+    self.semaphore_set_env("API_HOST", "127.0.0.1")
+
+  def semaphore_set_env(self, key, value):
+    self.semaphore_env[key] = value
 
 
 class _FakeLlmCT:
@@ -248,6 +255,48 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
       update.assert_called_once_with(command, None, None, None)
       plugin.maybe_update_instance_config(installed)
       self.assertFalse(plugin._private_inference_update_blocked)
+
+  def test_semaphore_publishes_the_context_window_from_the_startup_params(self):
+    cases = (
+      ("unset", "cybersec_qwen_4b", {}, "4096"),
+      ("larger window", "cybersec_qwen_4b", {"MODEL_N_CTX": 8192}, "8192"),
+      ("below the minimum", "cybersec_qwen_4b", {"MODEL_N_CTX": 100}, "512"),
+      ("not a number", "cybersec_qwen_4b", {"MODEL_N_CTX": "8192"}, "4096"),
+      ("float", "cybersec_qwen_4b", {"MODEL_N_CTX": 8192.7}, "8192"),
+      ("overflowing float", "cybersec_qwen_4b", {"MODEL_N_CTX": 1e309}, "4096"),
+      ("negative infinity", "cybersec_qwen_4b", {"MODEL_N_CTX": float("-inf")}, "4096"),
+      ("nan", "cybersec_qwen_4b", {"MODEL_N_CTX": float("nan")}, "4096"),
+      ("boolean", "cybersec_qwen_4b", {"MODEL_N_CTX": True}, "512"),
+      ("lowercase key", "cybersec_qwen_4b", {"model_n_ctx": 8192}, "8192"),
+      ("params keyed by engine", ["cybersec_qwen_4b"], {"cybersec_qwen_4b": {"MODEL_N_CTX": 8192}}, "8192"),
+      (
+        "smallest of several engines",
+        ["llama_cpp_small", "llama_cpp_medium"],
+        {"llama_cpp_small": {"MODEL_N_CTX": 8192}, "llama_cpp_medium": {"MODEL_N_CTX": 2048}},
+        "2048",
+      ),
+      ("no engine", [], {}, "4096"),
+    )
+    for name, ai_engine, params, expected in cases:
+      with self.subTest(name):
+        plugin = self._make_plugin(AI_ENGINE=ai_engine, STARTUP_AI_ENGINE_PARAMS=params)
+        # Variables of an earlier configuration survive a cleared semaphore.
+        plugin.semaphore_env = {"MODEL_N_CTX": "16384"}
+
+        plugin._setup_semaphore_env()  # pylint: disable=protected-access
+
+        self.assertEqual(plugin.semaphore_env, {"API_HOST": "127.0.0.1", "MODEL_N_CTX": expected})
+
+  def test_context_window_limits_match_the_engine_source(self):
+    engine_path = ROOT / "extensions" / "serving" / "default_inference" / "nlp" / "llama_cpp_base.py"
+    engine_limits = dict(re.findall(
+      r"^(MODEL_N_CTX_(?:MIN|DEFAULT)_VALUE) = (\d+)$", engine_path.read_text(encoding="utf-8"), re.MULTILINE,
+    ))
+    plugin_globals = LLMInferenceApiPlugin._get_model_n_ctx.__globals__  # pylint: disable=protected-access
+
+    self.assertEqual(engine_limits, {
+      name: str(plugin_globals[name]) for name in ("MODEL_N_CTX_MIN_VALUE", "MODEL_N_CTX_DEFAULT_VALUE")
+    })
 
   def test_top_k_and_seed_validation_is_bounded_and_rejects_booleans(self):
     plugin = self._make_plugin()

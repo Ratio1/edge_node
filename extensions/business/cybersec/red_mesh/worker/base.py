@@ -40,10 +40,25 @@ ABORT_RESULT_FIELDS = {
   "abort_reason_class": first_non_empty_str,
 }
 
+def _min_per_key(values):
+  """Aggregation helper: the lowest value of each key of the dicts in values."""
+  lowest = {}
+  for value in values:
+    if not isinstance(value, dict):
+      raise TypeError("cannot take the minimum of a value that is not a dict")
+    for key, number in value.items():
+      lowest[key] = min(lowest.get(key, number), number)
+  return lowest
+
+
+_min_per_key.merges_containers = True  # read by `_get_aggregated_report`
+
+
 # RM-164: transport refusals under roe_strict (count summed, distinct reasons merged), only on a worker that had one.
 TRANSPORT_RESULT_FIELDS = {
   "transport_refused": sum,
   "transport_refused_reasons": list,
+  "transport_rate_cap": _min_per_key,  # the strictest share any thread or node applied
 }
 
 

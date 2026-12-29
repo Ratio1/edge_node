@@ -2,7 +2,6 @@ import json
 from contextlib import ExitStack, contextmanager
 
 from ..constants import (
-  JOB_STATUS_FINALIZED,
   JOB_STATUS_RUNNING,
   JOB_STATUS_SCHEDULED_FOR_STOP,
   JOB_STATUS_STOPPED,
@@ -20,12 +19,13 @@ from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy import tenancy_namespace
 from ..tenancy.effects import EffectState
 from . import checkpoint
+from .engagement_stop import OPERATOR_STOP_REASON, cut_short, stored_report_marker
 from .event_hooks import emit_lifecycle_event
 from .secrets import collect_secret_refs_from_job_config
 from .reconciliation import build_stop_info
 from .report_upload import (_anchor_row, delete_job_signed_reports, forget_confirmed_hashes, report_rows_readable,
                             signed_report_cids, unlisted_signed_rows, unreleased_none_rows)
-from .state_machine import JOB_STATUS_TRANSITIONS, is_terminal_job_status, set_job_status
+from .state_machine import JOB_STATUS_TRANSITIONS, STOP_AND_DELETE_LABEL, can_transition_job_status, is_terminal_job_status, set_job_status
 
 
 def _job_repo(owner):
@@ -56,6 +56,12 @@ def _store_stop(owner, job_id, job_specs, context, *, announce):
   written = _write_job_record(owner, job_id, job_specs, context=context)
   if not isinstance(written, dict) or written.get("job_status") != job_specs["job_status"]:
     return False
+  stored = _job_repo(owner).get_job(job_id)  # the writer answers its own payload also when the store took nothing
+  if not isinstance(stored, dict) or stored.get("job_status") != written.get("job_status"):
+    return False
+  # Another node may have gone on from the stored stop: a later revision, or the archive stub, which has none.
+  if not stored.get("job_cid") and (stored.get("job_revision") or 0) < (written.get("job_revision") or 0):
+    return False
   if announce:
     soc_status = job_specs.get("soc_event_status")
     emit_lifecycle_event(
@@ -83,9 +89,9 @@ def _delete_job_record(owner, job_id):
   return _job_repo(owner).delete_job(job_id)
 
 
-def _owed_anchors_written(owner, job_id, job_specs, signed_rows, review_rows=()):
-  """PURGE-1 settle (R5b): write every anchor the job owes (its scan intents when the record is there, each owed
-  decision row and each signed revision even when it is not), then require the release check (R3) for each.
+def _owed_anchors_written(owner, job_id, job_specs, signed_rows):
+  """PURGE-1 settle (R5b): write every anchor the job owes (its scan intents when the record is there, each signed
+  revision even when it is not), then require the release check (R3) for each.
   True when its sources may go. Without an attestation key an operator's explicit delete proceeds: the signed
   revisions it drops were never promised an anchor (logged). Any failure is False: nothing is deleted, the caller retries."""
   if attestation_secret(owner) is None:
@@ -96,8 +102,6 @@ def _owed_anchors_written(owner, job_id, job_specs, signed_rows, review_rows=())
     if isinstance(job_specs, dict) and scan_events._tenant_id(job_specs) is not None:
       if scan_events.settle(owner, {**job_specs, "job_id": job_id}):
         return False
-    if scan_events.settle_verdicts(owner, review_rows):
-      return False
     store = _job_repo(owner)
     for key, row in signed_rows.items():
       tenant_id = _anchor_row(owner, row)["tenant_id"]
@@ -113,18 +117,42 @@ class AnchorsOwed(Exception):
   """PURGE-1: an anchor the job owes could not be written, so none of its sources may be deleted."""
 
 
+class JobRecordUnread(AnchorsOwed):
+  """The record of a job that was just read or listed, or one of its signed rows, reads None: what it owes and names is
+  unknown."""
+
+
+def _failed_reads(owner, hkey, keys):
+  """Which of these fields that read None are still listed: their read failed, since the store drops a deleted field
+  from the listing. All of them when the listing fails."""
+  if not keys:
+    return []
+  try:
+    listed = owner.chainstore_hkeys(hkey=hkey)
+    return [key for key in keys if key in listed]
+  except Exception:  # noqa: BLE001 - in doubt the row is there
+    return list(keys)
+
+
+def _unread_rows(owner, hkey, rows, job_id):
+  """The job's rows of a listed hash whose read failed: they may name files."""
+  return _failed_reads(owner, hkey, [key for key, row in rows.items() if row is None and str(key).startswith(f"{job_id}:")])
+
+
 @contextmanager
 def deleting_job_sources(owner, job_id, job_hint=None):
-  """PURGE-1 choke point (R5a): every deletion of a job's anchor sources (its record, report review rows and audit,
-  signed-report rows, R1FS reports) runs inside this block -- purge, stop-and-delete, purge-all, force purge and
-  data-maintenance cleanup.
+  """PURGE-1 choke point (R5a): every deletion of a job's rows and files (its record, the anchor sources, report review
+  rows and audit, signed-report rows, R1FS reports) runs inside this block -- purge, stop-and-delete, purge-all, force
+  purge and data-maintenance cleanup.
 
-  It holds the lock of every write that creates such a source (rulebook reviews, signed reports, report hashes,
-  verdicts), so none lands mid-delete. It reads the job record and its signed rows once, then writes every anchor they owe;
-  when one cannot be written, or a signed row reads None with no released anchor (`unreleased_none_rows`, tenant from
-  the record or else `job_hint`, the force purge's payload), it raises `AnchorsOwed` before the block runs, so nothing
-  is deleted. It yields
-  `(job record or None, settled signed rows)`: collect from these, never from an earlier snapshot."""
+  It holds the lock of every write that creates one (rulebook reviews, signed reports, report hashes, report review
+  decisions), so none lands mid-delete. It reads the job record and its signed rows once, then writes every anchor they
+  owe; when one cannot be written, or a signed row reads None with no released anchor (`unreleased_none_rows`, tenant
+  from the record or else `job_hint`, the force purge's payload), it raises `AnchorsOwed` before the block runs, so
+  nothing is deleted. A signed row whose read failed raises `JobRecordUnread`: it is the only pointer to its PDF. A
+  review hash or row that cannot be read raises `ReviewRowsUnlisted`, also before the block: the
+  deletes tombstone rows that can hold a file's only pointer. It yields `(job record or None, settled signed rows)`: collect from these, never from an earlier
+  snapshot."""
   from .rulebook_assessment import _submission_lock, list_rulebook_profiles
 
   with ExitStack() as stack:
@@ -136,7 +164,7 @@ def deleting_job_sources(owner, job_id, job_hint=None):
     if job is None and isinstance(job_hint, dict):
       # A listed job whose record reads None here: a failed getter or a gone record, unknown. Settling without the
       # record would skip its scan intents, so nothing is deleted (R5a).
-      raise AnchorsOwed(job_id)
+      raise JobRecordUnread(job_id)
     try:
       rows = owner.chainstore_hgetall(hkey=f"{owner.cfg_instance_id}:report_signed")
     except Exception as exc:  # noqa: BLE001 - no read, no settle: the sources stay
@@ -144,33 +172,29 @@ def deleting_job_sources(owner, job_id, job_hint=None):
     if not isinstance(rows, dict):
       raise AnchorsOwed(job_id)
     signed = {key: row for key, row in rows.items() if str(key).startswith(f"{job_id}:") and row is not None}
-    reviews = _job_review_rows(owner, job_id)
     # simplicity: no record and no hint (data maintenance of a purged job's orphans) skips this check, as before the
     # move here; revisit when a None signed row can outlive its job record without a completed purge.
     tenant_job = job if isinstance(job, dict) else job_hint
-    if isinstance(tenant_job, dict) and unreleased_none_rows(owner, rows, job_id, tenant_job, _erased_signed_keys(owner, job_id)):
+    erased = _erased_signed_keys(owner, job_id)
+    if isinstance(tenant_job, dict) and unreleased_none_rows(owner, rows, job_id, tenant_job, erased):
       raise AnchorsOwed(job_id)
-    if not _owed_anchors_written(owner, job_id, job if isinstance(job, dict) else None, signed, reviews):
+    if isinstance(tenant_job, dict) and set(_unread_rows(owner, f"{owner.cfg_instance_id}:report_signed", rows, job_id)) - erased:
+      raise JobRecordUnread(job_id)  # the row is the only pointer to its PDF, with or without an anchor
+    if not _owed_anchors_written(owner, job_id, job if isinstance(job, dict) else None, signed):
       raise AnchorsOwed(job_id)
+    _job_review_rows(owner, job_id)
     yield (job if isinstance(job, dict) else None), signed
 
 
 def source_row_released(owner, job_id, hkey, field, value):
   """R3 at the tombstone, for a row read after `deleting_job_sources` listed the job's sources (data-maintenance
-  cleanup): a job record, signed revision or decision row the guard read as None was never settled there. True when
+  cleanup): a job record or signed revision the guard read as None was never settled there. True when
   the row sources no owed anchor or its anchors are written; False keeps the row."""
-  from ..models.report_review import ReportReviewState
   base = owner.cfg_instance_id
   if hkey == base:
     return _owed_anchors_written(owner, job_id, value if isinstance(value, dict) else None, {})
   if hkey == f"{base}:report_signed":
     return _owed_anchors_written(owner, job_id, None, {field: value})
-  if hkey == _job_repo(owner)._report_review_hkey and isinstance(value, dict):
-    try:
-      row = ReportReviewState.from_dict(value)
-    except (KeyError, ValueError):
-      return True  # no anchor can be built from it, as in the guard (`_job_review_rows`)
-    return _owed_anchors_written(owner, job_id, None, {}, [row])
   return True
 
 
@@ -184,16 +208,25 @@ def _erased_signed_keys(owner, job_id):
   return {key for key in erased if isinstance(key, str)} if isinstance(erased, list) else set()
 
 
+class ReviewRowsUnlisted(Exception):
+  """The review hash, or a decision row listed in it, could not be read: nothing proves which files the job has.
+  `readable` holds the rows that could be read."""
+
+  def __init__(self, job_id, readable=()):
+    super().__init__(job_id)
+    self.readable = readable
+
+
 def _job_review_rows(owner, job_id):
-  """The job's decision rows from one successful listing of the review hash, else `AnchorsOwed` (nothing proves
-  absence). A row that does not parse is skipped: no anchor can be built from it."""
+  """The job's decision rows from one successful listing of the review hash, else `ReviewRowsUnlisted`. A row that
+  does not parse is skipped."""
   from ..models.report_review import ReportReviewState
   try:
     rows = owner.chainstore_hgetall(hkey=_job_repo(owner)._report_review_hkey)
-  except Exception as exc:  # noqa: BLE001 - no read, no settle: the sources stay
-    raise AnchorsOwed(job_id) from exc
+  except Exception as exc:  # noqa: BLE001 - no read, no delete: the rows stay
+    raise ReviewRowsUnlisted(job_id) from exc
   if not isinstance(rows, dict):
-    raise AnchorsOwed(job_id)
+    raise ReviewRowsUnlisted(job_id)
   found = []
   for key, row in rows.items():
     if str(key).startswith(f"{job_id}:") and isinstance(row, dict):
@@ -201,7 +234,22 @@ def _job_review_rows(owner, job_id):
         found.append(ReportReviewState.from_dict(row))
       except (KeyError, ValueError):
         continue
+  if _unread_rows(owner, _job_repo(owner)._report_review_hkey, rows, job_id):  # it may name a reviewed PDF
+    raise ReviewRowsUnlisted(job_id, found)
   return found
+
+
+def _name_stored_report(owner, job_id, job_specs):
+  """A node that restarted may know its stored report only from the final checkpoint marker: the job record names it
+  before a stop deletes that marker. Logged, never raised."""
+  entry = (job_specs.get("workers") or {}).get(owner.ee_addr)
+  if not isinstance(entry, dict) or entry.get("report_cid") or owner.scan_jobs.get(job_id):
+    return
+  try:
+    if marker := stored_report_marker(owner, job_specs):
+      entry.update(finished=True, report_cid=marker["report_cid"], canceled=marker["canceled"])
+  except Exception as exc:
+    owner.P(f"Could not read the final marker of job {job_id}: {type(exc).__name__}", color='y')
 
 
 def _delete_checkpoints(owner, job_id):
@@ -210,6 +258,15 @@ def _delete_checkpoints(owner, job_id):
     checkpoint.delete_job(owner, job_id)
   except Exception as exc:
     owner.P(f"Could not delete checkpoints of job {job_id}: {exc}", color='y')
+
+
+# The report lists of a `stop_info`, and of the meta of a `pass_aborted` event.
+_REPORT_LISTS = ("partial_reports", "missing_reports")
+
+
+def _report_entries(holder, key):
+  entries = holder.get(key) if isinstance(holder, dict) else None
+  return [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
 
 
 def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledger=None):
@@ -235,43 +292,50 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
     owner.P(f"Stopping and deleting job {job_id}.")
     for local_worker_id, job in local_workers.items():
       owner.P(f"Stopping job {job_id} on local worker {local_worker_id}.")
-      job.stop()
-    owner.P(f"Job {job_id} stopped.")
-  owner.scan_jobs.pop(job_id, None)
-  _delete_checkpoints(owner, job_id)
-
+      cut_short(job, OPERATOR_STOP_REASON)
   if isinstance(job_specs, dict):
+    _name_stored_report(owner, job_id, job_specs)
     # Contract 4 before the first irreversible act. Everything below -- worker cancellation, the
     # SOC lifecycle event, the record write -- is unrecoverable by the caller.
     if ledger is not None:
       ledger.checkpoint()
-    if is_model_test_job(job_specs):
-      local_model_worker = getattr(owner, "model_test_jobs", {}).get(job_id)
-      if local_model_worker:
-        local_model_worker.stop()
-        getattr(owner, "model_test_jobs", {}).pop(job_id, None)
-    # Only this node's own entry: the other workers stop on their next poll and report it themselves.
+    local_model_worker = getattr(owner, "model_test_jobs", {}).get(job_id) if is_model_test_job(job_specs) else None
+    if local_model_worker:
+      local_model_worker.stop()  # an ended job too: a test failed at the hard cap may still run its thread
+    status = job_specs.get("job_status")
+    if is_terminal_job_status(status) and not can_transition_job_status(status, JOB_STATUS_STOPPED):  # ended: no stop
+      return purge_job(owner, job_id, known_job=job_specs, ledger=ledger)
+    # Only this node's own entry, and only when no thread of the job runs here (RM-362): a stopped thread stays in
+    # `scan_jobs` or `model_test_jobs` until it exits, and its close step confirms the stop. The other workers stop on
+    # their next poll and report it themselves.
     worker_entry = (job_specs.get("workers") or {}).get(owner.ee_addr)
-    if worker_entry is not None and not worker_entry.get("finished"):
+    if worker_entry is not None and not worker_entry.get("finished") and not (local_workers or local_model_worker):
       worker_entry["finished"] = True
-      worker_entry["canceled"] = True
-      worker_entry["cancel_requested"] = True
       if is_model_test_job(job_specs):
+        worker_entry["canceled"] = True
+        worker_entry["cancel_requested"] = True
         worker_entry["error_class"] = MODEL_TEST_ERROR_CANCELED_BY_USER
+    previous = job_specs.get("stop_info")
     job_specs["stop_info"] = build_stop_info(owner, job_specs, "operator", "user")
-    stopping = job_specs.get("job_status") not in (JOB_STATUS_STOPPED, JOB_STATUS_FINALIZED)
+    for key in _REPORT_LISTS:  # a second stop keeps them: the purge below may find those CIDs nowhere else
+      if kept := _report_entries(previous, key):
+        job_specs["stop_info"][key] = kept + [e for e in _report_entries(job_specs["stop_info"], key) if e not in kept]
+    stopping = job_specs.get("job_status") != JOB_STATUS_STOPPED
     set_job_status(job_specs, JOB_STATUS_STOPPED)
     if stopping:  # PURGE-1: a transition to STOPPED is owed a HARD anchor; the purge below writes it before deleting the job
       record_stopped(owner, job_specs, stop_type="HARD", pass_nr=job_specs.get("job_pass", 1))
-    owner._emit_timeline_event(job_specs, "stopped", "Job stopped and deleted", actor_type="user")
+    owner._emit_timeline_event(job_specs, "stopped", STOP_AND_DELETE_LABEL, actor_type="user")
     if not _store_stop(owner, job_id, job_specs, "stop_and_delete", announce=True):
       return _stop_not_stored()
+    _delete_checkpoints(owner, job_id)  # only now: until the stop is stored, the marker may be all that names a report
     # The stop is stored (other nodes' workers follow on their next poll) and the SOC has been told.
     # A later raise inside the purge must not reach the caller as "nothing happened" -- a retry would
     # stop an already-stopped job and deliver a second stop event.
     if ledger is not None:
       ledger.record(EffectState.DELIVERED)
   else:
+    if not _failed_reads(owner, owner.cfg_instance_id, [job_id]):  # a record that is there may lack the marker's report
+      _delete_checkpoints(owner, job_id)
     owner._log_audit_event("scan_stopped", {"job_id": job_id})
     return {"status": "success", "job_id": job_id, "cids_deleted": 0, "cids_total": 0}
 
@@ -280,19 +344,29 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
   # The snapshot is deliberately NOT forwarded: the record was just rewritten by the stop above, so
   # the admitted copy is stale here and the purge must read the current one. The ledger is
   # forwarded, because what it records survives that re-read.
-  return purge_job(owner, job_id, ledger=ledger)
+  return purge_job(owner, job_id, known_job=job_specs, ledger=ledger)
 
 
-def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledger=None):
+def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledger=None, known_job=None):
   """Purge one job inside `deleting_job_sources` (PURGE-1): no anchor source is written or lost meanwhile.
 
   `checked_job` is the admitted snapshot (RM-026 I1b B9): it admitted the request, but the purge collects from the
   record read under the lock (R5a). `ledger` marks the point past which the deletion is irreversible, so a later
-  failure cannot be reported as "nothing happened".
+  failure cannot be reported as "nothing happened". `known_job` is the record the caller has just read or listed: when
+  it reads None now, the read may have failed, so the purge answers partial and deletes nothing. Never collected from.
   """
   try:
-    with deleting_job_sources(owner, job_id) as (raw, signed_rows):
+    with deleting_job_sources(owner, job_id, known_job) as (raw, signed_rows):
       return _purge_job_locked(owner, job_id, raw, signed_rows, ledger=ledger)
+  except JobRecordUnread:
+    return {
+      "status": "partial",
+      "job_id": job_id,
+      "cids_deleted": 0,
+      "cids_failed": 0,
+      "error_code": "purge_artifacts_unreadable",
+      "detail": "A signed-report row or the job record could not be read; the job's R1FS files and records were kept for a retry.",
+    }
   except AnchorsOwed:
     return {
       "status": "partial",
@@ -300,7 +374,16 @@ def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledge
       "cids_deleted": 0,
       "cids_failed": 0,
       "error_code": "attestation_failed",
-      "detail": "Owed anchors could not be written; nothing deleted, CStore kept for retry.",
+      "detail": "Owed anchors could not be written; the job's R1FS files and records were kept for a retry.",
+    }
+  except ReviewRowsUnlisted:
+    return {
+      "status": "partial",
+      "job_id": job_id,
+      "cids_deleted": 0,
+      "cids_failed": 1,
+      "error_code": "purge_artifact_delete_failed",
+      "detail": "Report review rows could not be read; the job's R1FS files and records were kept for a retry.",
     }
 
 
@@ -318,6 +401,7 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
   workers = job_specs.get("workers", {})
   if not is_terminal_job_status(job_specs.get("job_status")):
     return {"status": "error", "error_code": "job_running", "detail": "Cannot purge a running job. Stop it first."}
+  _name_stored_report(owner, job_id, job_specs)
 
   cids = set()
   evidence_cids = set()
@@ -343,11 +427,13 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
     # Its secret refs are R1FS payloads too; skipping them would orphan them.
     unreadable.append(("job_config", job_specs.get("job_config_cid")))
   job_cid = job_specs.get("job_cid")
+  records = [job_specs]  # the job record and its archive: both can name reports in `stop_info` and the timeline
   if job_cid:
     _track(job_cid, "job_specs.job_cid")
     try:
       archive = artifacts.get_json(job_cid)
       if isinstance(archive, dict):
+        records.append(archive)
         owner.P(f"[PURGE] Archive fetched OK, {len(archive.get('passes', []))} passes")
         for pi, pass_data in enumerate(archive.get("passes", [])):
           _track(pass_data.get("aggregated_report_cid"), f"archive.passes[{pi}].aggregated_report_cid")
@@ -367,10 +453,19 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
     evidence_cids.update(_graybox_evidence_cids(artifacts, w.get("report_cid"), unreadable_reports))
   # A hard-stopped job is never written with its workers' reports: only their live rows, deleted below, name them.
   live_rows = _job_repo(owner).list_live_progress()
-  for key, row in (live_rows.items() if isinstance(live_rows, dict) else ()):
+  live_rows = live_rows if isinstance(live_rows, dict) else {}
+  unreadable += [("live_row", key) for key in _unread_rows(owner, f"{owner.cfg_instance_id}:live", live_rows, job_id)]
+  for key, row in live_rows.items():
     if str(key).startswith(f"{job_id}:") and isinstance(row, dict):
       _track(row.get("report_cid"), f"live[{key}].report_cid")
       evidence_cids.update(_graybox_evidence_cids(artifacts, row.get("report_cid"), unreadable_reports))
+  # RM-362: the archive cleared the rows, and a pass or a job can end without a report that only these lists name.
+  holders = [record.get("stop_info") for record in records] + [
+    event.get("meta") for record in records for event in record.get("timeline") or []
+    if isinstance(event, dict) and event.get("type") == "pass_aborted"]
+  for named in [entry for holder in holders for key in _REPORT_LISTS for entry in _report_entries(holder, key)]:
+    _track(named.get("report_cid"), "stop_info or pass_aborted report list")
+    evidence_cids.update(_graybox_evidence_cids(artifacts, named.get("report_cid"), unreadable_reports))
   # An archived job keeps its pass report pinned for the completed anchor; the archive stub names it only here.
   for intent in job_specs.get("anchor_intents") or []:
     if isinstance(intent, dict):
@@ -390,6 +485,7 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
   all_submission_rows = owner.chainstore_hgetall(hkey=submission_hkey) or {}
   formal_submission_cids = set()
   if isinstance(all_submission_rows, dict):
+    unreadable += [("submission_row", key) for key in _unread_rows(owner, submission_hkey, all_submission_rows, job_id)]
     for key, registry in all_submission_rows.items():
       if not isinstance(key, str) or not key.startswith(submission_key_prefix) or not isinstance(registry, dict):
         continue
@@ -502,7 +598,7 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
       # Contract 7: counts by kind only; the CIDs stay in the log above.
       "unreadable": counts,
       "error_code": "purge_artifacts_unreadable",
-      "detail": "Unreadable artifacts; nothing deleted, CStore kept for retry.",
+      "detail": "Unreadable artifacts or records; the job's R1FS files and records were kept for a retry.",
     }
 
   deleted, failed = 0, 0
@@ -563,6 +659,19 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
   all_live = _job_repo(owner).list_live_progress()
   if isinstance(all_live, dict):
     prefix = f"{job_id}:"
+    if _unread_rows(owner, f"{owner.cfg_instance_id}:live", all_live, job_id) or any(
+        str(key).startswith(prefix) and isinstance(row, dict) and row.get("report_cid")
+        and row["report_cid"] not in cids | unreadable_reports for key, row in all_live.items()):
+      owner.P(f"Purge incomplete: a row of {job_id} names a new report or could not be read. CStore kept.", color='r')
+      return {
+        "status": "partial",
+        "job_id": job_id,
+        "cids_deleted": deleted,
+        "cids_failed": 1,
+        "cids_total": len(cids),
+        "error_code": "purge_artifact_delete_failed",
+        "detail": "A progress row names a new report or could not be read. Retry purge later.",
+      }
     for key in all_live:
       if key.startswith(prefix):
         _job_repo(owner).delete_live_progress(key)
@@ -570,11 +679,23 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
   # Host-scoped triage outlives any one job (report-findings.md §Triage): only legacy job-keyed rows go.
   _job_repo(owner).legacy_delete_job_triage(job_id)
   _job_repo(owner).delete_job_rulebook_reviews(job_id)
-  try:  # R5c: each review row is tombstoned after its own release check, read now; a row it cannot release stays an orphan
-    released = [row for row in _job_review_rows(owner, job_id) if _owed_anchors_written(owner, job_id, None, {}, [row])]
-  except AnchorsOwed:
-    released = []
-  _job_repo(owner).delete_job_report_review(job_id, [_job_repo(owner).report_review_key(row.job_id, row.pass_nr) for row in released])
+  reviews_unread = False
+  try:
+    reviews = _job_review_rows(owner, job_id)
+  except ReviewRowsUnlisted as exc:
+    reviews, reviews_unread = exc.readable, True
+  _job_repo(owner).delete_job_report_review(job_id, [_job_repo(owner).report_review_key(row.job_id, row.pass_nr) for row in reviews])
+  if reviews_unread:  # the job record stays, so the purge is retried and the other rows go with it
+    owner.P(f"Purge incomplete: review rows of {job_id} could not be read. CStore kept.", color='r')
+    return {
+      "status": "partial",
+      "job_id": job_id,
+      "cids_deleted": deleted,
+      "cids_failed": 1,
+      "cids_total": len(cids),
+      "error_code": "purge_artifact_delete_failed",
+      "detail": "Report review rows could not be read. Retry purge later.",
+    }
   rows_state = delete_job_signed_reports(owner, job_id, signed_cids, _record_erased)
   if rows_state != "gone":
     # Never success: the job record stays, so the purge is retried and the rows go with it.
@@ -592,7 +713,15 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
     if rows_state == "unobservable":
       partial["tombstone_peer_unconfirmed"] = True
     return partial
-  if _delete_job_record(owner, job_id) is not True:
+  # A record written since it was read (the launcher's archive), or one that cannot be read now, can name files this
+  # purge never saw: keep it.
+  current = _job_repo(owner).get_job(job_id)
+  if current is None:
+    changed = bool(_failed_reads(owner, owner.cfg_instance_id, [job_id]))
+  else:
+    changed = isinstance(current, dict) and any(
+      (current.get(key) or 0) != (raw.get(key) or 0) for key in ("job_revision", "job_cid"))
+  if changed or _delete_job_record(owner, job_id) is not True:
     # The job survives its tombstoned signed rows: `erased` stays, so the retry counts them released.
     owner.P(f"Purge incomplete: job record of {job_id} not confirmed deleted. Progress kept.", color='r')
     return {
@@ -605,6 +734,7 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
       "detail": "The job record could not be deleted. Retry purge later.",
     }
   owner.chainstore_hset(hkey=progress_hkey, key=job_id, value=None)
+  _delete_checkpoints(owner, job_id)
 
   owner.P(f"Purged job {job_id}: {deleted}/{len(cids)} CIDs deleted.")
   owner._log_audit_event("job_purged", {"job_id": job_id, "cids_deleted": deleted, "cids_total": len(cids)})
@@ -705,6 +835,10 @@ def _force_purge_job(owner, job_id, raw_payload, errors):
   except AnchorsOwed:
     errors.append({"job_id": job_id, "scope": owner.cfg_instance_id, "error": "purge_item_failed",
                    "detail": "attestation_failed"})
+    return 0, 1
+  except ReviewRowsUnlisted:
+    errors.append({"job_id": job_id, "scope": owner.cfg_instance_id, "error": "purge_item_failed",
+                   "detail": "purge_artifact_delete_failed"})
     return 0, 1
 
 
@@ -976,9 +1110,11 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
     use_direct_purge = is_terminal_job_status(raw_status)
     try:
       if use_direct_purge:
-        result = purge_job(owner, job_id)
-      else:
-        result = stop_and_delete_job(owner, job_id)
+        result = purge_job(owner, job_id, known_job=raw_payload)
+      elif (record := _job_repo(owner).get_job(job_id)) is None:  # it was listed: the read failed, or it just went
+        result = {"error_code": "job_running", "detail": "The job record could not be read; the job was not purged."}
+      else:  # handed on: a second read could fail and answer "nothing to delete"
+        result = stop_and_delete_job(owner, job_id, checked_job=record)
     except Exception as exc:
       if raw_status in JOB_STATUS_TRANSITIONS and not use_direct_purge:
         result = {"error_code": "job_running", "detail": type(exc).__name__}  # maybe not stopped: refused below
@@ -1412,24 +1548,22 @@ def _stop_monitoring_locked(owner, job_id: str, stop_type: str = "SOFT", *, chec
         owner.P(f"Stopping model-test job {job_id} on local worker {selected_worker}.")
         local_model_worker.stop()
       set_job_status(job_specs, JOB_STATUS_SCHEDULED_FOR_STOP)
-      owner._emit_timeline_event(job_specs, "cancel_requested", "Model test cancellation requested", actor_type="user")
+      owner._emit_timeline_event(job_specs, "cancel_requested", "Model test cancellation requested", actor_type=(stop_info or ("operator", "user"))[1])
     else:
+      # RM-362: the threads stay in `scan_jobs`, so this node is confirmed by `_close_job` as every other node is.
       local_workers = owner.scan_jobs.get(job_id)
-      if local_workers:
-        for local_worker_id, job in local_workers.items():
-          owner.P(f"Stopping job {job_id} on local worker {local_worker_id}.")
-          job.stop()
-        owner.scan_jobs.pop(job_id, None)
-      _delete_checkpoints(owner, job_id)
+      for local_worker_id, job in (local_workers or {}).items():
+        owner.P(f"Stopping job {job_id} on local worker {local_worker_id}.")
+        cut_short(job, (stop_info or ("operator",))[0])
+      _name_stored_report(owner, job_id, job_specs)
 
       worker_entry = (job_specs.get("workers") or {}).get(owner.ee_addr)
-      if worker_entry is not None:  # this node scans the job: `overdue_nodes` reads the other entries
+      if worker_entry is not None and not local_workers:  # no thread of this job here: nothing left to wait for
         worker_entry["finished"] = True
-        worker_entry["canceled"] = True
 
       job_specs["stop_info"] = build_stop_info(owner, job_specs, *(stop_info or ("operator", "user")))
       set_job_status(job_specs, JOB_STATUS_STOPPED)
-      owner._emit_timeline_event(job_specs, "stopped", "Job stopped", actor_type="system" if system_meta else "user",
+      owner._emit_timeline_event(job_specs, "stopped", "Stop requested", actor_type="system" if system_meta else "user",
                                  meta=system_meta)
     owner.P(f"Hard stop for job {job_id} after {passes_completed} passes")
   else:
@@ -1440,6 +1574,8 @@ def _stop_monitoring_locked(owner, job_id: str, stop_type: str = "SOFT", *, chec
   record_stopped(owner, job_specs, stop_type=stop_type, pass_nr=passes_completed)  # RM-341: intent only, the tick anchors it
   if not _store_stop(owner, job_id, job_specs, "stop_monitoring", announce=stop_type == "HARD"):
     return _stop_not_stored()
+  if stop_type == "HARD":  # after the stop is stored: until then the marker may be all that names a report
+    _delete_checkpoints(owner, job_id)
   if ledger is not None:
     # DELIVERED, not PERSISTED: by this point a HARD stop has already cancelled the workers and
     # emitted redmesh.job.stopped to the SOC. Reporting a merely persisted effect would invite a

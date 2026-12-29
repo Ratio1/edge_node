@@ -28,7 +28,7 @@ class _SetupCase(_EngagementDraftCase):
     """RM-127: the plan (`OWN_NODE` by default) is set and the contract generated from it first."""
     draft_id = self.create(compliance_types=compliance_types)["draft_id"]
     ok(self, self.update(draft_id, {"display_name": display_name, "domain_id": domain_id, "legal": dict(LEGAL),
-                                    "items": {"contract": {"effective_from": "2026-11-01"}},
+                                    "items": {"contract": {"effective_from": "2026-10-01"}},
                                     "nodes": OWN_NODE if nodes is None else nodes}))
     ok(self, self.generate(draft_id, snapshot=snapshot_of(self.stored(draft_id)["nodes"])))
     ok(self, self.upload(draft_id))
@@ -71,11 +71,18 @@ class TestActivationWithoutAdmin(_SetupCase):
   def test_activation_needs_the_contract_start_date_but_not_an_end_date(self):
     """Decision 24: the term is printed in the pack; no end date means an indefinite term."""
     draft_id = self.ready_without_admin()
-    ok(self, self.update(draft_id, {"items": {"contract": {"effective_from": None, "effective_until": None}}}))
+
+    def signed_with_start(effective_from):
+      # The signed copy locks the dates: dropped first, then the pack is made and signed again.
+      ok(self, self.update(draft_id, {"items": {"contract": {"state": "missing"}}}))
+      ok(self, self.update(draft_id, {"items": {"contract": {"effective_from": effective_from, "effective_until": None}}}))
+      ok(self, self.generate(draft_id, snapshot=snapshot_of(self.stored(draft_id)["nodes"])))
+      ok(self, self.upload(draft_id))
+    signed_with_start(None)
     result = self.activate(draft_id, str(uuid4()))
     refused(self, result, 409, "draft_incomplete")
     self.assertEqual(result["missing"], ["field:contract.effective_from"])
-    ok(self, self.update(draft_id, {"items": {"contract": {"effective_from": "2026-11-01"}}}))
+    signed_with_start("2026-10-01")
     self.assertEqual(ok(self, self.activate(draft_id, str(uuid4())))["state"], "pending")
 
   def test_a_draft_created_without_compliance_types_cannot_activate_until_one_is_set(self):

@@ -5,6 +5,7 @@ from extensions.business.cybersec.red_mesh.attestation_v2 import codes
 from extensions.business.cybersec.red_mesh.attestation_v2.body import _utc, build_body, canonical_bytes, event_salt, hash_body
 from extensions.business.cybersec.red_mesh.attestation_v2 import scan_events
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
+from extensions.business.cybersec.red_mesh.services import report_upload
 
 from .read_endpoint_fixtures import as_role, read_endpoint_fixture
 
@@ -39,11 +40,94 @@ def _call(fixture, *, job_id="job-1", tenant_id=None):
                                         tenant_id=tenant_id or fixture.tenant_id)
 
 
+def _seed_report(fixture, key, sha, *, stored=None, status="anchored", tx_hash="0xrep", tenant_id=None, **overrides):
+  """One signed report anchor as the upload writes it (the report id is key and subject, the hash is the file's), and the
+  stored revision it names, holding `stored` (default: the same file)."""
+  tenant_id = tenant_id or fixture.tenant_id
+  JobStateRepository(fixture.owner).put_attest(tenant_id, key, {
+    "hash": sha, "content_sha256": sha, "cid": "c", "tx_hash": tx_hash, "status": status, "tenant_id": tenant_id,
+    "event_key": key, "subject_id": key, "category": codes.CATEGORY["signed_report"],
+    "event_type": codes.EVENT_TYPE["uploaded"], "item_type": codes.ITEM_TYPE["assessment_report"],
+    "created_at": int(_utc("2026-12-22T10:00:00Z").timestamp()), "display": {"pass": 9, "revision": 9}, **overrides})
+  fixture.owner.chainstore_hset(hkey=report_upload._hkeys(fixture.owner)[1], key=key,
+                                value={"tenant_id": tenant_id, "sha256": stored or sha})
+
+
+def test_signed_report_revisions_follow_the_scan_anchors_by_pass_then_revision():
+  with read_endpoint_fixture() as fixture:
+    _seed_report(fixture, "job-1:1:10", "a" * 64, status="queued", tx_hash=None)
+    _seed_report(fixture, "job-1:2:1", "b" * 64)
+    _seed_report(fixture, "job-1:1:2", "c" * 64)
+    _seed(fixture, "job-1", "scan:job-1:completed:2", "completed", {"job_id": "job-1", "pass": 2, "report_cid": "QmR2", "report_sha256": "d" * 64})
+    completed, *reports = _call(fixture)["scanAnchors"]
+    assert completed["eventType"] == "completed"
+    assert [(r["pass"], r["revision"]) for r in reports] == [(1, 2), (1, 10), (2, 1)]
+    assert reports[0] == {"eventType": "signed_report", "eventKey": "job-1:1:2", "status": "anchored", "hash": "c" * 64,
+                          "txHash": "0xrep", "createdAt": "2026-12-22T10:00:00Z", "pass": 1, "revision": 2,
+                          "fileSha256": "c" * 64}
+    assert reports[1]["status"] == "queued" and "txHash" not in reports[1]
+
+
+def test_signed_report_of_another_file_than_the_stored_revision_is_a_mismatch():
+  with read_endpoint_fixture() as fixture:
+    _seed_report(fixture, "job-1:1:1", "a" * 64, stored="b" * 64)
+    [report] = _call(fixture)["scanAnchors"]
+    assert report["status"] == "mismatch" and "txHash" not in report
+    assert report["fileSha256"] == "a" * 64
+
+
+def test_an_unreadable_stored_revision_list_answers_unavailable():
+  with read_endpoint_fixture() as fixture:
+    _seed_report(fixture, "job-1:1:1", "a" * 64)
+    hgetall, revisions = fixture.owner.chainstore_hgetall, report_upload._hkeys(fixture.owner)[1]
+
+    def failing(hkey):
+      if hkey == revisions:
+        raise TimeoutError("unreachable")
+      return hgetall(hkey=hkey)
+
+    fixture.owner.chainstore_hgetall = failing
+    result = _call(fixture)
+    assert (result["error"], result["status_code"]) == ("unavailable", 503)
+
+
+def test_a_signed_report_whose_stored_revision_is_not_read_carries_no_file_hash_or_tx():
+  with read_endpoint_fixture() as fixture:
+    _seed_report(fixture, "job-1:1:1", "a" * 64)  # tombstoned, or the getter failed: listed with None
+    _seed_report(fixture, "job-1:1:2", "b" * 64)  # not replicated here yet: not listed
+    _seed_report(fixture, "job-1:1:3", "c" * 64)
+    hkey = report_upload._hkeys(fixture.owner)[1]
+    hgetall = fixture.owner.chainstore_hgetall
+
+    def partial(**kwargs):
+      rows = hgetall(**kwargs)
+      if kwargs["hkey"] == hkey:
+        rows = {**rows, "job-1:1:1": None}
+        del rows["job-1:1:2"]
+      return rows
+
+    fixture.owner.chainstore_hgetall = partial
+    unread, unlisted, read = _call(fixture)["scanAnchors"]
+    for report in (unread, unlisted):
+      assert report["status"] == "anchored" and "txHash" not in report and "fileSha256" not in report
+    assert (read["txHash"], read["fileSha256"]) == ("0xrep", "c" * 64)
+
+
+def test_only_the_jobs_own_signed_report_upload_rows_are_listed():
+  with read_endpoint_fixture() as fixture:
+    sha = "a" * 64
+    for key in ("job-10:1:1", "xjob-1:1:1", "job-1:1", "job-1:1:1:1", "job-1:x:1", "job-1:0:1", "job-1:1:0"):  # other jobs and other key shapes
+      _seed_report(fixture, key, sha)
+    _seed_report(fixture, "job-1:2:1", sha, subject_id="job-1")
+    _seed_report(fixture, "job-1:3:1", sha, category=codes.CATEGORY["agreement"])
+    _seed_report(fixture, "job-1:4:1", sha, event_type=codes.EVENT_TYPE["launched"])
+    _seed_report(fixture, "job-1:5:1", sha, tenant_id="foreign")
+    assert _call(fixture)["scanAnchors"] == []
+
+
 def test_own_tenant_job_lists_its_scan_anchors_in_order_with_body_fields():
   with read_endpoint_fixture() as fixture:
     # stored out of order on purpose; another job of the same tenant must not leak in
-    verdict = _seed(fixture, "job-1", "scan:job-1:verdict:2:2", "verdict", {"job_id": "job-1", "pass": 2, "verdict": "rejected", "revision": 2})
-    verdict10 = _seed(fixture, "job-1", "scan:job-1:verdict:2:10", "verdict", {"job_id": "job-1", "pass": 2, "verdict": "approved", "revision": 10})
     completed2 = _seed(fixture, "job-1", "scan:job-1:completed:2", "completed", {"job_id": "job-1", "pass": 2, "report_cid": "QmR2", "report_sha256": "b" * 64}, status="sent", tx_hash="0xtx")
     stopped = _seed(fixture, "job-1", "scan:job-1:stopped:SOFT:1", "stopped", {"job_id": "job-1", "pass": 1, "stop_type": "SOFT"})
     completed1 = _seed(fixture, "job-1", "scan:job-1:completed:1", "completed", {"job_id": "job-1", "pass": 1, "report_cid": "QmR1", "report_sha256": "a" * 64})
@@ -60,10 +144,10 @@ def test_own_tenant_job_lists_its_scan_anchors_in_order_with_body_fields():
     assert result["job_id"] == "job-1"
     anchors = result["scanAnchors"]
     assert [(a["eventType"], a.get("pass"), a.get("revision")) for a in anchors] == [
-      ("launched", None, None), ("stopped", 1, None), ("completed", 1, None), ("completed", 2, None), ("verdict", 2, 2), ("verdict", 2, 10)]
+      ("launched", None, None), ("stopped", 1, None), ("completed", 1, None), ("completed", 2, None)]
     by_hash = {a["hash"]: a for a in anchors}
     assert foreign_subject not in by_hash and foreign_prefix not in by_hash
-    assert set(by_hash) == {launched, stopped, completed1, completed2, verdict, verdict10}
+    assert set(by_hash) == {launched, stopped, completed1, completed2}
     assert by_hash[launched]["status"] == "queued" and "txHash" not in by_hash[launched]
     assert by_hash[launched]["eventKey"] == "scan:job-1:launched"
     assert by_hash[launched]["createdAt"] == "2026-12-20T10:00:00Z"
@@ -72,7 +156,6 @@ def test_own_tenant_job_lists_its_scan_anchors_in_order_with_body_fields():
     assert by_hash[completed2]["reportCid"] == "QmR2"  # Navigator's raw-download link
     assert "reportCid" not in by_hash[completed1] and by_hash[completed1]["reportSha256"] == "a" * 64
     assert result["execution_binding"] == fixture.job["execution_binding"]
-    assert by_hash[verdict]["verdict"] == "rejected" and by_hash[verdict]["revision"] == 2
 
 
 def test_job_without_anchors_has_an_empty_list():
@@ -168,6 +251,7 @@ def test_a_stopped_row_not_in_the_recorded_shape_is_not_listed(stop_type):
 def test_a_deployment_without_an_attestation_key_answers_anchor_status_disabled_and_lists_none():
   with read_endpoint_fixture() as fixture:
     _seed(fixture, "job-1", "scan:job-1:launched", "launched", {"job_id": "job-1"})  # anchored before the key was removed
+    _seed_report(fixture, "job-1:1:1", "a" * 64)
     fixture.owner.cfg_attestation = {"PRIVATE_KEY": ""}
     result = _call(fixture)
     assert (result["anchorStatus"], result["scanAnchors"]) == ("disabled", [])

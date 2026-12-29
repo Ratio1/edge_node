@@ -13,8 +13,11 @@ import unittest
 from copy import deepcopy
 from unittest.mock import MagicMock, patch
 
-from extensions.business.cybersec.red_mesh.graybox.worker import GrayboxLocalWorker
+from extensions.business.cybersec.red_mesh.graybox.worker import (
+  GrayboxLocalWorker, _concatenate, _sum_per_key,
+)
 from extensions.business.cybersec.red_mesh.worker import PentestLocalWorker
+from extensions.business.cybersec.red_mesh.worker.transport_guard import TransportPolicy
 
 from .test_finalization_aggregation import _Host
 
@@ -192,6 +195,7 @@ class TestThreadMerge(unittest.TestCase):
 
 def _graybox_status(idx):
   return {
+    "transport_rate_cap": {"per_target": 10, "node_share": (10, 4, 5)[idx]},  # the strictest share applied
     "graybox_results": {f"/p{idx}": {"_graybox_t": {"findings": [_finding(f"gb-{idx}")]}}},
     "service_info": {f"80{idx}": {"_svc": {"findings": [_finding(f"gsvc-{idx}")]}}},
     "web_tests_info": {f"80{idx}": {"_web": {"findings": [_finding(f"gweb-{idx}")]}}},
@@ -210,6 +214,10 @@ def _graybox_status(idx):
     "transport_refused_reasons": ["deny_list"] if idx == 0 else ["out_of_scope"],
     "detected_apps": [{"worker": f"RM-{idx}", "product": "custom", "version": None,
                        "framework": None, "evidence": {"markers": []}}],
+    "scenario_stats": {"total": 3 + idx, "vulnerable": idx, "error": 1},
+    "rollback_journal": [{"record_id": "same", "status": "pending"}, {"record_id": f"r{idx}"}],
+    "canceled": idx == 2,
+    "done": idx != 1,
   }
 
 
@@ -225,6 +233,12 @@ def _network_status(idx):
   s.update(aborted=idx == 1, abort_reason="" if idx == 0 else f"reason-{idx}", abort_phase="" if idx == 0 else "admission",
            abort_reason_class="" if idx == 0 else f"class-{idx}")
   s.update(transport_refused=idx + 1, transport_refused_reasons=["deny_list"] if idx == 0 else ["out_of_scope"])  # RM-164
+  s["exceptions"] = [] if idx == 0 else [20 + idx, 99]
+  s["web_tested"] = idx == 1
+  s["canceled"] = idx == 2
+  s["done"] = idx != 1
+  s["resume_events"] = [{"resumed_at": 1.5 + idx}]
+  s["transport_rate_cap"] = {"per_target": 10, "node_share": (10, 4, 5)[idx]}
   return s
 
 
@@ -252,6 +266,18 @@ class TestFieldMapContract(unittest.TestCase):
       self.assertEqual(out, sum(values))
     elif func is any:
       self.assertEqual(out, any(values))
+    elif func is all:
+      self.assertEqual(out, all(values))
+    elif func is _sum_per_key:
+      for key in {k for v in values for k in v}:
+        self.assertEqual(out[key], sum(v.get(key, 0) for v in values), f"{name}.{key}")
+    elif name == "transport_rate_cap":
+      self.assertEqual(out, {"per_target": 10, "node_share": 4})
+    elif func is _concatenate:
+      self.assertEqual(len(out), sum(len(v) for v in values), f"{name}: entries were dropped")
+      for value in values:
+        for item in value:
+          self.assertIn(item, out, name)
     elif func is list:
       for value in values:
         for item in value:
@@ -290,6 +316,29 @@ class TestFieldMapContract(unittest.TestCase):
         for reverse in (False, True):
           with self.subTest(worker=label, roundtrip=roundtrip, reverse=reverse):
             self._run(worker_cls, make, roundtrip=roundtrip, reverse=reverse)
+
+
+class TestEveryStatusKeyHasARule(unittest.TestCase):
+  """RM-215: a `get_status()` key must have a merge rule or be declared first-wins."""
+
+  def test_every_status_key_has_a_rule_or_is_declared_first_wins(self):
+    from .test_base_worker import _make_pentest_worker
+    from .test_worker import _make_worker
+
+    pentest = _make_pentest_worker()
+    pentest.state.update(  # keys only emitted when non-empty
+      response_evidence={"x": 1}, catch_all_withheld={"x": 1},
+      cves_not_applicable={"x": 1}, resume_events=[{"resumed_at": 1.0}], engagement_halt="operator",
+    )
+    graybox = _make_worker()
+    graybox.state["engagement_halt"] = "operator"
+    for cls, worker in ((PentestLocalWorker, pentest), (GrayboxLocalWorker, graybox)):
+      worker.transport_policy = TransportPolicy("127.0.0.1", rate={"per_target": 10, "node_share": 5})
+      registry = set(cls.get_worker_specific_result_fields())
+      first_wins = set(cls.FIRST_WINS_RESULT_FIELDS)
+      self.assertFalse(registry & first_wins, f"{cls.__name__}: field in both sets")
+      keys = set(worker.get_status())
+      self.assertEqual(keys - registry - first_wins, set(), f"{cls.__name__}: status key without a merge rule")
 
 
 class TestWorkerCloseOnMergeFailure(unittest.TestCase):
