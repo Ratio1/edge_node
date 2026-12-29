@@ -58,10 +58,10 @@ class DeeployUpdateRequestPreparationTests(unittest.TestCase):
     plugin, _ = self._make_process_update_plugin([])
     nodes = ["worker-b", "worker-a"]  # The signed order differs from what discovery returns.
     app_id = "cockroachdb_422ce92"
-    pointer = {"pipeline_cid": "signed-cid"}
+    pointer = {"pipeline_cid": "signed-cid", "operation_id": "prior", "revision": 2}
     pipeline = {"NAME": app_id, "OWNER": "0xOwner",
                 "DEEPLOY_SPECS": {"job_id": 11, "current_target_nodes": nodes}}
-    prior = dict(operation_id="prior", target_revision=2, kind="update", phase="completed", outcome="succeeded",
+    prior = dict(operation_id="prior", job_id=11, target_revision=2, kind="update", phase="completed", outcome="succeeded",
                  mutation=STATELESS_REPLACEMENT, owner="0xOwner", nodes=nodes, handoff_previous_nodes=["former"])
     plugin._operation_records = lambda **kwargs: {"prior": prior}
     plugin.chainstore_hget = lambda *args: pointer

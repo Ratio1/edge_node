@@ -305,3 +305,26 @@ barrier expires, the existing revision, membership and credentials are
 restored. On a deploy failure all attempted starts must stop before restore.
 Use the original request ID on an uncertain response and poll the returned
 operation. A legacy coordinator cannot advance the versioned capacity gate.
+
+### Recovery for overlapping independent edits
+
+An independent move persists its worker START intents before sending the
+commands. After its new workers confirm shutdown, it can restore the exact
+signed predecessor while an expired contender has a recorded empty START
+intent. An authenticated worker report can override an older empty intent.
+When two moves reach restoration, the one that has already dispatched keeps
+priority. Before either sends, the earlier restore deadline and operation ID
+select the coordinator. A completed restore stays in the signed publication
+history for later edits and deletion.
+
+The checks use locally available signed replicas. Legacy operations without
+durable START intent, conflicting publications and unconfirmed workers can
+still require additional evidence before the job changes placement.
+
+For a guarded publication, the coordinator retries its exact saved pointer
+after a transport failure or lost acknowledgement. If dAuth explicitly
+confirms it could not read the intended copy before writing custody, the
+coordinator may upload the same immutable plan again while the predecessor
+is current. Re-uploads are limited to one per minute per operation across
+restarts. An already published pointer and a partial custody write keep
+their original CID.

@@ -6,9 +6,11 @@ import uuid
 from .deeploy_const import DEEPLOY_KEYS
 from .deeploy_mixin import COCKROACHDB_CERT_ENV_KEYS, COCKROACHDB_BOOTSTRAP_CERT_ENV_KEYS
 from .deeploy_job_mixin import DEEPLOY_JOBS_CSTORE_HKEY
-from .deployment_operations import (BLOCKED_OPERATION_ENDED, STATELESS_MUTATIONS, STOP_GRACE_SECONDS,
+from .deployment_operations import (BLOCKED_OPERATION_ENDED, FORCE_EDIT_MODE, STATELESS_MUTATIONS, STOP_GRACE_SECONDS,
                                     DeploymentConflictError, DeploymentCustodyError, failed_deploy_stopped,
-                                    handoff_retirement, outstanding_handoffs, report_confirms_retirement, request_digest, required_instances)
+                                    canonical_delete_covers_retirement, failed_force_delete_writer,
+                                    handoff_retirement, matches_force_predecessor_retirement, outstanding_handoffs,
+                                    report_confirms_retirement, request_digest, required_instances)
 from .relink_placement import relink_configs
 # Delete plans hold the same oracle-only configuration as update plans.
 from . import r1fs_documents
@@ -364,19 +366,39 @@ class _DeploymentMutationsMixin:
     outstanding = outstanding_handoffs(history)
     writers = {row["coordinator"] for rows in outstanding.values() for row in rows}
     canonical_record = self.chainstore_hget(DEEPLOY_JOBS_CSTORE_HKEY, str(request["job_id"]))
-    if adopted:
-      # Use the placement writer for the confirmed replacement and its exact inherited retirement.
+    failed_force_writer = None
+    # A recorded late STOP removes its source from outstanding, but Delete still needs that exact prior identity.
+    earlier_retirements = {
+      node: [prior for prior in history if node in prior.get("late_handoff_stops", ()) and any(
+        force.get("replacement_mode") == FORCE_EDIT_MODE and force.get("blocked_phase") == "stopping_failed_rollout"
+        and node in force.get("handoff_previous_nodes", ()) and prior["coordinator"] != force["coordinator"]
+        and matches_force_predecessor_retirement(prior, force) for force in rows
+      )] for node, rows in outstanding.items()
+    }
+    if any(earlier_retirements.values()):
+      extended = {node: rows + earlier_retirements[node] for node, rows in outstanding.items()}
+      failed_force_writer = failed_force_delete_writer(self, extended, canonical_record, inherited=adopted)
+      if failed_force_writer:
+        outstanding, writers = extended, {failed_force_writer}  # Keep the signed binding so the actual worker receipt can be verified.
+    if adopted and not failed_force_writer:
       writer = self._published_placement_writer(request["job_id"], canonical_record)
-      if not writer or any(row["coordinator"] != writer and row["operation_id"] not in adopted
-                           for rows in outstanding.values() for row in rows):
+      if not writer:
         raise DeploymentConflictError("The previous handoff writers must reconcile this job before deletion.")
-      writers = {writer}
+      if any(row["coordinator"] != writer and row["operation_id"] not in adopted for rows in outstanding.values() for row in rows):
+        # A foreign failed Force writer can send its own STOP and retire the separately verified lineage.
+        failed_force_writer = failed_force_delete_writer(self, outstanding, canonical_record, inherited=adopted)
+        if not failed_force_writer:
+          raise DeploymentConflictError("The previous handoff writers must reconcile this job before deletion.")
+      writers = {failed_force_writer or writer}
     elif not writers:
       writer = self._published_placement_writer(request["job_id"], canonical_record)
       if writer:
         writers.add(writer)  # A settings publication on another ingress preserves this route.
     if len(writers) > 1:
-      raise DeploymentConflictError("The previous handoff writers must reconcile this job before deletion.")
+      failed_force_writer = failed_force_delete_writer(self, outstanding, canonical_record)
+      if not failed_force_writer:
+        raise DeploymentConflictError("The previous handoff writers must reconcile this job before deletion.")
+      writers = {failed_force_writer}  # Only this coordinator can abort the new worker's exact abandoned attempt.
     writer = next(iter(writers), self.bc.address)
     if writer != self.bc.address:
       if relayed or not self._is_repair_relay_oracle(writer):
@@ -433,6 +455,8 @@ class _DeploymentMutationsMixin:
     )
     if sources:
       operation.update(handoff_retirements=retirements, handoff_sources=sources)
+    if failed_force_writer:
+      operation["failed_force_delete"] = True  # dAuth independently verifies the two signed scopes before any command.
     if adopted:
       operation["stateless_fallback_delete"] = True  # Require dAuth support before dispatching an inherited retirement.
     if missing_predecessor:
@@ -491,15 +515,17 @@ class _DeploymentMutationsMixin:
         history[original["operation_id"]] = original  # The shared history reader preserves the original signing bytes.
     return list(history.values()), adopted, missing
 
-  def _stop_handoff_attempts(self, deletion, plan, *, foreign_pending=None):
+  def _stop_handoff_attempts(self, deletion, plan, *, parallel_retirements=None, confirmed_retirements=None):
     """Abort individually tracked attempts on behalf of an explicitly authorized whole-job delete.
 
     Parameters
     ----------
     deletion, plan : dict
       Signed delete and its immutable per-worker source bindings.
-    foreign_pending : set, optional
-      Receives workers whose inherited STOP runs alongside their canonical retirement.
+    parallel_retirements : set, optional
+      Receives workers whose exact historical STOP runs alongside their canonical retirement.
+    confirmed_retirements : set, optional
+      Receives canonical workers with a complete signed retirement of the exact prior deployment.
 
     Returns
     -------
@@ -513,7 +539,8 @@ class _DeploymentMutationsMixin:
     sources = plan.get("handoff_sources") or {}
     if not sources:
       return set()
-    rows = self._operation_records(job_id=deletion["job_id"], own_only=True)
+    failed_force = deletion.get("failed_force_delete") is True
+    rows = self._operation_records(job_id=deletion["job_id"], own_only=not failed_force)
     adopted = {}
     if deletion.get("stateless_fallback_delete") is True:
       current = self.chainstore_hget(DEEPLOY_JOBS_CSTORE_HKEY, str(deletion["job_id"]))
@@ -546,12 +573,24 @@ class _DeploymentMutationsMixin:
           elif (deletion.get("handoff_retirements", {}).get(node) != binding
                 and not self._stop_offline_handoff_attempt(deletion, node, retirement, binding)):
             pending.add(node)
-            if foreign_pending is not None:
-              foreign_pending.add(node)
+            if parallel_retirements is not None:
+              parallel_retirements.add(node)
           continue
-        if not source or source.get("phase") != "completed" or source.get("coordinator") != deletion["coordinator"]:
+        if not source or source.get("phase") != "completed":
           pending.add(node)  # A lagging replica cannot skip a recorded source.
           continue
+        if source.get("coordinator") != deletion["coordinator"]:
+          if not failed_force or not canonical_delete_covers_retirement(deletion, plan, node, source, binding):
+            pending.add(node)
+          elif (confirmed_retirements is not None and binding["expected_operation_id"]
+                and node not in source.get("handoff_retirements", {})):
+            receipt = self._node_operation_reports(source, "retire").get(node, {})
+            # The signed source binds the prior operation. Core checks that identity before accepting its retire command.
+            if (type(receipt.get("job_id")) is int and receipt["job_id"] == deletion["job_id"]
+                and receipt.get("revision") == binding["revision"]
+                and report_confirms_retirement(receipt, source["previous_instances"][node])):
+              confirmed_retirements.add(node)  # A late worker receipt may prove the same deployment already stopped.
+          continue  # Otherwise the fresh canonical retirement must still supply proof for this exact predecessor.
         if binding.get("published_previous") or source["blocked_phase"] == "retiring_previous":
           continue  # The worker is untracked. Its job/revision-preconditioned fresh retirement follows below.
         attempt = "deploy" if source["blocked_phase"] == "stopping_failed_rollout" else "restore"
@@ -567,6 +606,8 @@ class _DeploymentMutationsMixin:
         if stopped:
           continue  # A pre-existing signed STOP or a late report also satisfies this exact source/worker.
         pending.add(node)
+        if parallel_retirements is not None and failed_force and attempt == "deploy":
+          parallel_retirements.add(node)  # The canonical occupant may need to stop before the failed attempt can reply.
         if self.time() < deletion["deadline"] + DELETE_STOP_GRACE_SECONDS:
           if attempt == "deploy" and source.get("mutation") in STATELESS_MUTATIONS:
             self._query_stateless_abort(source, [node])  # Give a historical fence a chance to publish its own evidence.
@@ -658,15 +699,24 @@ class _DeploymentMutationsMixin:
       started = self.time()
       operation.update(retirement_started_at=started, deadline=started + self.cfg_deployment_readiness_timeout)
       self._save_operation(operation)
-    foreign_pending = set()
-    pending = self._stop_handoff_attempts(operation, plan, foreign_pending=foreign_pending)
+    parallel_retirements, confirmed_retirements = set(), set()
+    pending = self._stop_handoff_attempts(operation, plan, parallel_retirements=parallel_retirements,
+                                          confirmed_retirements=confirmed_retirements)
     reports = self._node_operation_reports(operation, "retire")
-    for node in operation.get("handoff_retirements", {}):
+    needs_retirement = set(plan["previous_configs"]) - confirmed_retirements
+    exact_nodes = operation.get("handoff_retirements", {})
+    if operation.get("failed_force_delete") is True:
+      # Each noncanonical target is covered by its own authenticated, attempt-scoped STOP.
+      needs_retirement.difference_update(node for node, binding in exact_nodes.items()
+                                         if binding["source_operation_id"] == binding["expected_operation_id"])
+      exact_nodes = operation.get("handoff_sources", {})
+    for node in exact_nodes:
       report = reports.get(node) or {}
       if report.get("status") == "stopped" and report.get("instances") != [] and not report_confirms_retirement(report, operation["previous_instances"][node]):
         reports.pop(node)  # Partial instance evidence cannot stop an abandoned revision.
     # Only planned workers with verified stop receipts can clear the deletion barrier.
-    missing = [node for node in plan["previous_configs"] if node in pending or reports.get(node, {}).get("status") != "stopped"]
+    missing = [node for node in plan["previous_configs"] if node in pending or (
+      node in needs_retirement and reports.get(node, {}).get("status") != "stopped")]
     if missing:
       # Stop dispatch permanently once the additional hour has elapsed and receipts are still missing.
       if self.time() >= operation["deadline"] + DELETE_STOP_GRACE_SECONDS:
@@ -678,7 +728,7 @@ class _DeploymentMutationsMixin:
                          message="Deletion is waiting for confirmed shutdown on every node.", retryable=True))
         self._save_operation(operation)
       # On a shared address, the normal retirement may need to remove the current occupant before the older one can be checked.
-      eligible = (set(plan["previous_configs"]) - pending) | (foreign_pending - set(operation.get("handoff_retirements", {})))
+      eligible = needs_retirement - (pending - parallel_retirements)
       self._send_operation_commands(operation, {node: cfg for node, cfg in plan["previous_configs"].items() if node in eligible},
                                     "retire", "retire", reports)
       return
