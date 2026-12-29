@@ -38,6 +38,8 @@ from io import BytesIO
 NOT_PDF = "document_type_not_pdf"
 NOT_SIGNED = "document_not_signed"
 INVALID = "document_signature_invalid"
+# RM-404: a second signature on a file whose first one certified it against any change.
+CERTIFIED_NO_CHANGES = "document_certified_no_changes"
 UNAVAILABLE = "signature_check_unavailable"
 
 MAX_PDF_BYTES = 20 * 1024 * 1024
@@ -281,6 +283,7 @@ def _check(raw):
     from pyhanko.sign.validation import validate_pdf_signature, validate_pdf_timestamp
     from pyhanko.sign.validation.status import SignatureCoverageLevel
     from pyhanko.sign.diff_analysis import ModificationLevel
+    from pyhanko.sign.fields import MDPPerm
     from pyhanko_certvalidator import ValidationContext
     from cryptography import x509
   except Exception as exc:  # noqa: BLE001 - any import failure fails closed
@@ -338,6 +341,8 @@ def _check(raw):
       if status.coverage is None or status.coverage < needed:
         raise _refused("signature_coverage")
       if status.docmdp_ok is not True:
+        if sig.docmdp_level == MDPPerm.NO_CHANGES and _signed_end(sig) < end:
+          raise _refused("certified_no_changes", CERTIFIED_NO_CHANGES)
         raise _refused("modification_check")
       if _weak_digest(sig, status):
         raise _refused("weak_digest")
@@ -373,7 +378,8 @@ def _verified(raw):
 
   Raises `SignatureRefused`: 400 `document_not_signed` (no signature), 400 `document_signature_invalid`
   (any rule of the module docstring broken, a PDF that needs a password or a certificate, a malformed one) or 503 `signature_check_unavailable`
-  (pyHanko cannot be imported, the time or memory limit, the child gave no verdict). Never returns on doubt.
+  (pyHanko cannot be imported, the time or memory limit, the child gave no verdict). RM-404: 400
+  `document_certified_no_changes` (a later signature broke a certification that allows no change). Never returns on doubt.
   """
   from ..report_identify import run_child  # lazy: the child runs this file as a script, outside the package
   refused = None

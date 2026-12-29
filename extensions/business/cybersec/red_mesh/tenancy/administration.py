@@ -166,6 +166,15 @@ def _contract_term(tenant, contract_id):
   return {key: block[key] for key in ("effective_from", "effective_until")}
 
 
+def _contract_printed_terms(tenant, contract_id):
+  """RM-404: the `contract_terms` one contract of the tenant printed; None for a contract without them."""
+  if contract_id == tenant_contracts.FIRST_CONTRACT_ID:
+    generated = tenant.get("contract_generated")
+  else:
+    generated = (_contract_blocks(tenant).get(contract_id) or {}).get("contract_generated")
+  return (generated or {}).get("terms")
+
+
 def _contract_nodes(tenant):
   """RM-127: the nodes the tenant's contract printed; empty for a one-step tenant and for one activated
   from a pack generated before RM-127. RM-249: the nodes of the contract in force alone (an
@@ -222,7 +231,7 @@ def _suspension_log(row, event, by, at):
 class TenantAdministrationService:
   def __init__(self, accounts, store, configured_peers_reader=None, tenant_node_jobs_reader=None,
                node_directory_reader=None, super_tenant_permissions_reader=None,
-               integration_config_reader=None, compliance=None):
+               integration_config_reader=None, compliance=None, eth_address_reader=None):
     self.accounts = accounts
     self.store = store
     # RM-120: the compliance key space (framework maturity self-assessments), injected like the
@@ -240,6 +249,8 @@ class TenantAdministrationService:
     # configured peers. Injected like `configured_peers_reader`; it only decorates reads, so a
     # missing or failing reader names nothing and never fails a read.
     self.node_directory_reader = node_directory_reader
+    # RM-404: `address -> 0x...`, the ETH address the node address's public key derives (offline, no chain read).
+    self.eth_address_reader = eth_address_reader
     # RM-102: `(tenant_id, node_address) -> bool`, whether the tenant still has a running job on
     # the node. Injected like `configured_peers_reader`; a draining row is read at every point that
     # matters, never written by a background sweep.
@@ -838,6 +849,16 @@ class TenantAdministrationService:
       return {}
     return directory if isinstance(directory, dict) else {}
 
+  def _eth_address(self, address):
+    """RM-404: the node's ETH address, or None when it cannot be derived; one bad address never fails a read."""
+    if self.eth_address_reader is None:
+      return None
+    try:
+      found = self.eth_address_reader(address)
+    except Exception:
+      return None
+    return found if isinstance(found, str) and re.fullmatch("0x[0-9a-fA-F]{40}", found) else None
+
   def _reauth_eligible_nodes(self, tenant_id):
     """RM-102: reauthorization keeps a draining row eligible, with no job check -- a stale local
     job view must never be the reason a still-running job is cut off."""
@@ -1313,8 +1334,8 @@ class TenantAdministrationService:
         if node["state"] != "retired" and node["nodeAddress"] not in peers:
           held.setdefault(node["nodeAddress"], []).append({"tenantId": tenant["tenant_id"], "state": node["state"]})
     names = self._node_directory(held)
-    return {"nodes": [{"nodeAddress": peer, **named_entry(directory, peer), "readiness": node_readiness(
-      directory, peer, True)} for peer in peers],
+    return {"nodes": [{"nodeAddress": peer, "eth_address": self._eth_address(peer), **named_entry(directory, peer),
+                       "readiness": node_readiness(directory, peer, True)} for peer in peers],
             "notInDeployment": [{"nodeAddress": address, "alias": named_entry(names, address)["alias"],
                                  "tenants": sorted(held[address], key=lambda t: t["tenantId"])}
                                 for address in sorted(held)]}
@@ -2865,6 +2886,8 @@ class TenantAdministrationService:
     contract = previous["items"]["contract"]  # and its dates
     if contract["state"] == "signed" and drafts.term_of(row["items"]["contract"]) != drafts.term_of(contract):
       raise AdministrationDenied(409, "term_locked")
+    if contract["state"] == "signed" and row.get("contract_terms") != previous.get("contract_terms"):
+      raise AdministrationDenied(409, "terms_locked")
     row = {**row, "items": {**row["items"], "contract": drafts.keep_printed_term(row["items"]["contract"], contract)}}
     self._check_node_plan(account, previous, row)
     return {"draft": self._write_tenant_draft(row, account, previous), "dropped": dropped}
@@ -3194,6 +3217,12 @@ class TenantAdministrationService:
                     or signed and engagement_drafts.pack_contract(row) == contract_id)
                for row in self.store.list_engagement_drafts())
 
+  def _signed_pack_names(self, tenant_id, contract_id):
+    """RM-404: does an engagement draft's signed pack name this contract, by its pick or as printed."""
+    return any(row["parent"].get("tenant_id") == tenant_id and row["document"]["state"] == "signed"
+               and contract_id in (engagement_drafts.contract_pick(row), engagement_drafts.pack_contract(row))
+               for row in self.store.list_engagement_drafts())
+
   @staticmethod
   def _plan(nodes):
     return [{"node_address": entry["node_address"], "mode": entry["mode"]} for entry in nodes]
@@ -3228,14 +3257,35 @@ class TenantAdministrationService:
       raise AdministrationDenied(409, "contract_superseded")
 
   def _engagement_out(self, row):
-    """RM-252: a row as answered, with the nodes its source holds now beside it for the stale item."""
-    return {**row, engagement_drafts.SOURCE_NODES: self._pack_source(row)[1]}
+    """RM-252: a row as answered, with what its source holds now beside it for the stale item."""
+    return {**row, **self._source_fields(row)}
+
+  def _source_fields(self, row):
+    return {engagement_drafts.SOURCE_NODES: self._pack_source(row)[1],
+            engagement_drafts.SOURCE_TERMS: self._bound_contract_values(row)}
+
+  def _bound_contract_values(self, row):
+    """RM-404: the reference and date an engagement pack must print now (None when unreadable): those of a
+    tenant draft's or pending amendment's terms, else those its contract's pack printed."""
+    parent = row["parent"]
+    if "draft_id" in parent:
+      found = self.store.get("tenant_draft", parent["draft_id"])
+      return None if found is None else engagement_drafts.contract_values(found.get("contract_terms"))
+    pick = engagement_drafts.contract_pick(row) or tenant_contracts.FIRST_CONTRACT_ID
+    if self._pending_pick(parent["tenant_id"], pick):
+      terms = self.store.get("tenant_contract_draft", parent["tenant_id"], pick).get("contract_terms")
+    else:
+      tenant = self.store.get("tenant", parent["tenant_id"])
+      if tenant is None:
+        return None
+      terms = _contract_printed_terms(tenant, pick)
+    return engagement_drafts.contract_values(terms)
 
   def _write_engagement_out(self, row, account, previous=None):
     """`_write_engagement_draft` answered as `_engagement_out`, the source read BEFORE the write, so a
     failed read writes nothing (the plugin then discards an uploaded file the row would reference)."""
-    source = self._pack_source(row)[1]
-    return {**self._write_engagement_draft(row, account, previous), engagement_drafts.SOURCE_NODES: source}
+    source = self._source_fields(row)
+    return {**self._write_engagement_draft(row, account, previous), **source}
 
   def _draft_assets(self, requests, parent, previous):
     """RM-125 phase 2b: an `assets` change as stored entries (an empty list clears them). An asset
@@ -3530,8 +3580,27 @@ class TenantAdministrationService:
     term = json.loads(snapshot).get("term")
     if term is not None and term != {"effectiveFrom": slot["effective_from"], "effectiveUntil": slot["effective_until"]}:
       raise AdministrationDenied(409, "draft_changed")
+    terms = self._snapshot_contract_terms(json.loads(snapshot).get("terms"), row.get("contract_terms"), nodes)
     return {"accountId": account.account_id, "nodes": nodes, "note": note, "node_ips": self._snapshot_node_ips(snapshot),
-            "term": drafts.term_of(slot)}
+            "term": drafts.term_of(slot), "terms": terms}
+
+  @staticmethod
+  def _snapshot_contract_terms(carried, terms, nodes):
+    """RM-404: the terms a contract pack printed, refused unless its snapshot's `terms` (`carried`) are complete and
+    what the draft holds now. A draft without terms takes a snapshot without them."""
+    missing = [] if carried is None else drafts.blank_terms(carried, nodes)
+    if missing:
+      raise AdministrationDenied(409, "draft_incomplete", missing=missing)
+    printed = drafts.printed_terms(terms, nodes)
+    if carried != drafts.snapshot_terms(printed):
+      raise AdministrationDenied(409, "draft_changed")
+    return printed
+
+  def _refuse_other_contract_values(self, row, carried):
+    """RM-404: an engagement pack prints the reference and date of its bound contract, blank for a contract
+    without terms. A snapshot without `terms` names none to compare."""
+    if carried is not None and carried != self._bound_contract_values(row):
+      raise AdministrationDenied(409, "draft_changed")
 
   def _pack_snapshot(self, row, snapshot):
     """RM-252: the contract and nodes an engagement pack's snapshot printed, refused (`draft_changed`)
@@ -3546,7 +3615,9 @@ class TenantAdministrationService:
     if (contract_id != source[0] or (source[1] is not None and nodes != source[1])
         or scope != engagement_drafts.scope(row) or roe != engagement_drafts.roe(row)):
       raise AdministrationDenied(409, "draft_changed")
-    return {"contractId": contract_id, "nodes": nodes, "scope": scope, "roe": roe}
+    terms = printed.get("terms")
+    self._refuse_other_contract_values(row, terms)
+    return {"contractId": contract_id, "nodes": nodes, "scope": scope, "roe": roe, "terms": terms}
 
   @staticmethod
   def _snapshot_roe(printed):
@@ -3603,7 +3674,8 @@ class TenantAdministrationService:
   @_endpoint
   def attach_generated_document(self, actor, draft_id, engagement_draft_id, document_kind, document, snapshot_sha256,
                                 generated_at, nodes=None, tenant_id=None, contract_id=None, note=None,
-                                pack_contract=None, pack_scope=None, pack_roe=None, node_ips=None, term=None):
+                                pack_contract=None, pack_scope=None, pack_roe=None, node_ips=None, term=None,
+                                terms=None):
     """Write the `generated` block (the stored ref plus the baseline stamps; `uploaded_by` and
     `generated_by` are the generating admin) and set the item `generated`, from `missing`,
     `generated` or `awaiting_signature` (never from `signed`). Answers the row and the ref of the
@@ -3625,6 +3697,9 @@ class TenantAdministrationService:
         generated["node_ips"] = node_ips
       # As authorized, not the draft's now: a date saved while the file was being stored makes the pack stale.
       generated["term"] = term
+      # RM-404: likewise the terms; an engagement pack's are re-checked below instead.
+      if terms is not None:
+        generated["terms"] = terms
     if (not drafts.valid_generated(generated, with_nodes=with_nodes)
         or generated["uploaded_by"] != account.account_id):
       raise AdministrationDenied(400, refusal)
@@ -3637,6 +3712,7 @@ class TenantAdministrationService:
       if (pack_contract != source[0] or (source[1] is not None and nodes != source[1])
           or pack_scope != engagement_drafts.scope(previous) or pack_roe != engagement_drafts.roe(previous)):
         raise AdministrationDenied(409, "draft_changed")
+      self._refuse_other_contract_values(previous, terms)
     if with_nodes and (nodes != previous["nodes"] or (contract_id and note != previous.get("note"))):
       raise AdministrationDenied(409, "draft_changed")
     replaced = slot["generated"]["ref"] if slot["generated"] is not None else None
@@ -3647,8 +3723,15 @@ class TenantAdministrationService:
       row = self._write_tenant_contract_draft({**previous, "state": "generated", "generated": generated}, account)
     else:
       # RM-252: the pack is stored with the contract and nodes its snapshot printed.
+      # RM-404: and the contract values. A snapshot without `terms` printed blanks; that is recorded only while the
+      # contract has none, so a console that never sends them does not get a pack that is stale at once.
+      values = terms
+      if values is None and self._bound_contract_values(previous) == engagement_drafts.BLANK_CONTRACT_VALUES:
+        values = dict(engagement_drafts.BLANK_CONTRACT_VALUES)
       row = self._write_engagement_out(
-        {**{key: value for key, value in previous.items() if key != engagement_drafts.PACK_ROE},
+        {**{key: value for key, value in previous.items()
+            if key not in (engagement_drafts.PACK_ROE, engagement_drafts.PACK_TERMS)},
+         **({engagement_drafts.PACK_TERMS: values} if values else {}),
          engagement_drafts.PACK_PICK: pack_contract, engagement_drafts.PACK_NODES: nodes,
          engagement_drafts.PACK_SCOPE: pack_scope, **({engagement_drafts.PACK_ROE: pack_roe} if pack_roe else {}),
          "document": {**slot, "state": "generated", "generated": generated}}, account)
@@ -3930,6 +4013,9 @@ class TenantAdministrationService:
     now = datetime.now(timezone.utc)
     row = tenant_contracts.new_draft(tenant_id, contract_id, request_id, account.account_id, now.isoformat())
     row = {**row, "supersedes": supersedes, "nodes": nodes, "effective_from": now.date().isoformat()}
+    terms = _contract_printed_terms(tenant, supersedes)
+    if terms is not None:
+      row["contract_terms"] = copy.deepcopy(terms)
     self.store.put("tenant_contract_draft", tenant_id, contract_id, record=row)
     return self.store.get("tenant_contract_draft", tenant_id, contract_id)
 
@@ -3960,12 +4046,20 @@ class TenantAdministrationService:
       raise AdministrationDenied(409, "note_locked")
     if previous["state"] == "signed" and drafts.term_of(row) != drafts.term_of(previous):
       raise AdministrationDenied(409, "term_locked")
+    terms_changed = row.get("contract_terms") != previous.get("contract_terms")
+    if previous["state"] == "signed" and terms_changed:
+      raise AdministrationDenied(409, "terms_locked")
     row = drafts.keep_printed_term(row, previous)
     if dropped and self._draft_named(tenant_id, contract_id):
       raise AdministrationDenied(409, "contract_draft_in_use")
     # RM-249: a signed copy of an engagement names this contract draft as it is.
     if ((row["nodes"] != previous["nodes"] or row.get("note") != previous.get("note"))
         and self._draft_named(tenant_id, contract_id, signed=True)):
+      raise AdministrationDenied(409, "contract_draft_in_use")
+    # RM-404: of the terms a signed engagement pack prints only reference and date; an unsigned one goes stale.
+    if (engagement_drafts.contract_values(row.get("contract_terms"))
+        != engagement_drafts.contract_values(previous.get("contract_terms"))
+        and self._signed_pack_names(tenant_id, contract_id)):
       raise AdministrationDenied(409, "contract_draft_in_use")
     for entry in row["nodes"]:
       if entry not in previous["nodes"]:

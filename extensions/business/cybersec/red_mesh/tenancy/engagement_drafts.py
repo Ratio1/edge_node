@@ -40,6 +40,11 @@ PACK_SCOPE = "pack_scope"
 SOURCE_NODES = "pack_source_nodes"
 # RM-165: the engagement-level RoE keys the pack printed (`roe(row)` at that time); a row without it printed none.
 PACK_ROE = "pack_roe"
+# RM-404: the contract's `{reference, date}` the pack printed (a row without it is never stale for
+# them), and the values its contract holds now, set like `SOURCE_NODES` on an answered row.
+PACK_TERMS = "pack_terms"
+SOURCE_TERMS = "pack_source_terms"
+BLANK_CONTRACT_VALUES = {"reference": "", "date": None}
 # RM-248: a draft that replaces an engagement names it (`supersedes`, set at creation only) and carries
 # its third-party consent and other documents, stored as on the engagement (`ed_<n>` of the old one).
 # A row without the keys reads as no replacement and no carried document.
@@ -160,6 +165,13 @@ def new_draft(engagement_draft_id, parent, display_name, actor_id, now):
 
 def contract_pick(row):
   return row.get(CONTRACT_PICK)
+
+
+def contract_values(terms):
+  """RM-404: what an engagement pack prints of a contract's `contract_terms`; all blank without them."""
+  if terms is None:
+    return dict(BLANK_CONTRACT_VALUES)
+  return {"reference": terms["reference"], "date": terms["date"]}
 
 
 def pack_contract(row):
@@ -319,9 +331,11 @@ def completeness(row):
     missing.append(f"item:{DOCUMENT_KIND}")
   # RM-252: the binding or the source's nodes moved after the pack was generated; an old row has no stored keys.
   source_nodes = row.get(SOURCE_NODES)
+  source_terms = row.get(SOURCE_TERMS)  # RM-404: likewise the contract's reference and date
   stale = pack_contract(row) is not None and (
       pack_contract(row) != (contract_pick(row) or FIRST_CONTRACT_ID)
-      or (PACK_NODES in row and source_nodes is not None and row[PACK_NODES] != source_nodes))
+      or (PACK_NODES in row and source_nodes is not None and row[PACK_NODES] != source_nodes)
+      or (PACK_TERMS in row and source_terms is not None and row[PACK_TERMS] != source_terms))
   # RM-251: any generated pack, older ones too (no stored keys at all), printed "all" unless it stored a scope.
   printed = row.get(PACK_SCOPE, {entry["asset_id"]: ["all", "all"] for entry in row["assets"]})
   if stale or (row["document"]["generated"] is not None

@@ -20,7 +20,7 @@ from .engagement_fixture import legacy_plugin_engagement
 from .contract_fixture import FakeDocumentStore, envelope
 from .test_engagement_drafts import COMPLETE
 from .test_tenant_draft_setup import OWN_NODE, _SetupCase
-from .test_tenant_drafts import GENERATED_AT, TENANCY_HKEY, ok, refused, snapshot_of
+from .test_tenant_drafts import GENERATED_AT, LEGAL, TENANCY_HKEY, TERMS, ok, printed_terms, refused, snapshot_of
 
 SIGNED_2 = signed_variant("fixture signed second contract")
 GENERATED_2 = b"%PDF-1.7\n%fixture generated second contract\n%%EOF\n"
@@ -617,3 +617,226 @@ class TestEnvelopeBinding(_ContractSetCase):
           call()
         self.assertEqual(refusal.exception.status_code, 400)
     self.assertEqual(resolve_contract(documents, "one")["ref"], "one")
+
+
+class TestContractDraftTerms(_ContractSetCase):
+  """RM-404 `contract_terms` on a contract draft, the amendment prefill and the engagement pack."""
+
+  TERMS_C = {**TERMS, "node_terms": {"Node-C": TERMS["node_terms"]["Node-A"]}}
+
+  def terms_contract(self, tenant_id, terms=None, signed=SIGNED_2):
+    """An amendment generated with `terms` for Node-C and signed."""
+    terms = terms or self.TERMS_C
+    contract_id = ok(self, self.contract_draft(tenant_id))["contract_id"]
+    ok(self, self.update_contract(tenant_id, contract_id, {
+      "effective_from": "2026-10-01", "nodes": [SHARED_C], "contract_terms": terms}))
+    ok(self, self.generate_contract(tenant_id, contract_id, snapshot=snapshot_of([SHARED_C], terms=printed_terms(terms))))
+    ok(self, self.upload_contract(tenant_id, contract_id, raw=signed))
+    return contract_id
+
+  def test_terms_are_locked_by_a_signed_copy_and_make_the_pack_stale(self):
+    _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
+    contract_id = self.terms_contract(tenant_id)
+    changed = {**self.TERMS_C, "liability_cap_eur": 9000}
+    refused(self, self.update_contract(tenant_id, contract_id, {"contract_terms": changed}), 409, "terms_locked")
+    ok(self, self.update_contract(tenant_id, contract_id, {"state": "missing"}))
+    draft = ok(self, self.update_contract(tenant_id, contract_id, {"contract_terms": changed}))
+    self.assertEqual(draft["contract_terms"], changed)
+    self.assertIn("item:contract_stale", draft["completeness"]["missing"])
+    refused(self, self.update_contract(tenant_id, contract_id, {"contract_terms": {"x": 1}}), 400, "invalid_request")
+
+  def test_activation_keeps_the_terms_and_an_amendment_is_prefilled_from_them(self):
+    _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
+    second = self.terms_contract(tenant_id)
+    ok(self, self.activate_contract(tenant_id, second))
+    self.assertEqual(self.tenant_row(tenant_id)["contracts"][second]["contract_generated"]["terms"], self.TERMS_C)
+    record = ok(self, self.plugin.get_tenant_contract(self.actor, tenant_id, second))
+    self.assertEqual(record["contract_generated"]["terms"], self.TERMS_C)
+    self.assertEqual(ok(self, self.contract_draft(tenant_id))["contract_terms"], self.TERMS_C)
+
+  def test_an_amendment_of_a_contract_without_terms_has_none(self):
+    _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
+    self.assertNotIn("contract_terms", ok(self, self.contract_draft(tenant_id)))
+
+  def test_an_amendment_of_the_first_contract_is_prefilled_from_it(self):
+    terms = {**TERMS, "node_terms": {OWN_NODE[0]["node_address"]: TERMS["node_terms"]["Node-A"]}}
+    draft_id = self.create()["draft_id"]
+    ok(self, self.update(draft_id, {"display_name": "Acme SRL", "domain_id": "acme", "legal": dict(LEGAL),
+                                    "items": {"contract": {"effective_from": "2026-10-01"}},
+                                    "nodes": OWN_NODE, "contract_terms": terms}))
+    ok(self, self.generate(draft_id, snapshot=snapshot_of(OWN_NODE, terms=printed_terms(terms))))
+    ok(self, self.upload(draft_id))
+    request_id = str(uuid4())
+    ok(self, self.activate(draft_id, request_id))
+    tenant_id = ok(self, self.plugin.activate_tenant(self.actor, request_id))["tenantId"]
+    self.assertEqual(ok(self, self.contract_draft(tenant_id))["contract_terms"], terms)
+
+  # -- the engagement pack ------------------------------------------------------------------------
+
+  PRINTED = {"reference": TERMS["reference"], "date": TERMS["date"]}
+  BLANK = {"reference": "", "date": None}
+
+  def engagement_child(self, tenant_id, contract_id):
+    """A draft naming `contract_id`; an amendment not yet active takes only a replacement."""
+    replaces = None
+    if self.repo.get("tenant_contract_draft", tenant_id, contract_id) is not None:
+      replaces = ok(self, self.engagement(tenant_id))["engagementId"]
+    child = ok(self, self.plugin.create_engagement_draft(self.actor, tenant_id, str(uuid4()), "Pack",
+                                                         supersedes=replaces))["engagement_draft_id"]
+    ok(self, self.update_child(child, {"contract_id": contract_id}))
+    self.fill(child)
+    return child
+
+  def test_the_engagement_snapshot_must_carry_the_bound_contracts_values(self):
+    _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
+    second = self.terms_contract(tenant_id)  # still a draft: an amendment's own engagement
+    child = self.engagement_child(tenant_id, second)
+    for label, terms in {"another date": {**self.PRINTED, "date": "2027-02-01"}, "the cap": {**self.PRINTED, "liabilityCapEur": 5000},
+                         "blank": self.BLANK,
+                         "an extra key": {**self.PRINTED, "fees": ""}, "not an object": "x"}.items():
+      with self.subTest(label):
+        refused(self, self.generate_pack_raw(child, self.pack_snapshot(child, terms=terms)), 409, "draft_changed")
+    self.generate_pack(child, snapshot=self.pack_snapshot(child, terms=self.PRINTED))
+    self.generate_pack(child)  # an older console sends none
+    ok(self, self.activate_contract(tenant_id, second))  # and from the activated block
+    later = self.engagement_child(tenant_id, second)
+    self.generate_pack(later, snapshot=self.pack_snapshot(later, terms=self.PRINTED))
+
+  def test_a_contract_without_terms_is_not_refused_and_prints_blanks(self):
+    _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
+    child = self.engagement_child(tenant_id, "c_1")
+    self.generate_pack(child, snapshot=self.pack_snapshot(child, terms=self.BLANK))
+    self.generate_pack(child)
+    refused(self, self.generate_pack_raw(child, self.pack_snapshot(child, terms=self.PRINTED)), 409, "draft_changed")
+
+  def test_a_tenant_drafts_child_reads_the_drafts_terms(self):
+    draft_id = self.create(nodes=())["draft_id"]
+    ok(self, self.update(draft_id, {"contract_terms": TERMS}))
+    child = self.child(draft_id)["engagement_draft_id"]
+    self.generate_pack(child, snapshot=self.pack_snapshot(child, terms=self.PRINTED))
+    refused(self, self.generate_pack_raw(child, self.pack_snapshot(child, terms=self.BLANK)), 409, "draft_changed")
+
+  def test_contract_values_changed_while_the_pack_is_stored_are_refused(self):
+    _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
+    contract_id = ok(self, self.contract_draft(tenant_id))["contract_id"]
+    ok(self, self.update_contract(tenant_id, contract_id, {"nodes": [SHARED_C], "contract_terms": self.TERMS_C}))
+    child = self.engagement_child(tenant_id, contract_id)
+    snapshot = self.pack_snapshot(child, terms=self.PRINTED)
+    put = self.documents.put
+
+    def changing_put(*args, **kwargs):
+      ok(self, self.update_contract(tenant_id, contract_id, {"contract_terms": {**self.TERMS_C, "reference": "new"}}))
+      return put(*args, **kwargs)
+    self.documents.put = changing_put
+    refused(self, self.generate_pack_raw(child, snapshot), 409, "draft_changed")
+    self.assertIsNone(self.stored_child(child)["document"]["generated"])
+
+  STALE = "item:engagement_pack_stale"
+
+  def pack_missing(self, child):
+    return ok(self, self.plugin.get_engagement_draft(self.actor, child))["completeness"]["missing"]
+
+  def terms_tenant_draft(self, terms):
+    """A tenant draft with its contract generated with `terms` (none for None) and signed."""
+    draft_id = self.create()["draft_id"]
+    ok(self, self.update(draft_id, {"display_name": "Acme SRL", "domain_id": "acme", "legal": dict(LEGAL),
+                                    "items": {"contract": {"effective_from": "2026-10-01"}}, "nodes": OWN_NODE,
+                                    **({} if terms is None else {"contract_terms": terms})}))
+    self.sign_draft_contract(draft_id, terms)
+    return draft_id
+
+  def sign_draft_contract(self, draft_id, terms, signed=None):
+    extra = {} if terms is None else {"terms": printed_terms(terms)}
+    ok(self, self.update(draft_id, {"items": {"contract": {"state": "missing"}}}))
+    ok(self, self.generate(draft_id, snapshot=snapshot_of(OWN_NODE, **extra)))
+    ok(self, self.upload(draft_id, **({} if signed is None else {"raw": signed})))
+
+  def own_terms(self, **changes):
+    return {**TERMS, "node_terms": {OWN_NODE[0]["node_address"]: TERMS["node_terms"]["Node-A"]}, **changes}
+
+  def signed_child(self, draft_id, printed):
+    child = self.child(draft_id)["engagement_draft_id"]
+    self.fill(child)
+    self.generate_pack(child, snapshot=self.pack_snapshot(child, **({} if printed is None else {"terms": printed})))
+    ok(self, self.upload_pack(child))
+    return child
+
+  def activate_with_child(self, draft_id):
+    request_id = str(uuid4())
+    ok(self, self.activate(draft_id, request_id))
+    ok(self, self.plugin.activate_tenant(self.actor, request_id))
+    ok(self, self.plugin.close_tenant_draft(self.actor, draft_id))
+
+  def test_a_tenant_drafts_signed_engagement_pack_goes_stale_with_the_contract_values(self):
+    for label, key, value in (("reference", "reference", "RM-2"), ("date", "date", "2027-02-01")):
+      with self.subTest(label):
+        self.setUp()
+        draft_id = self.terms_tenant_draft(self.own_terms())
+        child = self.signed_child(draft_id, self.PRINTED)
+        self.assertNotIn(self.STALE, self.pack_missing(child))
+        changed = self.own_terms(**{key: value})
+        # The contract's signed copy is dropped first; only then may its terms change.
+        ok(self, self.update(draft_id, {"items": {"contract": {"state": "missing"}}}))
+        ok(self, self.update(draft_id, {"contract_terms": changed}))
+        self.assertEqual(self.pack_missing(child), [self.STALE])
+        self.sign_draft_contract(draft_id, changed)
+        self.activate_with_child(draft_id)
+        result = self.plugin.activate_engagement_draft(self.actor, child)
+        refused(self, result, 409, "draft_incomplete")
+        self.assertEqual(result["missing"], [self.STALE])
+
+  def test_a_cap_change_leaves_the_engagement_pack_current(self):
+    draft_id = self.terms_tenant_draft(self.own_terms())
+    child = self.signed_child(draft_id, self.PRINTED)
+    ok(self, self.update(draft_id, {"items": {"contract": {"state": "missing"}}}))
+    ok(self, self.update(draft_id, {"contract_terms": self.own_terms(liability_cap_eur=9000)}))
+    self.assertNotIn(self.STALE, self.pack_missing(child))
+
+  def test_a_pack_printed_blank_before_the_terms_were_filled_goes_stale(self):
+    for label, printed in (("sent blank", self.BLANK), ("not sent", None)):
+      with self.subTest(label):
+        self.setUp()
+        draft_id = self.terms_tenant_draft(None)
+        child = self.signed_child(draft_id, printed)
+        ok(self, self.update(draft_id, {"items": {"contract": {"state": "missing"}}}))
+        ok(self, self.update(draft_id, {"contract_terms": self.own_terms()}))
+        self.assertEqual(self.pack_missing(child), [self.STALE])
+
+  def test_an_amendments_unsigned_engagement_pack_goes_stale_until_generated_again(self):
+    _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
+    contract_id = ok(self, self.contract_draft(tenant_id))["contract_id"]
+    ok(self, self.update_contract(tenant_id, contract_id, {"nodes": [SHARED_C], "contract_terms": self.TERMS_C}))
+    child = self.engagement_child(tenant_id, contract_id)
+    self.generate_pack(child, snapshot=self.pack_snapshot(child, terms=self.PRINTED))
+    self.assertNotIn(self.STALE, self.pack_missing(child))
+    ok(self, self.update_contract(tenant_id, contract_id, {"contract_terms": {**self.TERMS_C, "reference": "RM-2"}}))
+    self.assertIn(self.STALE, self.pack_missing(child))
+    self.generate_pack(child, snapshot=self.pack_snapshot(child, terms={**self.PRINTED, "reference": "RM-2"}))
+    self.assertNotIn(self.STALE, self.pack_missing(child))
+    # An older console sends no values for a contract that has them: nothing to compare.
+    self.generate_pack(child)
+    self.assertNotIn("pack_terms", self.stored_child(child))
+
+  def test_a_pack_stored_before_the_values_were_recorded_does_not_go_stale(self):
+    draft_id = self.terms_tenant_draft(self.own_terms())
+    child = self.signed_child(draft_id, self.PRINTED)
+    row = self.stored_child(child)
+    del row["pack_terms"]
+    self.repo.put("engagement_draft", row["engagement_draft_id"], record=row)
+    ok(self, self.update(draft_id, {"items": {"contract": {"state": "missing"}}}))
+    ok(self, self.update(draft_id, {"contract_terms": self.own_terms(reference="RM-2")}))
+    self.assertNotIn(self.STALE, self.pack_missing(child))
+
+  def test_terms_cannot_change_under_a_signed_engagement_pack(self):
+    _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
+    contract_id = ok(self, self.contract_draft(tenant_id))["contract_id"]
+    ok(self, self.update_contract(tenant_id, contract_id, {"nodes": [SHARED_C], "contract_terms": self.TERMS_C}))
+    child = self.engagement_child(tenant_id, contract_id)
+    ok(self, self.upload_pack(child))
+    for key, value in (("reference", "n"), ("date", "2027-02-01")):
+      with self.subTest(key):
+        refused(self, self.update_contract(tenant_id, contract_id, {"contract_terms": {**self.TERMS_C, key: value}}),
+                409, "contract_draft_in_use")
+    # What the pack does not print stays editable.
+    ok(self, self.update_contract(tenant_id, contract_id, {"contract_terms": {
+      **self.TERMS_C, "fees": "EUR 9", "payment_days": 10, "liability_cap_eur": 1, "node_terms": {"Node-C": {"role": "storage"}}}}))

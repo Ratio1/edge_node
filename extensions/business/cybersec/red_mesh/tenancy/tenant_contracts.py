@@ -11,8 +11,8 @@ formats, the stored-record validators, the completeness rule and the DTOs; no st
 from datetime import date, timezone
 import re
 
-from .drafts import (DOC_REF_KEYS, ITEM_STATES, _UUID, _effective_date, _nonempty_text, _same, normalize_nodes,
-                     normalize_note, term_stale, valid_generated)
+from .drafts import (DOC_REF_KEYS, ITEM_STATES, _UUID, _effective_date, _nonempty_text, _same, normalize_contract_terms,
+                     normalize_nodes, normalize_note, term_stale, terms_stale, valid_generated)
 from .engagements import valid_doc_ref
 
 FIRST_CONTRACT_ID = "c_1"
@@ -21,7 +21,7 @@ _CONTRACT_ID = re.compile(r"c_[1-9][0-9]*\Z")
 # The state, the signed copy and the generated block: the tenant draft's `contract` item, on the row itself.
 FIELDS = ("tenant_id", "contract_id", "request_id", "state", "document", "generated", "effective_from",
           "effective_until", "nodes", "note", "supersedes", "created_by", "created_at", "updated_by", "updated_at")
-_CHANGES = ("state", "effective_from", "effective_until", "nodes", "note")
+_CHANGES = ("state", "effective_from", "effective_until", "nodes", "note", "contract_terms")
 # The `contracts[c_<n>]` block an activation writes on the tenant row; `committed_at` (RM-339) is optional.
 BLOCK_FIELDS = ("contract", "contract_generated", "effective_from", "effective_until", "nodes", "note",
                 "activated_by", "activated_at", "supersedes", "superseded_by")
@@ -74,6 +74,8 @@ def apply_changes(row, changes):
     row["nodes"] = normalize_nodes(changes["nodes"])
   if "note" in changes:
     row["note"] = normalize_note(changes["note"])
+  if "contract_terms" in changes:
+    row["contract_terms"] = normalize_contract_terms(changes["contract_terms"])
   if "state" in changes:
     state = changes["state"]
     if state == "missing":
@@ -93,12 +95,12 @@ def document_refs(row):
 
 
 def contract_stale(row):
-  """As `drafts.contract_stale`: the generated pack printed other nodes, another note (RM-249) or other dates, or a
-  signed copy has no generated pack behind it. A row or pack without `note` has none."""
+  """As `drafts.contract_stale`: the generated pack printed other nodes, another note (RM-249), other dates or (RM-404)
+  other terms, or a signed copy has no generated pack behind it. A row or pack without `note` has none."""
   if row["generated"] is None:
     return row["state"] == "signed"
   return (row["generated"].get("nodes") != row["nodes"] or row["generated"].get("note") != row.get("note")
-          or term_stale(row))
+          or term_stale(row) or terms_stale(row.get("contract_terms"), row["generated"], row["nodes"]))
 
 
 def completeness(row):
@@ -117,7 +119,9 @@ def completeness(row):
 
 
 def draft_dto(row):
-  return {**{key: row.get(key) for key in FIELDS}, "completeness": completeness(row)}
+  return {**{key: row.get(key) for key in FIELDS},
+          **({"contract_terms": row["contract_terms"]} if "contract_terms" in row else {}),
+          "completeness": completeness(row)}
 
 
 def draft_list_row(row):
@@ -128,9 +132,11 @@ def draft_list_row(row):
 
 def validate_tenant_contract_draft(row, ids):
   """Refuse a stored contract draft the operations could not have written. Strict key set: the
-  lineage keys are part of it from the first row, so step 3 adds no compatibility branch. `note` may be absent."""
+  lineage keys are part of it from the first row, so step 3 adds no compatibility branch. `note` may be absent, and
+  (RM-404) `contract_terms`."""
   if (len(ids) != 2 or not isinstance(row, dict)
-      or set(row) - {"schemaVersion", "namespace", "kind", "ids"} not in (set(FIELDS), set(FIELDS) - {"note"})
+      or set(row) - {"schemaVersion", "namespace", "kind", "ids", "contract_terms"} not in (set(FIELDS), set(FIELDS) - {"note"})
+      or ("contract_terms" in row and not _same(normalize_contract_terms, row["contract_terms"]))
       or row["tenant_id"] != ids[0] or row["contract_id"] != ids[1]
       or not valid_contract_id(ids[1]) or ids[1] == FIRST_CONTRACT_ID
       or not valid_request_id(row["request_id"])
