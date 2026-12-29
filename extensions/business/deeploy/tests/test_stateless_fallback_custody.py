@@ -820,8 +820,8 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
       second = retired
       report(self.state, second, second_attempt, "stopped")
       receipt = self.state.public[NODE_OPERATIONS_HKEY, f"{SAVED}|retire"]
-      receipt.update(job_id=7, retired_operation_id=force["operation_id"])
-      Engine(SAVED).sign(receipt)  # Correct job and revision, but retired a different operation.
+      receipt.update(job_id=7, operation_id=force["operation_id"])
+      Engine(SAVED).sign(receipt)  # A signed receipt for a different operation cannot confirm retirement.
     else:
       report(self.state, dict(second, **{revision: second[revision] - 1}), second_attempt, "stopped")
     self.new._advance_delete_operation(deletion)
@@ -831,12 +831,18 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     if historical_retirement:
       current_key = NODE_OPERATIONS_HKEY, f"{SAVED}|retire"
       receipt = self.state.public[current_key]
-      receipt.update(job_id=7, retired_operation_id=pointer["operation_id"])
-      Engine(SAVED).sign(receipt)  # Now the worker independently confirms the exact canonical attempt.
-      for change in (dict(revision=receipt["revision"] - 1), dict(instances=[])):
+      receipt.update(job_id=7)
+      Engine(SAVED).sign(receipt)  # The worker proves its signed retirement, using only fields on the wire.
+      for change in (dict(revision=receipt["revision"] - 1), dict(job_id=8), dict(instances=[])):
         invalid = dict(receipt, **change)
         Engine(SAVED).sign(invalid)
         self.state.public[current_key] = invalid
+        self.new._advance_delete_operation(deletion)
+        self.assertEqual(self.state.public[POINTERS, "7"], pointer)
+      self.state.public[current_key] = receipt
+      with patch.dict(self.state.public):
+        invalid = dict(retired, previous_operation_id=force["operation_id"], sequence=retired["sequence"] + 1)
+        self._save_row(self.old, invalid)  # The source snapshot must still bind the expected canonical operation.
         self.new._advance_delete_operation(deletion)
         self.assertEqual(self.state.public[POINTERS, "7"], pointer)
       self.state.public[NODE_OPERATIONS_HKEY, f"{SAVED}|retire|earlier"] = receipt

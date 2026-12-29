@@ -568,10 +568,12 @@ class _DeploymentMutationsMixin:
         if source.get("coordinator") != deletion["coordinator"]:
           if not failed_force or not canonical_delete_covers_retirement(deletion, plan, node, source, binding):
             pending.add(node)
-          elif confirmed_retirements is not None and binding["expected_operation_id"]:
+          elif (confirmed_retirements is not None and binding["expected_operation_id"]
+                and node not in source.get("handoff_retirements", {})):
             receipt = self._node_operation_reports(source, "retire").get(node, {})
-            if (receipt.get("job_id") == deletion["job_id"]
-                and receipt.get("retired_operation_id") == binding["expected_operation_id"]
+            # The signed source binds the prior operation. Core checks that identity before accepting its retire command.
+            if (type(receipt.get("job_id")) is int and receipt["job_id"] == deletion["job_id"]
+                and receipt.get("revision") == binding["revision"]
                 and report_confirms_retirement(receipt, source["previous_instances"][node])):
               confirmed_retirements.add(node)  # A late worker receipt may prove the same deployment already stopped.
           continue  # Otherwise the fresh canonical retirement must still supply proof for this exact predecessor.
