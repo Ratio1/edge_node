@@ -299,11 +299,13 @@ class CstoreTenantAdministrationStore:
     self._location("engagement", (tenant_id,))
     return list(self._rows("engagement", self._fields("engagement", tenant_id), self._validate))
 
-  def list_supporting_documents(self, tenant_id, owner_id):
-    """RM-261. One owner's supporting documents, oldest first; a malformed one fails the read closed."""
-    self._location("supporting_document", (tenant_id, owner_id))
+  def list_supporting_documents(self, tenant_id, owner_id=None):
+    """RM-261. One owner's supporting documents, oldest first; a malformed one fails the read closed. RM-116:
+    without `owner_id`, every owner's of the tenant, in one read."""
+    if owner_id is not None:
+      self._location("supporting_document", (tenant_id, owner_id))
     rows = list(self._rows("supporting_document", ((ids, raw) for ids, raw in self._fields("supporting_document", tenant_id)
-                                                   if ids[0:2] == [tenant_id, owner_id]), self._validate))
+                                                   if owner_id is None or ids[0:2] == [tenant_id, owner_id]), self._validate))
     return sorted(rows, key=lambda row: (row["uploaded_at"], row["document_id"]))
 
   def list_tenant_drafts(self):

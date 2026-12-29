@@ -25,7 +25,7 @@ class R1fsDocumentStore:
     if not isinstance(ref, str) or not ref:
       return None
     try:
-      envelope = self._artifacts.get_json(ref)
+      envelope = self._artifacts.get_json(ref, show_logs=False)
     except Exception as exc:
       raise DocumentStoreError("Document storage cannot be read") from exc
     return envelope if isinstance(envelope, dict) else None
