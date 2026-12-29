@@ -45,6 +45,9 @@ PACK_ROE = "pack_roe"
 PACK_TERMS = "pack_terms"
 SOURCE_TERMS = "pack_source_terms"
 BLANK_CONTRACT_VALUES = {"reference": "", "date": None}
+# RM-382: the `drafts.authority` the pack printed (absent for a contract), and its source's now (as above).
+PACK_AUTHORITY = "pack_authority"
+SOURCE_AUTHORITY = "pack_source_authority"
 # RM-248: a draft that replaces an engagement names it (`supersedes`, set at creation only) and carries
 # its third-party consent and other documents, stored as on the engagement (`ed_<n>` of the old one).
 # A row without the keys reads as no replacement and no carried document.
@@ -343,6 +346,11 @@ def completeness(row):
       pack_contract(row) != (contract_pick(row) or FIRST_CONTRACT_ID)
       or (PACK_NODES in row and source_nodes is not None and row[PACK_NODES] != source_nodes)
       or (PACK_TERMS in row and source_terms is not None and row[PACK_TERMS] != source_terms))
+  source_authority = row.get(SOURCE_AUTHORITY)  # RM-382: and the basis and testing authorizer
+  if row["document"]["generated"] is not None:
+    stale = stale or (source_authority is not None and row.get(PACK_AUTHORITY, {}) != source_authority)
+  elif row["document"]["state"] == "signed":
+    stale = stale or bool(source_authority)  # an internal authority needs the pack it was signed from
   # RM-251: any generated pack, older ones too (no stored keys at all), printed "all" unless it stored a scope.
   printed = row.get(PACK_SCOPE, {entry["asset_id"]: ["all", "all"] for entry in row["assets"]})
   if stale or (row["document"]["generated"] is not None

@@ -113,6 +113,34 @@ class TestTenantDelete(unittest.TestCase):
       "nodeAssignments": 0, "assessments": 0, "documents": 3})])
     self.refused(self.plugin.delete_tenant(self.actor, self.tenant), 404, "not_found")
 
+  def test_delete_removes_the_tenants_open_engagement_drafts_and_their_files_only(self):
+    def draft(parent):
+      made = self.plugin.create_engagement_draft(self.actor, parent, str(uuid4()), "Pack")
+      self.assertTrue(made["success"], made)
+      return made["data"]["engagement_draft_id"]
+
+    def signed(engagement_draft_id, raw):
+      result = self.plugin.upload_engagement_draft_document(self.actor, engagement_draft_id, "pack.pdf",
+                                                            base64.b64encode(raw).decode("ascii"))
+      self.assertTrue(result["success"], result)
+      return result["data"]["document"]["document"]["ref"]
+
+    own = draft(self.tenant)
+    own_ref = signed(own, signed_variant("agreement"))
+    other = draft(self.plugin.create_tenant_draft(
+      self.actor, str(uuid4()), "Other", ["nis2"])["data"]["draft_id"])
+    other_ref = signed(other, signed_variant("schedule"))
+    self.remove_members()
+    self.documents.fail_delete = {own_ref}
+    self.refused(self.plugin.delete_tenant(self.actor, self.tenant), 503, "unavailable")
+    self.assertEqual(len(self.tenancy_rows()["engagement_draft"]), 2)
+    self.documents.fail_delete = set()
+    result = self.plugin.delete_tenant(self.actor, self.tenant)
+    self.assertTrue(result["success"], result)
+    self.assertIn(own_ref, self.documents.deleted)
+    self.assertNotIn(other_ref, self.documents.deleted)
+    self.assertEqual([row["engagement_draft_id"] for row in self.tenancy_rows()["engagement_draft"]], [other])
+
   def test_a_retired_integration_row_is_left_to_the_start_up_cleanup_and_the_count_stays_zero(self):
     # RM-139: the kind is retired, so the delete never reads or counts it; the deployed Navigator
     # still requires `integrations` in the answer, so it stays, always 0.

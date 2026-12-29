@@ -11,8 +11,10 @@ formats, the stored-record validators, the completeness rule and the DTOs; no st
 from datetime import date, timezone
 import re
 
-from .drafts import (DOC_REF_KEYS, ITEM_STATES, _UUID, _effective_date, _nonempty_text, _same, normalize_contract_terms,
-                     normalize_nodes, normalize_note, term_stale, terms_stale, valid_generated)
+from .drafts import (DOC_REF_KEYS, ITEM_STATES, _UUID, _effective_date, _nonempty_text, _same, authority,
+                     authority_basis, authority_gaps, normalize_authority_basis, normalize_contract_terms,
+                     normalize_nodes, normalize_note, normalize_testing_authorizer, term_stale, terms_gaps,
+                     terms_stale, valid_generated)
 from .engagements import valid_doc_ref
 
 FIRST_CONTRACT_ID = "c_1"
@@ -21,8 +23,11 @@ _CONTRACT_ID = re.compile(r"c_[1-9][0-9]*\Z")
 # The state, the signed copy and the generated block: the tenant draft's `contract` item, on the row itself.
 FIELDS = ("tenant_id", "contract_id", "request_id", "state", "document", "generated", "effective_from",
           "effective_until", "nodes", "note", "supersedes", "created_by", "created_at", "updated_by", "updated_at")
-_CHANGES = ("state", "effective_from", "effective_until", "nodes", "note", "contract_terms")
-# The `contracts[c_<n>]` block an activation writes on the tenant row; `committed_at` (RM-339) is optional.
+_CHANGES = ("state", "effective_from", "effective_until", "nodes", "note", "contract_terms", "testing_authorizer")
+# Optional on a stored draft row (`authority_basis` is set at creation only, RM-382).
+_OPTIONAL_FIELDS = ("contract_terms", "authority_basis", "testing_authorizer")
+# The `contracts[c_<n>]` block an activation writes on the tenant row; `committed_at` (RM-339) and
+# `testing_authorizer` (RM-382, internal authority only) are optional.
 BLOCK_FIELDS = ("contract", "contract_generated", "effective_from", "effective_until", "nodes", "note",
                 "activated_by", "activated_at", "supersedes", "superseded_by")
 
@@ -76,6 +81,8 @@ def apply_changes(row, changes):
     row["note"] = normalize_note(changes["note"])
   if "contract_terms" in changes:
     row["contract_terms"] = normalize_contract_terms(changes["contract_terms"])
+  if "testing_authorizer" in changes:
+    row["testing_authorizer"] = normalize_testing_authorizer(changes["testing_authorizer"])
   if "state" in changes:
     state = changes["state"]
     if state == "missing":
@@ -100,7 +107,8 @@ def contract_stale(row):
   if row["generated"] is None:
     return row["state"] == "signed"
   return (row["generated"].get("nodes") != row["nodes"] or row["generated"].get("note") != row.get("note")
-          or term_stale(row) or terms_stale(row.get("contract_terms"), row["generated"], row["nodes"]))
+          or term_stale(row) or row["generated"].get("testing_authorizer") != authority(row).get("testing_authorizer")
+          or terms_stale(row.get("contract_terms"), row["generated"], row["nodes"], bool(authority(row))))
 
 
 def completeness(row):
@@ -111,6 +119,7 @@ def completeness(row):
     missing.append("field:effective_from")
   if not row["nodes"]:
     missing.append("field:nodes")
+  missing.extend(authority_gaps(authority(row)) + terms_gaps(row))  # RM-382
   if row["state"] != "signed":
     missing.append("item:contract")
   if contract_stale(row):
@@ -121,11 +130,13 @@ def completeness(row):
 def draft_dto(row):
   return {**{key: row.get(key) for key in FIELDS},
           **({"contract_terms": row["contract_terms"]} if "contract_terms" in row else {}),
+          "authority_basis": authority_basis(row),
+          **({"testing_authorizer": row["testing_authorizer"]} if "testing_authorizer" in row else {}),
           "completeness": completeness(row)}
 
 
 def draft_list_row(row):
-  return {"contract_id": row["contract_id"], "state": row["state"], "effective_from": row["effective_from"],
+  return {"contract_id": row["contract_id"], "authority_basis": authority_basis(row), "state": row["state"], "effective_from": row["effective_from"],
           "effective_until": row["effective_until"], "nodes_count": len(row["nodes"]),
           "supersedes": row["supersedes"], "created_at": row["created_at"], "updated_at": row["updated_at"]}
 
@@ -133,10 +144,12 @@ def draft_list_row(row):
 def validate_tenant_contract_draft(row, ids):
   """Refuse a stored contract draft the operations could not have written. Strict key set: the
   lineage keys are part of it from the first row, so step 3 adds no compatibility branch. `note` may be absent, and
-  (RM-404) `contract_terms`."""
+  (RM-404) `contract_terms`, (RM-382) `authority_basis` and `testing_authorizer`."""
   if (len(ids) != 2 or not isinstance(row, dict)
-      or set(row) - {"schemaVersion", "namespace", "kind", "ids", "contract_terms"} not in (set(FIELDS), set(FIELDS) - {"note"})
+      or set(row) - {"schemaVersion", "namespace", "kind", "ids", *_OPTIONAL_FIELDS} not in (set(FIELDS), set(FIELDS) - {"note"})
       or ("contract_terms" in row and not _same(normalize_contract_terms, row["contract_terms"]))
+      or ("authority_basis" in row and not _same(normalize_authority_basis, row["authority_basis"]))
+      or ("testing_authorizer" in row and not _same(normalize_testing_authorizer, row["testing_authorizer"]))
       or row["tenant_id"] != ids[0] or row["contract_id"] != ids[1]
       or not valid_contract_id(ids[1]) or ids[1] == FIRST_CONTRACT_ID
       or not valid_request_id(row["request_id"])
@@ -158,7 +171,9 @@ def valid_block(contract_id, value, valid_contract):
   """A `contracts[c_<n>]` block on the tenant row, as `activate_tenant_contract` writes it.
   `valid_contract` is the administration's stored-ref check."""
   return (valid_contract_id(contract_id) and contract_id != FIRST_CONTRACT_ID
-          and isinstance(value, dict) and set(value) - {"committed_at"} in (set(BLOCK_FIELDS), set(BLOCK_FIELDS) - {"note"})
+          and isinstance(value, dict)
+          and set(value) - {"committed_at", "testing_authorizer"} in (set(BLOCK_FIELDS), set(BLOCK_FIELDS) - {"note"})
+          and ("testing_authorizer" not in value or _same(normalize_testing_authorizer, value["testing_authorizer"]))
           and ("committed_at" not in value or _nonempty_text(value["committed_at"]))
           and valid_contract(value["contract"])
           and (value["contract_generated"] is None or valid_generated(value["contract_generated"], with_nodes=True))
@@ -174,7 +189,8 @@ def block_for(row, signed, generated, actor_id, now):
   return {"contract": dict(signed), "contract_generated": None if generated is None else dict(generated),
           "effective_from": row["effective_from"], "effective_until": row["effective_until"],
           "nodes": list(row["nodes"]), "note": row.get("note"), "activated_by": actor_id, "activated_at": now,
-          "supersedes": row["supersedes"], "superseded_by": None}
+          "supersedes": row["supersedes"], "superseded_by": None,
+          **({"testing_authorizer": dict(authority(row)["testing_authorizer"])} if authority(row) else {})}
 
 
 def in_force(blocks):
@@ -196,11 +212,12 @@ def term_refusal(term, now):
   return None
 
 
-def contract_entry(contract_id, contract, generated, effective, nodes, supersedes, superseded_by, archived=False):
+def contract_entry(contract_id, contract, generated, effective, nodes, supersedes, superseded_by, archived=False,
+                   basis="contract"):
   """One entry of the member-visible `contracts` list: hashes and dates, never a file name or ref.
   RM-343: a node whose IP the pack printed carries it as `ip`."""
   node_ips = (generated or {}).get("node_ips") or {}
-  return {"contractId": contract_id, "state": "archived" if archived else "active", "sha256": contract["sha256"],
+  return {"contractId": contract_id, "authorityBasis": basis, "state": "archived" if archived else "active", "sha256": contract["sha256"],
           "effectiveFrom": effective.get("effective_from"), "effectiveUntil": effective.get("effective_until"),
           "nodes": [{"nodeAddress": entry["node_address"], "mode": entry["mode"],
                     **({"ip": node_ips[entry["node_address"]]} if entry["node_address"] in node_ips else {})} for entry in nodes],

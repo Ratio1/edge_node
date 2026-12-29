@@ -20,7 +20,9 @@ from .engagement_fixture import legacy_plugin_engagement
 from .contract_fixture import FakeDocumentStore, envelope
 from .test_engagement_drafts import COMPLETE
 from .test_tenant_draft_setup import OWN_NODE, _SetupCase
-from .test_tenant_drafts import GENERATED_AT, LEGAL, TENANCY_HKEY, TERMS, ok, printed_terms, refused, snapshot_of
+from extensions.business.cybersec.red_mesh.tenancy.administration import AdministrationDenied
+from .test_tenant_drafts import (AUTHORIZER, GENERATED_AT, INTERNAL, LEGAL, TENANCY_HKEY, TERMS, internal_snapshot, ok,
+                                 printed_terms, refused, snapshot_of)
 
 SIGNED_2 = signed_variant("fixture signed second contract")
 GENERATED_2 = b"%PDF-1.7\n%fixture generated second contract\n%%EOF\n"
@@ -31,7 +33,7 @@ PRIVATE_B = {"node_address": "Node-B", "mode": "private"}
 SHARED_C = {"node_address": "Node-C", "mode": "shared"}
 DRAFT_KEYS = {"tenant_id", "contract_id", "request_id", "state", "document", "generated", "effective_from",
               "effective_until", "nodes", "note", "supersedes", "created_by", "created_at", "updated_by", "updated_at"}
-ENTRY_KEYS = {"contractId", "state", "sha256", "effectiveFrom", "effectiveUntil", "nodes", "generatedSha256",
+ENTRY_KEYS = {"contractId", "authorityBasis", "state", "sha256", "effectiveFrom", "effectiveUntil", "nodes", "generatedSha256",
               "supersedes", "supersededBy"}
 
 
@@ -104,7 +106,8 @@ class TestNumbering(_ContractSetCase):
     _, tenant_id = self.tenant("acme", fixed=True)
     first = ok(self, self.contract_draft(tenant_id))
     self.assertEqual((first["contract_id"], first["state"], first["nodes"], first["supersedes"]), ("c_2", "missing", [SHARED_C], "c_1"))
-    self.assertEqual(set(first) - {"completeness"}, DRAFT_KEYS)
+    self.assertEqual(set(first) - {"completeness"}, DRAFT_KEYS | {"authority_basis"})
+    self.assertEqual(first["authority_basis"], "contract")
     # RM-249: an amendment is prefilled from the contract it continues, so only the contract is missing.
     self.assertEqual(first["completeness"]["missing"], ["item:contract"])
     second = ok(self, self.contract_draft(tenant_id))
@@ -116,7 +119,7 @@ class TestNumbering(_ContractSetCase):
     self.assertEqual(ok(self, self.contract_draft(tenant_id))["contract_id"], "c_4")
     rows = ok(self, self.plugin.list_tenant_contract_drafts(self.actor, tenant_id))
     self.assertEqual([row["contract_id"] for row in rows], ["c_3", "c_4"])
-    self.assertEqual(set(rows[0]), {"contract_id", "state", "effective_from", "effective_until", "nodes_count",
+    self.assertEqual(set(rows[0]), {"contract_id", "authority_basis", "state", "effective_from", "effective_until", "nodes_count",
                                     "supersedes", "created_at", "updated_at"})
 
   def test_a_create_replayed_with_the_same_request_id_answers_the_existing_draft(self):
@@ -840,3 +843,103 @@ class TestContractDraftTerms(_ContractSetCase):
     # What the pack does not print stays editable.
     ok(self, self.update_contract(tenant_id, contract_id, {"contract_terms": {
       **self.TERMS_C, "fees": "EUR 9", "payment_days": 10, "liability_cap_eur": 1, "node_terms": {"Node-C": {"role": "storage"}}}}))
+
+
+class TestInternalAuthorityRecords(_ContractSetCase):
+  """RM-382: an internal authority record takes the contract's place, from draft to launch."""
+
+  OTHER = {**AUTHORIZER, "name": "Radu Pop"}
+
+  def internal_tenant(self, **item):
+    """A tenant activated on a signed record with one signed engagement: (tenant_id, engagement_id)."""
+    draft_id = self.create()["draft_id"]
+    ok(self, self.update(draft_id, {**INTERNAL, "display_name": "Acme SRL", "domain_id": "acme", "legal": dict(LEGAL),
+                                    "items": {"contract": {"effective_from": "2026-10-01", **item}}, "nodes": OWN_NODE,
+                                    "contract_terms": {**TERMS, "node_terms": {
+                                      OWN_NODE[0]["node_address"]: TERMS["node_terms"]["Node-A"]}}}))
+    ok(self, self.generate(draft_id, snapshot=internal_snapshot(OWN_NODE)))
+    ok(self, self.upload(draft_id))
+    child = self.child(draft_id)["engagement_draft_id"]
+    self.fill(child)
+    refused(self, self.generate_pack_raw(child, self.pack_snapshot(child)), 409, "draft_changed")  # the two-party pack
+    ok(self, self.upload_pack(child))  # RM-382: signed, but no pack was generated for this record
+    result = self.plugin.get_engagement_draft(self.actor, child)
+    self.assertIn("item:engagement_pack_stale", ok(self, result)["completeness"]["missing"])
+    ok(self, self.update_child(child, {"document": {"state": "missing"}}))
+    self.generate_pack(child, snapshot=self.pack_snapshot(child, **INTERNAL))
+    ok(self, self.upload_pack(child))
+    request_id = str(uuid4())
+    ok(self, self.activate(draft_id, request_id))
+    tenant_id = ok(self, self.plugin.activate_tenant(self.actor, request_id))["tenantId"]
+    ok(self, self.plugin.close_tenant_draft(self.actor, draft_id))
+    engagement_id = ok(self, self.plugin.activate_engagement_draft(self.actor, child))["engagementId"]
+    self.store.grant("acme.admin", tenant_id)
+    return tenant_id, engagement_id
+
+  def test_an_engagement_of_an_internal_tenant_launches_under_the_record(self):
+    tenant_id, engagement_id = self.internal_tenant()
+    self.admission_service().resolve_execution_admission(self.actor, tenant_id, engagement_id, "ea_1")
+    engagement = ok(self, self.plugin.get_engagement(self.actor, tenant_id, engagement_id))["engagement"]
+    self.assertEqual(engagement["contractSha256"], self.tenant_row(tenant_id)["contract"]["sha256"])
+
+  def test_the_records_term_gates_the_launch(self):
+    tenant_id, engagement_id = self.internal_tenant(effective_until="2026-10-10")
+    with self.assertRaises(AdministrationDenied) as denied:
+      self.admission_service().resolve_execution_admission(self.actor, tenant_id, engagement_id, "ea_1")
+    self.assertEqual(denied.exception.error, "contract_expired")
+
+  def test_another_authorizer_makes_a_contract_drafts_pack_stale(self):
+    tenant_id, _ = self.internal_tenant()
+    contract_id = ok(self, self.contract_draft(tenant_id))["contract_id"]
+    plan = self.stored_contract(tenant_id, contract_id)["nodes"]
+    draft = ok(self, self.generate_contract(tenant_id, contract_id, snapshot=internal_snapshot(plan)))
+    self.assertNotIn("item:contract_stale", draft["completeness"]["missing"])
+    draft = ok(self, self.update_contract(tenant_id, contract_id, {"testing_authorizer": self.OTHER}))
+    self.assertIn("item:contract_stale", draft["completeness"]["missing"])
+
+  def test_an_amendment_keeps_the_basis_and_may_name_another_authorizer(self):
+    tenant_id, _ = self.internal_tenant()
+    draft = ok(self, self.contract_draft(tenant_id))
+    contract_id = draft["contract_id"]
+    self.assertEqual((draft["authority_basis"], draft["testing_authorizer"]), ("internal_authority", AUTHORIZER))
+    listed, = ok(self, self.plugin.list_tenant_contract_drafts(self.actor, tenant_id))
+    self.assertEqual(listed["authority_basis"], "internal_authority")
+    refused(self, self.update_contract(tenant_id, contract_id, {"authority_basis": "contract"}), 400, "invalid_request")
+    blank = ok(self, self.update_contract(tenant_id, contract_id, {"testing_authorizer": {}}))
+    self.assertIn("field:testing_authorizer.name", blank["completeness"]["missing"])
+    ok(self, self.update_contract(tenant_id, contract_id, {"testing_authorizer": self.OTHER}))
+    record = {"authority_basis": "internal_authority", "testing_authorizer": self.OTHER}
+    refused(self, self.generate_contract(tenant_id, contract_id), 409, "draft_changed")  # a two-party contract
+
+    # A replacement engagement picks the pending record: its pack names that record's authorizer.
+    replaces, = [row["engagement_id"] for row in self.repo.list_engagements(tenant_id)]
+    child = ok(self, self.plugin.create_engagement_draft(self.actor, tenant_id, str(uuid4()), "Pack",
+                                                         supersedes=replaces))["engagement_draft_id"]
+    ok(self, self.update_child(child, {**COMPLETE, "contract_id": contract_id}))  # it copied the assets
+    refused(self, self.generate_pack_raw(child, self.pack_snapshot(child, **INTERNAL)), 409, "draft_changed")
+    self.generate_pack(child, snapshot=self.pack_snapshot(child, **record))
+    ok(self, self.update_contract(tenant_id, contract_id, {"testing_authorizer": AUTHORIZER}))
+    self.assertIn("item:engagement_pack_stale",
+                  ok(self, self.plugin.get_engagement_draft(self.actor, child))["completeness"]["missing"])
+    ok(self, self.update_contract(tenant_id, contract_id, {"testing_authorizer": self.OTHER}))
+    ok(self, self.upload_pack(child))
+    refused(self, self.update_contract(tenant_id, contract_id, {"testing_authorizer": AUTHORIZER}),
+            409, "contract_draft_in_use")
+
+    # The prefilled terms came from c_1; this record changes no node, so they still cover the plan.
+    snapshot = internal_snapshot(self.stored_contract(tenant_id, contract_id)["nodes"], **record)
+    ok(self, self.generate_contract(tenant_id, contract_id, snapshot=snapshot))
+    ok(self, self.upload_contract(tenant_id, contract_id))
+    refused(self, self.update_contract(tenant_id, contract_id, {"testing_authorizer": AUTHORIZER}), 409, "terms_locked")
+    ok(self, self.plugin.activate_tenant_contract(self.actor, tenant_id, contract_id))
+    tenant = self.tenant_row(tenant_id)
+    self.assertEqual(tenant["contracts"][contract_id]["testing_authorizer"], self.OTHER)
+    self.assertEqual(tenant["testing_authorizer"], AUTHORIZER)  # the first record's, unchanged
+    read = ok(self, self.plugin.get_tenant_contract(self.actor, tenant_id, contract_id))
+    self.assertEqual((read["authority_basis"], read["testing_authorizer"]), ("internal_authority", self.OTHER))
+    detail = ok(self, self.plugin.get_tenant(self.actor, tenant_id))
+    self.assertEqual({entry["authorityBasis"] for entry in detail["contracts"]}, {"internal_authority"})
+
+
+if __name__ == "__main__":
+  unittest.main()
