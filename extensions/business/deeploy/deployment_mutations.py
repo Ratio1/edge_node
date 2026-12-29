@@ -501,7 +501,7 @@ class _DeploymentMutationsMixin:
         history[original["operation_id"]] = original  # The shared history reader preserves the original signing bytes.
     return list(history.values()), adopted, missing
 
-  def _stop_handoff_attempts(self, deletion, plan, *, parallel_retirements=None):
+  def _stop_handoff_attempts(self, deletion, plan, *, parallel_retirements=None, confirmed_retirements=None):
     """Abort individually tracked attempts on behalf of an explicitly authorized whole-job delete.
 
     Parameters
@@ -510,6 +510,8 @@ class _DeploymentMutationsMixin:
       Signed delete and its immutable per-worker source bindings.
     parallel_retirements : set, optional
       Receives workers whose exact historical STOP runs alongside their canonical retirement.
+    confirmed_retirements : set, optional
+      Receives canonical workers with a complete signed retirement of the exact prior deployment.
 
     Returns
     -------
@@ -566,7 +568,13 @@ class _DeploymentMutationsMixin:
         if source.get("coordinator") != deletion["coordinator"]:
           if not failed_force or not canonical_delete_covers_retirement(deletion, plan, node, source, binding):
             pending.add(node)
-          continue  # The fresh canonical retirement supplies proof for this exact foreign predecessor.
+          elif confirmed_retirements is not None and binding["expected_operation_id"]:
+            receipt = self._node_operation_reports(source, "retire").get(node, {})
+            if (receipt.get("job_id") == deletion["job_id"]
+                and receipt.get("retired_operation_id") == binding["expected_operation_id"]
+                and report_confirms_retirement(receipt, source["previous_instances"][node])):
+              confirmed_retirements.add(node)  # A late worker receipt may prove the same deployment already stopped.
+          continue  # Otherwise the fresh canonical retirement must still supply proof for this exact predecessor.
         if binding.get("published_previous") or source["blocked_phase"] == "retiring_previous":
           continue  # The worker is untracked. Its job/revision-preconditioned fresh retirement follows below.
         attempt = "deploy" if source["blocked_phase"] == "stopping_failed_rollout" else "restore"
@@ -675,10 +683,11 @@ class _DeploymentMutationsMixin:
       started = self.time()
       operation.update(retirement_started_at=started, deadline=started + self.cfg_deployment_readiness_timeout)
       self._save_operation(operation)
-    parallel_retirements = set()
-    pending = self._stop_handoff_attempts(operation, plan, parallel_retirements=parallel_retirements)
+    parallel_retirements, confirmed_retirements = set(), set()
+    pending = self._stop_handoff_attempts(operation, plan, parallel_retirements=parallel_retirements,
+                                          confirmed_retirements=confirmed_retirements)
     reports = self._node_operation_reports(operation, "retire")
-    needs_retirement = set(plan["previous_configs"])
+    needs_retirement = set(plan["previous_configs"]) - confirmed_retirements
     exact_nodes = operation.get("handoff_retirements", {})
     if operation.get("failed_force_delete") is True:
       # Each noncanonical target is covered by its own authenticated, attempt-scoped STOP.

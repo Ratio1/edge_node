@@ -701,13 +701,34 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
           retained_worker=True, target_stops_first=target_stops_first,
         )
 
-  def test_delete_waits_for_expired_retirement_and_failed_force_target(self, *, retained_worker=False, target_stops_first=False):
+  def test_delete_uses_the_retained_workers_exact_late_retirement(self):
+    """Use worker proof for the displaced canonical attempt after Delete admission.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      The signed previous-attempt retirement and the failed deploy stop together release the job.
+
+    Examples
+    --------
+    >>> case.test_delete_uses_the_retained_workers_exact_late_retirement()  # doctest: +SKIP
+    """
+    self.test_delete_waits_for_expired_retirement_and_failed_force_target(
+      retained_worker=True, target_stops_first=True, historical_retirement=True,
+    )
+
+  def test_delete_waits_for_expired_retirement_and_failed_force_target(
+      self, *, retained_worker=False, target_stops_first=False, historical_retirement=False):
     """Require both canonical retirement and scoped failed Force shutdown.
 
     Parameters
     ----------
-    retained_worker, target_stops_first : bool, optional
-      Reuse the canonical worker and select the order of the two confirmations.
+    retained_worker, target_stops_first, historical_retirement : bool, optional
+      Reuse the canonical worker, select the confirmation order and use the exact earlier retirement receipt.
 
     Returns
     -------
@@ -795,11 +816,38 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     grant_key = REVISIONS, f"7|{force['operation_id']}:deploy"
     self.assertFalse(self.state.secrets[grant_key].get("revoked", False))
     revision = "target_revision" if second_attempt == "deploy" else "previous_revision"
-    report(self.state, dict(second, **{revision: second[revision] - 1}), second_attempt, "stopped")
+    if historical_retirement:
+      second = retired
+      report(self.state, second, second_attempt, "stopped")
+      receipt = self.state.public[NODE_OPERATIONS_HKEY, f"{SAVED}|retire"]
+      receipt.update(job_id=7, retired_operation_id=force["operation_id"])
+      Engine(SAVED).sign(receipt)  # Correct job and revision, but retired a different operation.
+    else:
+      report(self.state, dict(second, **{revision: second[revision] - 1}), second_attempt, "stopped")
     self.new._advance_delete_operation(deletion)
-    self.assertEqual(self.state.public[POINTERS, "7"], pointer)  # Reject a different target revision's STOP.
+    self.assertEqual(self.state.public[POINTERS, "7"], pointer)  # Reject proof for a different revision or attempt.
     commands_before_confirmation = len(self.new.commands)
     report(self.state, second, second_attempt, "stopped")
+    if historical_retirement:
+      current_key = NODE_OPERATIONS_HKEY, f"{SAVED}|retire"
+      receipt = self.state.public[current_key]
+      receipt.update(job_id=7, retired_operation_id=pointer["operation_id"])
+      Engine(SAVED).sign(receipt)  # Now the worker independently confirms the exact canonical attempt.
+      for change in (dict(revision=receipt["revision"] - 1), dict(instances=[])):
+        invalid = dict(receipt, **change)
+        Engine(SAVED).sign(invalid)
+        self.state.public[current_key] = invalid
+        self.new._advance_delete_operation(deletion)
+        self.assertEqual(self.state.public[POINTERS, "7"], pointer)
+      self.state.public[NODE_OPERATIONS_HKEY, f"{SAVED}|retire|earlier"] = receipt
+      newer = dict(receipt, status="stopping", sequence=receipt["sequence"] + 1)
+      Engine(SAVED).sign(newer)
+      self.state.public[current_key] = newer  # The new signed observation supersedes the older stopped report.
+      self.new._advance_delete_operation(deletion)
+      self.assertEqual(self.state.public[POINTERS, "7"], pointer)
+      verified = dict(receipt, sequence=newer["sequence"] + 1)
+      Engine(SAVED).sign(verified)
+      self.state.public[current_key] = verified
     self.new._advance_delete_operation(deletion)
     self.assertEqual(len(self.new.commands), commands_before_confirmation)  # The exact STOP already confirms the abandoned target.
     self.assertTrue(self.state.public[POINTERS, "7"]["deleted"])
