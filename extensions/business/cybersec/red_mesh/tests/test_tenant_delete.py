@@ -5,7 +5,9 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from extensions.business.cybersec.red_mesh.tenancy import document_checks
 from .signed_pdf_fixture import signed_variant
+from .test_tenant_drafts import ok
 from .asset_fixture import pick, register_asset
 from .engagement_fixture import legacy_document, legacy_plugin_engagement
 from .test_tenant_administration import FakeAdministrationStore
@@ -112,6 +114,21 @@ class TestTenantDelete(unittest.TestCase):
       "tenant_id": self.tenant, "actor": "creator", "engagements": 1, "integrations": 0, "assets": 2,
       "nodeAssignments": 0, "assessments": 0, "documents": 3})])
     self.refused(self.plugin.delete_tenant(self.actor, self.tenant), 404, "not_found")
+
+  def test_delete_removes_the_content_check_records(self):
+    store = self.plugin._execution_service().store
+    engagement_id = store.list_engagements(self.tenant)[0]["engagement_id"]
+    result = {"status": "checked", "profile": "authorization", "found": [], "missing": ["exclusions"],
+              "targets_found": [], "targets_missing": ["192.0.2.10"]}
+    document_checks.record_result(store, self.tenant, engagement_id, "a" * 64, "other", result)
+    # Under draft ids: an open draft's records, and those an activation could not move.
+    opened = ok(self, self.plugin.create_engagement_draft(self.actor, self.tenant, str(uuid4()), "Open"))
+    for draft_id in (opened["engagement_draft_id"], "ted_" + engagement_id[3:]):
+      document_checks.record_result(store, draft_id, draft_id, "b" * 64, "other", result)
+    self.assertTrue({"document_check", "document_scope_check"} <= set(self.tenancy_rows()))
+    self.remove_members()
+    self.assertTrue(self.plugin.delete_tenant(self.actor, self.tenant)["success"])
+    self.assertEqual({"document_check", "document_scope_check"} & set(self.tenancy_rows()), set())
 
   def test_a_retired_integration_row_is_left_to_the_start_up_cleanup_and_the_count_stays_zero(self):
     # RM-139: the kind is retired, so the delete never reads or counts it; the deployed Navigator
