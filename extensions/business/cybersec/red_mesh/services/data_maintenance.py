@@ -75,7 +75,7 @@ _PER_JOB = (
 _TENANCY_KINDS = ("tenant", "receipt", "domain", "tenant_node", "engagement", "tenant_draft",
                   "engagement_draft", "super_tenant_profile", "tenant_asset", "tenant_contract_draft",
                   "super_tenant_branding", "super_tenant_integration", "account_profile",
-                  "supporting_document", "node_operator")
+                  "supporting_document", "node_operator", "document_check", "document_scope_check")
 # Graybox credentials that job configs held inline before they moved to an encrypted secret file.
 # Such a config is stored under the engine's fixed default secret, so its bytes are as good as
 # plaintext: it is withheld from the backup (owner, 2026-09-29: no plaintext credential leaves the node).
@@ -472,6 +472,11 @@ class Inventory:
       else:
         present = any(k == "tenant_draft" and i == [parent["draft_id"]] and v is not None
                       for _, k, i, v in self._tenancy_fields())
+      return (CURRENT, "") if present else (ORPHAN, "parent_gone")
+    if kind in ("document_check", "document_scope_check") and ids[0].startswith("ted_"):
+      # RM-111: before activation the scope is the engagement draft, not a tenant.
+      present = any(k == "engagement_draft" and i == [ids[0]] and v is not None
+                    for _, k, i, v in self._tenancy_fields())
       return (CURRENT, "") if present else (ORPHAN, "parent_gone")
     if kind in ("tenant", "receipt"):
       if not isinstance(row.get("contract"), dict) or not isinstance(row.get("legal"), dict):
