@@ -462,11 +462,19 @@ def normalize_document_labels(kind, title, comment):
   return {"kind": kind, "title": title, "comment": comment}
 
 
+def signed_flag(ref):
+  """RM-410. `{"changed_after_signing": True}` when a file reference or row carries the label, else nothing: a clean
+  file and one stored before the label carry no key."""
+  return {"changed_after_signing": True} if ref.get("changed_after_signing") is True else {}
+
+
 def valid_doc_ref(value, *, labels=False, stored=False):
   """`labels`: the RM-107 kind, title and comment ride on the reference (an uploaded document, not
   yet numbered). `stored` accepts extra keys: a later release (RM-068) may add some to a document it
   wrote."""
   keys = {*_DOC_TEXT, "sha256", "size_bytes", *(_DOCUMENT_LABELS[1:] if labels else ())}
+  if isinstance(value, dict):
+    keys |= set(signed_flag(value))
   if not (isinstance(value, dict) and (set(value) >= keys if stored else set(value) == keys)
           and all(isinstance(value[key], str) and value[key] for key in _DOC_TEXT)
           and valid_digest(value["sha256"])

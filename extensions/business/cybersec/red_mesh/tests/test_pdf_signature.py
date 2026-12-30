@@ -219,22 +219,21 @@ class TestVerifySignedPdf(unittest.TestCase):
       with self.subTest(label):
         self.assertEqual(refusal(verify_signed_pdf, raw), (400, "document_signature_invalid"))
 
-  def test_what_is_appended_after_the_last_signature_is_not_part_of_the_document(self):
+  def test_the_document_is_the_upload_and_its_signed_part_is_marked(self):
     signed = fx.build_signed(fx.build_classic())
-    for label, raw in (
-        ("nothing", signed),
-        ("validation data", fx.add_validation_data(signed)),
-        ("a document timestamp", fx.add_document_timestamp(signed)),
-        ("a damaged document timestamp", fx.damage_last_signature(fx.add_document_timestamp(signed))),
-        ("a trailing comment", signed + b"% appended\n"),
-        ("an unlisted object", fx.add_unlisted_object(signed)),
-        ("an object only a rebuilding reader finds", fx.add_rebuild_only_object(signed)),
-        ("/XRefStm disagreeing with the table", fx.swap_page_through_xref_stream(signed, table_keeps_page=True))):
+    for label, raw in (("nothing", signed), ("validation data", fx.add_validation_data(signed)),
+                       ("a document timestamp", fx.add_document_timestamp(signed))):
       with self.subTest(label):
         signers, document = verify_signed_document(validate_document("c.pdf", b64(raw)))
-        self.assertEqual(document.raw, signed)
-        self.assertEqual((document.sha256_hex, document.size_bytes), (hashlib.sha256(signed).hexdigest(), len(signed)))
-        self.assertEqual(len(signers), 1)
+        self.assertEqual((document.raw, document.sha256_hex, document.size_bytes),
+                         (raw, hashlib.sha256(raw).hexdigest(), len(raw)))
+        self.assertEqual(document.signed_part, signed)
+        self.assertEqual((len(signers), document.changed_after_signing), (1, False))
+
+  def test_text_appended_after_signing_is_kept_and_flagged(self):
+    raw = fx.build_signed(fx.build_classic()) + b"% appended\n"
+    _, document = verify_signed_document(validate_document("c.pdf", b64(raw)))
+    self.assertEqual((document.raw, document.changed_after_signing), (raw, True))
 
   def test_content_a_second_signer_slips_in_before_signing_is_refused(self):
     first = fx.build_signed(fx.build_classic(), common_name="Client")
@@ -476,16 +475,18 @@ class TestAgreementUploadGate(unittest.TestCase):
         self.assertEqual(document_signer(self.documents, bound), self.signer)
         self.assertEqual(self.documents.envelopes[ref["ref"]]["signer"], self.signer)
 
-  def test_only_the_signed_part_of_an_agreement_is_stored(self):
+  def test_an_agreement_is_stored_as_uploaded(self):
     raw = fx.add_validation_data(self.signed)
     for label, upload in self.uploads().items():
       with self.subTest(label):
         ref = upload(raw)
         stored = self.documents.envelopes[ref["ref"]]
-        self.assertEqual(base64.b64decode(stored["content_b64"]), self.signed)
+        self.assertEqual(base64.b64decode(stored["content_b64"]), raw)
         for record in (ref, stored):
-          self.assertEqual((record["sha256"], record["size_bytes"]),
-                           (hashlib.sha256(self.signed).hexdigest(), len(self.signed)))
+          self.assertEqual((record["sha256"], record["size_bytes"]), (hashlib.sha256(raw).hexdigest(), len(raw)))
+        self.assertNotIn("signed_sha256", ref)
+        if label != "agreement document":  # the contract store records what the duplicate guards compare
+          self.assertEqual(stored["signed_sha256"], hashlib.sha256(self.signed).hexdigest())
 
   def test_an_unsigned_pdf_or_an_image_is_refused_before_anything_is_stored(self):
     for label, upload in self.uploads().items():

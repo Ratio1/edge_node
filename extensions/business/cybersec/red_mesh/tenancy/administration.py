@@ -28,7 +28,7 @@ from .integrations import integration_ids, valid_integration_id
 from .engagements import (MAX_ENGAGEMENT_DOCUMENTS, SUSPEND_STATE_KEYS, EngagementInvalid, document_id_for, engagement_hash,
                           engagement_id_for, normalize_asset_requests,
                           normalize_context, asset_scope, with_scope,
-                          asset_allows_unauthenticated, build_engagement_assets, check_credential_attempts, credential_attempts_of, normalize_engagement_assets, valid_doc_ref, valid_engagement_id,
+                          asset_allows_unauthenticated, build_engagement_assets, check_credential_attempts, credential_attempts_of, normalize_engagement_assets, signed_flag, valid_doc_ref, valid_engagement_id,
                           ROE_RECORD_KEYS, check_conditional_cleared, is_conditional, normalize_declared_source_ips, normalize_exclusions,
                           normalize_local_window, normalize_window_tz, stop_all_generation, target_excluded,
                           HOST_CREDENTIALS, WINRM_UNSUPPORTED, host_credential_of, host_credential_view,
@@ -209,9 +209,21 @@ def _contract_sha256s(tenant):
     block["contract"]["sha256"] for block in _contract_blocks(tenant).values()]
 
 
+def _refuse_same_contract(tenant, document, signed_hashes):
+  """RM-410. `contract_in_use` when `document` is one of the tenant's contracts: the same file, or the same signed
+  part under other validation data. `signed_hashes` `{file sha256: signed-part sha256}` was read outside the lock and
+  must cover all of them."""
+  existing = _contract_sha256s(tenant)
+  hashes = signed_hashes or {}
+  if not {*existing, document["sha256"]} <= set(hashes):
+    raise AdministrationDenied(409, "draft_changed")
+  if {document["sha256"], hashes[document["sha256"]]} & {value for sha in existing for value in (sha, hashes[sha])}:
+    raise AdministrationDenied(409, "contract_in_use")
+
+
 def _valid_contract(value):
   return (isinstance(value, dict)
-          and set(value) == {*_CONTRACT_TEXT_FIELDS, "sha256", "size_bytes"}
+          and set(value) == {*_CONTRACT_TEXT_FIELDS, "sha256", "size_bytes", *signed_flag(value)}
           and all(isinstance(value[key], str) and value[key] for key in _CONTRACT_TEXT_FIELDS)
           and isinstance(value["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", value["sha256"]) is not None
           and type(value["size_bytes"]) is int and value["size_bytes"] > 0)
@@ -1489,7 +1501,7 @@ class TenantAdministrationService:
   @staticmethod
   def _engagement_document(ref):
     return {"sha256": ref["sha256"], "filename": ref["filename"], "mime": ref["mime"],
-            "sizeBytes": ref["size_bytes"], "uploadedAt": ref["uploaded_at"]}
+            "sizeBytes": ref["size_bytes"], "uploadedAt": ref["uploaded_at"], **signed_flag(ref)}
 
   def _engagement_status(self, row):
     """RM-248: the lifecycle state on the backend clock: revoked, expired, scheduled, suspended, active."""
@@ -4575,7 +4587,15 @@ class TenantAdministrationService:
     return {"accountId": account.account_id}
 
   @_endpoint
-  def attach_tenant_contract_document(self, actor, tenant_id, contract_id, document):
+  def tenant_contract_refs(self, actor, tenant_id):
+    """RM-410. The stored file reference of every contract of the tenant, for the duplicate guards."""
+    tenant, _ = self._platform_tenant(actor, tenant_id)
+    contract = tenant.get("contract")
+    return ([dict(contract)] if _valid_contract(contract) else []) + [
+      dict(block["contract"]) for block in _contract_blocks(tenant).values()]
+
+  @_endpoint
+  def attach_tenant_contract_document(self, actor, tenant_id, contract_id, document, signed_hashes=None):
     """Bind an uploaded signed copy (`store_tenant_contract_document`) and sign the draft. Answers
     the row and the ref the slot held before, whose file the plugin deletes after this write."""
     tenant, account = self._platform_tenant(actor, tenant_id)
@@ -4585,8 +4605,7 @@ class TenantAdministrationService:
     # The same bytes as another contract of the tenant would make two contracts share a sha256,
     # which readers resolve by: refused as in use (a fresh upload has a fresh ref, so the ref scan
     # alone would let it through).
-    if document["sha256"] in _contract_sha256s(tenant):
-      raise AdministrationDenied(409, "contract_in_use")
+    _refuse_same_contract(tenant, document, signed_hashes)
     replaced = previous["document"]
     if replaced is not None and self._draft_named(tenant_id, contract_id):
       raise AdministrationDenied(409, "contract_draft_in_use")
@@ -4630,7 +4649,7 @@ class TenantAdministrationService:
     return {"contract_id": contract_id}
 
   @_endpoint
-  def activate_tenant_contract(self, actor, tenant_id, contract_id, documents=None, copies=None):
+  def activate_tenant_contract(self, actor, tenant_id, contract_id, documents=None, copies=None, signed_hashes=None):
     """One further contract's activation (`tenant-contracts.md` 11-11b). `documents` and `copies` (the packs
     of each engagement draft picking this contract) are as the plugin verified them outside this lock.
     Every check runs before the first write; the writes follow in order, each skipped when done:
@@ -4659,8 +4678,7 @@ class TenantAdministrationService:
       if uploader is None or not uploader.active or not holds_platform_role(uploader):
         raise AdministrationDenied(400, "contract_invalid")
     self._refuse_documents_in_use({row["document"]["ref"], row["generated"]["ref"]}, exclude=(tenant_id, contract_id))
-    if row["document"]["sha256"] in _contract_sha256s(tenant):
-      raise AdministrationDenied(409, "contract_in_use")
+    _refuse_same_contract(tenant, row["document"], signed_hashes)
     # RM-249: a revision replaces the contract in force; the replaced one is archived, and its
     # engagements take no new pass. A draft with no `supersedes` is not an amendment.
     replaced = {}
