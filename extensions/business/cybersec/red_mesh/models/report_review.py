@@ -63,6 +63,7 @@ class ReportReviewState:
   reviewed_filename: str | None = None
   reviewed_size: int | None = None
   reviewed_at: str | None = None
+  reviewed_changed_after_signing: bool | None = None  # RM-410: only ever True or absent
 
   def to_dict(self) -> dict:
     return _strip_none(asdict(self))
@@ -97,6 +98,7 @@ class ReportReviewState:
       reviewed_filename=_optional_text(payload.get("reviewed_filename")),
       reviewed_size=_int_at_least_zero(payload["reviewed_size"]) if type(payload.get("reviewed_size")) is int else None,
       reviewed_at=_optional_text(payload.get("reviewed_at")),
+      reviewed_changed_after_signing=True if payload.get("reviewed_changed_after_signing") is True else None,
     )
 
 

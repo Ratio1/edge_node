@@ -311,7 +311,7 @@ def _matched_download(owner, raw, job_id, pass_nr, tenant_id, timeout=None):
 
 _PUBLIC_FIELDS = ("job_id", "pass_nr", "revision", "sha256", "size_bytes", "filename", "signers", "uploaded_by",
                   "uploaded_at", "identified_by", "unchanged", "download_recorded", "matched_by", "matched_at",
-                  "anchor_state")
+                  "anchor_state", "changed_after_signing")
 
 
 def _live_anchor_states(owner, tenant_id, listed):
@@ -404,11 +404,14 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
              "identified_by": identity["identified_by"], "unchanged": identity["unchanged"],
              "download_recorded": matched is not None, "request_id": request_id or "", "anchor_state": "pending",
              "launcher": job_specs.get("launcher")}
+      if document.changed_after_signing:
+        row["changed_after_signing"] = True
       if matched:
         row.update(matched_by=matched.get("actor"), matched_at=matched.get("at"))
       envelope = {"kind": KIND, "job_id": job_id, "pass_nr": pass_nr, "sha256": document.sha256_hex,
                   "filename": document.filename, "mime": document.mime, "size_bytes": document.size_bytes,
-                  "content_b64": base64.b64encode(document.raw).decode("ascii")}
+                  "content_b64": base64.b64encode(document.raw).decode("ascii"),
+                  "changed_after_signing": document.changed_after_signing}
       filed = {row["cid"] for row in _job_rows(owner, job_id) if isinstance(row.get("cid"), str)}  # read before the put: the store may be down when the write fails
       if ledger is not None:
         ledger.checkpoint()
@@ -432,7 +435,8 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
         owner._log_audit_event("signed_report_stored", {"job_id": job_id, "pass_nr": pass_nr, "revision": revision})
   if not replayed or write:  # a pure replay leaves a pending anchor to the sweep: anchoring writes the row
     row = _anchor_row(owner, row)  # outside the lock: the anchor may wait on the network
-  return {"status": "ok", **({"idempotent_replay": True} if replayed else {}), **_public(row), **({"unchanged": True} if duplicate or request_id in row.get("request_ids", ()) else {})}  # an alias id always answered a re-upload of the same bytes
+  return {"status": "ok", **({"idempotent_replay": True} if replayed else {}), **_public(row),
+          "changed_after_signing": document.changed_after_signing, **({"unchanged": True} if duplicate or request_id in row.get("request_ids", ()) else {})}  # an alias id always answered a re-upload of the same bytes
 
 
 def _unanchored(row):
@@ -620,7 +624,9 @@ def read_signed_report(owner, documents, job_id, pass_nr, revision, *, tenant_id
     envelope = _file_bytes(documents, {"cid": review.reviewed_cid, "sha256": review.reviewed_sha256})
     if envelope is None:
       return refusal("report_file_unavailable")
-    return {"status": "ok", **_public(row), "sha256": review.reviewed_sha256, "size_bytes": review.reviewed_size,
+    original = {key: value for key, value in _public(row).items() if key != "changed_after_signing"}  # not this file's
+    return {"status": "ok", **original, **({"changed_after_signing": True} if review.reviewed_changed_after_signing else {}),
+            "sha256": review.reviewed_sha256, "size_bytes": review.reviewed_size,
             "filename": review.reviewed_filename, "variant": "reviewed", "hasReviewed": True,
             "content_b64": envelope["content_b64"]}
   envelope = _file_bytes(documents, row)

@@ -10,6 +10,7 @@ import hashlib
 from ..tenancy.ports import DocumentStoreError
 from ..tenancy.super_tenant_branding import LOGO_FORMATS, LOGO_MAX_BYTES, LOGO_MAX_HEIGHT, LOGO_MAX_WIDTH
 from .authorization_upload import AuthorizationUploadError, validate_document
+from ..tenancy.engagements import signed_flag
 from .pdf_signature import NOT_PDF, SignatureRefused, log_refusal, verify_signed_document
 
 CONTRACT_KIND = "redmesh_tenant_contract"
@@ -226,8 +227,9 @@ def _store(documents, filename, content_b64, uploaded_by, now_fn, *, refusal, en
     envelope["signer"] = signer
     # RM-410: the same signed contract with other validation data is the same contract (`signed_hashes`).
     envelope["signed_sha256"] = hashlib.sha256(document.signed_part).hexdigest()
+    envelope["changed_after_signing"] = document.changed_after_signing
   ref = documents.put(envelope)
-  return {"store": documents.name, "ref": ref, **{key: envelope[key] for key in _REF_FIELDS}}
+  return {"store": documents.name, "ref": ref, **{key: envelope[key] for key in _REF_FIELDS}, **signed_flag(envelope)}
 
 
 def signed_hashes(documents, contracts):
@@ -316,7 +318,7 @@ def _resolve(documents, ref, refusal):
     raise ContractRefused(400, refusal)
   binding = {key: envelope.get(key) for key in _UNBOUND}
   binding["document_kind"] = envelope.get("document_kind", "contract")
-  return {"store": documents.name, "ref": ref, **{key: envelope[key] for key in _REF_FIELDS}}, binding
+  return {"store": documents.name, "ref": ref, **{key: envelope[key] for key in _REF_FIELDS}, **signed_flag(envelope)}, binding
 
 
 def read_branding_logo(documents, logo):

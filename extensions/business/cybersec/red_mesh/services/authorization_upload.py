@@ -100,6 +100,7 @@ class ValidatedDocument:
   size_bytes: int
   sha256_hex: str
   signed_size: int = 0    # RM-410: where the last signature ends, set by the signature check; 0 before it
+  changed_after_signing: bool = False  # RM-410: what follows it is not proven harmless; set with `signed_size`
 
   @property
   def signed_part(self) -> bytes:

@@ -169,10 +169,13 @@ class TestIdentification(unittest.TestCase):
           document = checked_upload(*args)
         self.assertEqual((document.raw, document.sha256_hex, document.size_bytes, document.signed_part),
                          (whole, sha(whole), len(whole), signed))
-        self.assertEqual(checked_upload(base64.b64encode(add_info(signed, claim)).decode(), "r.pdf",
-                                        *([lambda raw: {}] if checked_upload is report_upload.check_upload else []))["error"],
-                         "document_changed_after_signing")
-    self.assertEqual(checked(add_info(nameless, claim), {})["error"], "document_changed_after_signing")
+        claimed = checked_upload(base64.b64encode(add_info(signed, claim)).decode(), "r.pdf",
+                                 *([lambda raw: {}] if checked_upload is report_upload.check_upload else []))
+        if checked_upload is report_upload.check_upload:  # what is appended names nothing
+          self.assertEqual(claimed[2]["job_id"], "job-1")
+          claimed = claimed[0]
+        self.assertEqual((claimed.signed_part, claimed.changed_after_signing), (signed, True))
+    self.assertEqual(checked(add_info(nameless, claim), {})["error"], "report_unidentified")
 
   def test_a_report_encrypted_with_an_empty_password_is_identified(self):
     from pypdf import PdfWriter

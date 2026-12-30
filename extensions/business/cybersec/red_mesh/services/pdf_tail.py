@@ -93,8 +93,6 @@ class TailRefused(Exception):
   def __init__(self, cause):
     super().__init__(cause)
     self.cause = cause
-    # A limit of the check, not a finding about the file.
-    self.unavailable = cause == "too_large"
 
 
 def _require(condition, cause):

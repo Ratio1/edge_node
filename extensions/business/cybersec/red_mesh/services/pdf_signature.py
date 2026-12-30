@@ -16,9 +16,11 @@ check the published hash against the file they hold. Accepted when:
   differently before signing (free entries for object 0 excepted, and a hybrid-reference section inside the first
   signer's signed range); no two signature fields share a value;
 - with two or more signatures, nothing after the first signed revision changes how the file is decrypted;
-- everything after the signed part is white space, validation data or a verified document timestamp that shows
-  nothing on a page, every byte of it accounted for (`pdf_tail.py`, refusal `document_changed_after_signing`), and
-  pyHanko's modification check of the whole upload agrees.
+- the whole upload shows no edit after the last signature beyond validation data and timestamps (pyHanko
+  modification level, or only timestamp fields with no area on the page changed).
+
+What follows the signed part is then labelled `changed_after_signing` unless `pdf_tail.py` proves it harmless. The
+label never refuses a file: it is decided in a second child, and anything that stops that child sets it.
 
 The check runs in a child process (this file, as a script) with a time and a memory limit, because hostile input
 can make the parser loop or grow. Every refusal logs its cause, without document content.
@@ -43,8 +45,6 @@ NOT_SIGNED = "document_not_signed"
 INVALID = "document_signature_invalid"
 # RM-404: a second signature on a file whose first one certified it against any change.
 CERTIFIED_NO_CHANGES = "document_certified_no_changes"
-# RM-410: something after the last signature that is not validation data or a document timestamp.
-CHANGED_AFTER_SIGNING = "document_changed_after_signing"
 UNAVAILABLE = "signature_check_unavailable"
 
 MAX_PDF_BYTES = 20 * 1024 * 1024
@@ -53,6 +53,7 @@ MAX_DOCUMENT_BYTES = 64 * 1024 * 1024
 MAX_SIGNATURES = 10
 SUBJECT_MAX = 256
 CHECK_SECONDS = 20
+TAIL_SECONDS = 10
 CHECK_MEMORY_BYTES = 1536 * 1024 * 1024  # address space of the child
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _STREAM = re.compile(rb"stream\r?\n")
@@ -289,23 +290,52 @@ def _tail_rules():
   return module
 
 
-def _check_tail(raw, end, verify_timestamp):
-  """RM-410. Every byte after the signed part is explained, or the file is refused. Returns its timestamp count."""
+def _tail_cause(raw, end):
+  """RM-410. In the child: None when everything after `raw[:end]` is proven harmless (`pdf_tail.py`), else why not."""
   try:
-    return _tail_rules().check(raw, end, _open, verify_timestamp)
-  except MemoryError:
-    raise
-  except SignatureRefused as exc:
-    raise _refused(exc.cause, exc.error if exc.error == UNAVAILABLE else CHANGED_AFTER_SIGNING, exc.status_code) from None
-  except Exception as exc:  # noqa: BLE001 - whatever cannot be explained is refused
-    cause = getattr(exc, "cause", type(exc).__name__)
-    if getattr(exc, "unavailable", False):  # a limit of the check says nothing about the file
-      raise _refused(cause, UNAVAILABLE, 503) from None
-    raise _refused(cause, CHANGED_AFTER_SIGNING) from None
+    from pyhanko.sign.validation import validate_pdf_timestamp
+    from pyhanko.sign.validation.status import SignatureCoverageLevel
+    from pyhanko_certvalidator import ValidationContext
+    logging.getLogger("pyhanko").setLevel(logging.CRITICAL + 1)
+    context = ValidationContext(trust_roots=[], allow_fetching=False)
+
+    def appended(revision, ref, prefix, ends):
+      values = [(sig, sig.sig_field.raw_get("/V")) for sig in revision.embedded_signatures]
+      found = [sig for sig, value in values if (value.idnum, value.generation) == tuple(ref)]
+      if not (len(found) == 1 and _signed_end(found[0]) in ends and _gap_is_contents(prefix, found[0])):
+        raise _refused("document_timestamp")
+      status = validate_pdf_timestamp(found[0], validation_context=context)
+      if not (status.intact and status.valid and status.coverage is not None
+              and status.coverage >= SignatureCoverageLevel.ENTIRE_REVISION) or _weak_digest(found[0], status):
+        raise _refused("document_timestamp")
+
+    stamps = _tail_rules().check(raw, end, _open, appended)
+    if len(list(_open(raw[:end]).embedded_signatures)) + stamps > MAX_SIGNATURES:
+      return "too_many_signatures"
+    return None
+  except Exception as exc:  # noqa: BLE001 - whatever cannot be explained is flagged
+    return str(getattr(exc, "cause", type(exc).__name__))
+
+
+def _changed_after_signing(raw, end):
+  """RM-410. False when nothing follows the signed part or all of it is proven harmless, else True, also when the
+  check cannot finish. It only labels the upload: it never refuses one."""
+  if not raw[end:].strip(b"\x00\t\n\x0c\r "):
+    return False
+  from ..report_identify import run_child  # lazy: the child runs this file as a script, outside the package
+  try:
+    outcome = run_child(__file__, raw, TAIL_SECONDS, "tail", str(end))
+    if outcome.get("harmless") is True:
+      return False
+    cause = outcome.get("cause", "no_verdict")
+  except Exception as exc:  # noqa: BLE001 - a timeout or a child that cannot start
+    cause = type(exc).__name__
+  logger.warning("signed PDF changed_after_signing: %s", cause)
+  return True
 
 
 def _check(raw):
-  """The rules of the module docstring, in this process: `(signers, end)`, `raw[:end]` being the signed part."""
+  """The rules of the module docstring, in this process: `(signers, end)`, `raw[:end]` being the signed document."""
   try:
     from pyhanko.sign.fields import enumerate_sig_fields
     from pyhanko.sign.validation import validate_pdf_signature, validate_pdf_timestamp
@@ -352,16 +382,14 @@ def _check(raw):
       raise _refused("byte_range_gap")
     # No trust roots and no fetching: the path-building result is ignored, so nothing touches the OS store or network.
     context = ValidationContext(trust_roots=[], allow_fetching=False)
-    def verify_timestamp(sig, error=INVALID):
+    for sig in everything:
+      if sig in embedded:
+        continue
       status = validate_pdf_timestamp(sig, validation_context=context)
       # `docmdp_ok` is not read: pyHanko leaves it unset on a good document timestamp.
       if not (status.intact and status.valid and status.coverage is not None
               and status.coverage >= SignatureCoverageLevel.ENTIRE_REVISION) or _weak_digest(sig, status):
-        raise _refused("document_timestamp", error)
-
-    for sig in everything:
-      if sig not in embedded:
-        verify_timestamp(sig)
+        raise _refused("document_timestamp")
     signers = []
     for sig in embedded:
       status = validate_pdf_signature(sig, signer_validation_context=context, diff_policy=_diff_policy())
@@ -380,17 +408,8 @@ def _check(raw):
       subject = x509.load_der_x509_certificate(der).subject.rfc4514_string()
       signers.append({"fingerprint": hashlib.sha256(der).hexdigest(),
                       "subject": _CONTROL.sub(" ", subject)[:SUBJECT_MAX]})
-    if raw[end:].strip(b"\x00\t\n\x0c\r "):
-      def appended(revision, ref, prefix, ends):
-        values = [(sig, sig.sig_field.raw_get("/V")) for sig in revision.embedded_signatures]
-        found = [sig for sig, value in values if (value.idnum, value.generation) == tuple(ref)]
-        if not (len(found) == 1 and _signed_end(found[0]) in ends and _gap_is_contents(prefix, found[0])):
-          raise _refused("document_timestamp", CHANGED_AFTER_SIGNING)
-        verify_timestamp(found[0], CHANGED_AFTER_SIGNING)
-
-      if len(everything) + _check_tail(raw, end, appended) > MAX_SIGNATURES:
-        raise _refused("too_many_signatures", CHANGED_AFTER_SIGNING)
-      # A second opinion from the library on the same bytes: it must call the update harmless too.
+    if raw[end:].strip():
+      # Not the security boundary (the cut is): it only tells the uploader instead of dropping a visible edit.
       last = max(_signatures(whole), key=_signed_end)
       status = validate_pdf_signature(last, signer_validation_context=context, diff_policy=_diff_policy())
       level = status.modification_level
@@ -399,7 +418,7 @@ def _check(raw):
       stamps = {sig.field_name for sig in whole.embedded_signatures if sig.sig_object.get("/Type") == "/DocTimeStamp"}
       changed = status.diff_result.changed_form_fields if level == ModificationLevel.FORM_FILLING else set()
       if level not in (ModificationLevel.NONE, ModificationLevel.LTA_UPDATES) and not (changed and changed <= stamps and _invisible(whole, changed)):
-        raise _refused("modification_check", CHANGED_AFTER_SIGNING)
+        raise _refused("changed_after_signing")
   except SignatureRefused:
     raise
   except MemoryError:  # the child's limit, not a verdict on the signature
@@ -418,8 +437,7 @@ def _verified(raw):
   Raises `SignatureRefused`: 400 `document_not_signed` (no signature), 400 `document_signature_invalid`
   (any rule of the module docstring broken, a PDF that needs a password or a certificate, a malformed one) or 503 `signature_check_unavailable`
   (pyHanko cannot be imported, the time or memory limit, the child gave no verdict). RM-404: 400
-  `document_certified_no_changes` (a later signature broke a certification that allows no change), RM-410: 400
-  `document_changed_after_signing` (what follows the signed part is not explained). Never returns on doubt.
+  `document_certified_no_changes` (a later signature broke a certification that allows no change). Never returns on doubt.
   """
   from ..report_identify import run_child  # lazy: the child runs this file as a script, outside the package
   refused = None
@@ -449,9 +467,10 @@ def verify_signed_pdf(raw):
 
 def verify_signed_document(document):
   """`(signers, document)` for a validated upload: its bytes, size and hash as uploaded, the only ones to store, hash
-  and serve, and `signed_part` marked, the only bytes to identify it by. Raises as `_verified`."""
+  and serve, `signed_part` marked, the only bytes to identify it by, and `changed_after_signing`. Raises as
+  `_verified`."""
   signers, end = _verified(document.raw)
-  return signers, replace(document, signed_size=end)
+  return signers, replace(document, signed_size=end, changed_after_signing=_changed_after_signing(document.raw, end))
 
 
 def signed_part(raw):
@@ -484,6 +503,10 @@ def _main():
     _cap_flate_decode()
   except ImportError:  # no pyHanko: `_check` answers that
     pass
+  if sys.argv[1:2] == ["tail"]:
+    cause = _tail_cause(sys.stdin.buffer.read(), int(sys.argv[2]))
+    print(json.dumps({"harmless": True} if cause is None else {"harmless": False, "cause": cause}))
+    return
   try:
     signers, end = _check(sys.stdin.buffer.read())
     outcome = {"signers": signers, "end": end}

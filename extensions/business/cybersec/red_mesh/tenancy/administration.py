@@ -28,7 +28,7 @@ from .integrations import integration_ids, valid_integration_id
 from .engagements import (MAX_ENGAGEMENT_DOCUMENTS, SUSPEND_STATE_KEYS, EngagementInvalid, document_id_for, engagement_hash,
                           engagement_id_for, normalize_asset_requests,
                           normalize_context, asset_scope, with_scope,
-                          asset_allows_unauthenticated, build_engagement_assets, check_credential_attempts, credential_attempts_of, normalize_engagement_assets, valid_doc_ref, valid_engagement_id,
+                          asset_allows_unauthenticated, build_engagement_assets, check_credential_attempts, credential_attempts_of, normalize_engagement_assets, signed_flag, valid_doc_ref, valid_engagement_id,
                           ROE_RECORD_KEYS, check_conditional_cleared, is_conditional, normalize_declared_source_ips, normalize_exclusions,
                           normalize_local_window, normalize_window_tz, stop_all_generation, target_excluded,
                           HOST_CREDENTIALS, WINRM_UNSUPPORTED, host_credential_of, host_credential_view,
@@ -223,7 +223,7 @@ def _refuse_same_contract(tenant, document, signed_hashes):
 
 def _valid_contract(value):
   return (isinstance(value, dict)
-          and set(value) == {*_CONTRACT_TEXT_FIELDS, "sha256", "size_bytes"}
+          and set(value) == {*_CONTRACT_TEXT_FIELDS, "sha256", "size_bytes", *signed_flag(value)}
           and all(isinstance(value[key], str) and value[key] for key in _CONTRACT_TEXT_FIELDS)
           and isinstance(value["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", value["sha256"]) is not None
           and type(value["size_bytes"]) is int and value["size_bytes"] > 0)
@@ -1501,7 +1501,7 @@ class TenantAdministrationService:
   @staticmethod
   def _engagement_document(ref):
     return {"sha256": ref["sha256"], "filename": ref["filename"], "mime": ref["mime"],
-            "sizeBytes": ref["size_bytes"], "uploadedAt": ref["uploaded_at"]}
+            "sizeBytes": ref["size_bytes"], "uploadedAt": ref["uploaded_at"], **signed_flag(ref)}
 
   def _engagement_status(self, row):
     """RM-248: the lifecycle state on the backend clock: revoked, expired, scheduled, suspended, active."""

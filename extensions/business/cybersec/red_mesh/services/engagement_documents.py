@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 
 from .authorization_upload import AuthorizationUploadError, validate_document
 from .pdf_signature import NOT_PDF, log_refusal
+from ..tenancy.engagements import signed_flag
 from .tenant_contract import CONTRACT_KIND, ContractRefused, check_signed_pdf
 from ..tenancy.engagements import EngagementInvalid, normalize_document_labels
 
@@ -57,8 +58,9 @@ def store_engagement_document(documents, *, filename, content_b64, tenant_id, up
   }
   if signer is not None:
     envelope["signer"] = signer
+    envelope["changed_after_signing"] = document.changed_after_signing
   ref = documents.put(envelope)
-  return {"ref": ref, **labels, **{key: envelope[key] for key in _REF_FIELDS}}
+  return {"ref": ref, **labels, **{key: envelope[key] for key in _REF_FIELDS}, **signed_flag(envelope)}
 
 
 def resolve_engagement_document(documents, ref, *, tenant_id, uploaded_by):
@@ -85,7 +87,7 @@ def resolve_engagement_document(documents, ref, *, tenant_id, uploaded_by):
       or document.filename != envelope.get("filename") or document.mime != envelope.get("mime")
       or not isinstance(envelope.get("uploaded_at"), str) or not envelope["uploaded_at"]):
     raise ContractRefused(400, "document_invalid")
-  return {"store": documents.name, "ref": ref, **labels, **{key: envelope[key] for key in _REF_FIELDS}}
+  return {"store": documents.name, "ref": ref, **labels, **{key: envelope[key] for key in _REF_FIELDS}, **signed_flag(envelope)}
 
 
 def _pack_envelope(envelope):

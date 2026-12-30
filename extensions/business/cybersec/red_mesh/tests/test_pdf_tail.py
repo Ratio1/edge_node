@@ -9,13 +9,11 @@ from io import BytesIO
 
 from extensions.business.cybersec.red_mesh.services import pdf_signature
 from extensions.business.cybersec.red_mesh.services.authorization_upload import validate_document
-from extensions.business.cybersec.red_mesh.services.pdf_signature import (
-  SignatureRefused, verify_signed_document, verify_signed_pdf)
+from extensions.business.cybersec.red_mesh.services.pdf_signature import verify_signed_document
 
 from . import signed_pdf_fixture as fx
 
 needs_pyhanko = unittest.skipUnless(importlib.util.find_spec("pyhanko"), "pyHanko is not installed")
-REFUSED = (400, "document_changed_after_signing")
 
 
 def _trailer(pdf):
@@ -79,31 +77,34 @@ def catalog_with(pdf, entry):
 @needs_pyhanko
 class _Case(unittest.TestCase):
 
+  def cause(self, raw):
+    """Why the tail of `raw` is not proven harmless, None when it is."""
+    reader = pdf_signature._open(raw)
+    end = max(pdf_signature._signed_end(sig) for sig in pdf_signature._signatures(reader))
+    return pdf_signature._tail_cause(raw, end)
+
   def refused(self, raw, cause=None):
-    with self.assertLogs(pdf_signature.__name__, "WARNING") as logs:
-      try:
-        verify_signed_pdf(raw)
-      except SignatureRefused as exc:
-        self.assertEqual((exc.status_code, exc.error), REFUSED, exc.cause)
-      else:
-        self.fail("accepted")
+    """The tail of `raw` is not proven harmless: the upload is flagged (or develop's own check refuses it)."""
+    try:
+      found = self.cause(raw)
+    except Exception as exc:  # noqa: BLE001 - a file pyHanko cannot open is never accepted as harmless
+      found = type(exc).__name__
+    self.assertIsNotNone(found, "not flagged")
     if cause:
-      self.assertEqual(logs.records[-1].getMessage(), "signed PDF refused: " + cause)
+      self.assertEqual(found, cause)
 
   def rules_keep(self, raw, signed_size):
     """The tail rules alone: pyHanko's own diff analysis refuses these bare hand-written updates earlier."""
-    self.assertEqual(pdf_signature._check_tail(raw, signed_size, False), 0)
+    self.assertIsNone(pdf_signature._tail_cause(raw, signed_size))
 
   def rules_refuse(self, raw, signed_size, cause):
-    with self.assertRaises(SignatureRefused) as refused:
-      pdf_signature._check_tail(raw, signed_size, False)
-    self.assertEqual(refused.exception.cause, cause)
+    self.assertEqual(pdf_signature._tail_cause(raw, signed_size), cause)
 
   def kept(self, raw, signed_size):
-    """Accepted, and the document is the upload itself."""
+    """Accepted without the flag, and the document is the upload itself."""
     signers, document = verify_signed_document(validate_document("c.pdf", base64.b64encode(raw).decode()))
-    self.assertEqual((document.raw, document.size_bytes, document.sha256_hex),
-                     (raw, len(raw), hashlib.sha256(raw).hexdigest()))
+    self.assertEqual((document.raw, document.size_bytes, document.sha256_hex, document.changed_after_signing),
+                     (raw, len(raw), hashlib.sha256(raw).hexdigest(), False))
     self.assertEqual(document.signed_part, raw[:signed_size])
     return signers
 
@@ -223,19 +224,15 @@ class TestForgedAdditions(_Case):
         ("an /Encrypt entry", update(self.signed, {}, extra=b"/Encrypt %d 0 R" % self.info), None),
         ("another /Prev", update(self.signed, {}, prev=9), None)):
       with self.subTest(label):
-        if cause is None:  # pyHanko may stop on these before the accounting does
-          with self.assertRaises(SignatureRefused):
-            verify_signed_pdf(raw)
-        else:
-          self.refused(raw, cause)
+        self.refused(raw, cause)  # no cause: pyHanko may stop on these before the accounting does
 
   def test_a_tail_the_library_cannot_read_is_refused(self):
     for label, raw in (("wrong startxref", update(self.signed, {}, at=9)),
                        ("an /XRefStm entry", update(self.signed, {}, extra=b"/XRefStm 9")),
                        ("repeated entry", update(self.signed, {self.size: b"<<>>"},
                                                  entries=lambda offsets: [*offsets.items(), *offsets.items()]))):
-      with self.subTest(label), self.assertRaises(SignatureRefused):
-        verify_signed_pdf(raw)
+      with self.subTest(label):
+        self.refused(raw)
 
   def test_every_byte_has_to_be_explained(self):
     spare = self.size
@@ -611,20 +608,24 @@ class TestHiddenAtSigning(_Case):
       with self.subTest(extra), self.assertRaises(pdf_tail.TailRefused):
         check({**base, **extra})
 
-  def test_a_limit_of_the_check_is_not_a_finding_about_the_file(self):
-    from unittest.mock import MagicMock, patch
-    from extensions.business.cybersec.red_mesh.services import pdf_tail
-    rules = MagicMock()
-    rules.check.side_effect = pdf_tail.TailRefused("too_large")
-    with patch.object(pdf_signature, "_tail_rules", return_value=rules):
-      with self.assertRaises(SignatureRefused) as refused:
-        pdf_signature._check_tail(b"", 0, False)
-    self.assertEqual((refused.exception.status_code, refused.exception.error), (503, "signature_check_unavailable"))
-    packed = zlib.compress(bytes(1024))
-    pdf_tail._spent[:] = 0, pdf_tail.MAX_INFLATED_BYTES - 10
-    self.addCleanup(pdf_tail._spent.__setitem__, slice(None), [0, 0])
-    with self.assertRaises(pdf_tail.TailRefused):
-      pdf_tail.inflate(packed, 4096)
+  def test_a_tail_check_that_cannot_finish_flags_and_never_refuses(self):
+    from subprocess import TimeoutExpired
+    from unittest.mock import patch
+    from extensions.business.cybersec.red_mesh import report_identify
+    raw = fx.add_validation_data(fx.build_signed(fx.build_classic()))
+    real = report_identify.run_child
+    for label, failure in (("timeout", TimeoutExpired("child", 1)), ("no process", OSError()), ("no verdict", {})):
+      def child(script, data, timeout, *args):
+        if not args:
+          return real(script, data, timeout)
+        if isinstance(failure, Exception):
+          raise failure
+        return failure
+
+      with self.subTest(label), patch.object(report_identify, "run_child", child), \
+           self.assertLogs(pdf_signature.__name__, "WARNING"):
+        _, document = verify_signed_document(validate_document("c.pdf", base64.b64encode(raw).decode()))
+        self.assertEqual((document.raw, document.changed_after_signing), (raw, True))
 
 
 _XMP = (b"<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?><x:xmpmeta xmlns:x='adobe:ns:meta/'>"
@@ -666,7 +667,8 @@ class TestSignedPart(unittest.TestCase):
     signed = fx.build_signed(fx.build_classic())
     plain = fx.build_classic()
     for label, raw, expected in (("signed", signed, signed), ("with validation data", fx.add_validation_data(signed), signed),
-                                 ("unsigned", plain, plain), ("forged tail", signed + b"% approved\n", None)):
+                                 ("unsigned", plain, plain), ("appended text", signed + b"% approved\n", signed),
+                                 ("broken signature", fx.damage_last_signature(signed), None)):
       with self.subTest(label):
         if expected is None:
           self.assertIsNone(pdf_signature.signed_part(raw))
@@ -688,3 +690,45 @@ class TestSignedPart(unittest.TestCase):
       plugin._run_content_check(owner, {}, "tenant", "owner", {"ref": "r", "sha256": "s", "kind": "third_party_consent",
                                                               "baseline": None}, [])
     self.assertEqual(run_check.call_args[0][0], signed)
+
+
+@needs_pyhanko
+class TestLabelledRecords(unittest.TestCase):
+
+  def test_the_label_follows_the_file_into_references_rows_and_views(self):
+    from extensions.business.cybersec.red_mesh.services.engagement_documents import (resolve_engagement_document,
+                                                                                    store_engagement_document)
+    from extensions.business.cybersec.red_mesh.services.tenant_contract import resolve_contract, store_contract
+    from extensions.business.cybersec.red_mesh.tenancy import administration, engagements, supporting_documents
+    stored = {}
+
+    class Documents:
+      name = "r1fs"
+
+      def put(self, envelope):
+        ref = f"cid-{len(stored)}"
+        stored[ref] = envelope
+        return ref
+
+      def get(self, ref):
+        return stored.get(ref)
+
+    documents, signed = Documents(), fx.build_signed(fx.build_classic())
+    for label, raw, expected in (("clean", signed, {}), ("appended", signed + b"% approved\n",
+                                                          {"changed_after_signing": True})):
+      with self.subTest(label):
+        content = base64.b64encode(raw).decode()
+        ref = store_contract(documents, filename="c.pdf", content_b64=content, uploaded_by="a")
+        self.assertEqual(stored[ref["ref"]]["changed_after_signing"], bool(expected))
+        self.assertEqual(engagements.signed_flag(ref), expected)
+        self.assertEqual(resolve_contract(documents, ref["ref"]), ref)
+        self.assertTrue(administration._valid_contract(ref))
+        added = store_engagement_document(documents, filename="c.pdf", content_b64=content, tenant_id="t",
+                                          uploaded_by="a", kind="agreement", title="T", comment="")
+        held = resolve_engagement_document(documents, added["ref"], tenant_id="t", uploaded_by="a")
+        self.assertEqual(engagements.signed_flag(held), expected)
+        self.assertTrue(engagements.valid_doc_ref(held, labels=True))
+        row = supporting_documents.new_row("t", "o", "sd_1", {**held, "kind": "other"})
+        self.assertEqual(engagements.signed_flag(row), expected)
+        self.assertEqual(engagements.signed_flag(supporting_documents.doc_ref(row)), expected)
+        self.assertEqual(engagements.signed_flag(supporting_documents.dto(row, True, True)), expected)
