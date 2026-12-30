@@ -1525,5 +1525,183 @@ class TestContractTerms(_ActivationCase):
     self.assertEqual(tenant["contract_generated"]["terms"], TERMS)
 
 
+AUTHORIZER = {"name": "Mara Ionescu", "role": "Security lead", "email": "mara@example.com"}
+INTERNAL = {"authority_basis": "internal_authority", "testing_authorizer": AUTHORIZER}
+
+
+def authority_terms(terms):
+  """The snapshot's `terms` of an authority record: no fees, payment days or cap (RM-382)."""
+  return {key: value for key, value in printed_terms(terms).items()
+          if key not in ("fees", "paymentDays", "liabilityCapEur")}
+
+
+def internal_snapshot(plan, terms=None, **extra):
+  """A record pack's snapshot: the authority keys and the terms of `plan` (RM-382: required)."""
+  node_terms = {entry["node_address"]: TERMS["node_terms"]["Node-A"] for entry in plan}
+  return snapshot_of(plan, **{**INTERNAL, "terms": authority_terms(terms or {**TERMS, "node_terms": node_terms}),
+                              **extra})
+
+
+class TestAuthorityBasis(_ActivationCase):
+  """RM-382 `authority_basis` and the testing authorizer on the tenant draft, its pack and the tenant."""
+
+  def internal_draft(self, **changes):
+    """A complete internal-authority draft but for the signed copy."""
+    draft_id = self.create()["draft_id"]
+    ok(self, self.update(draft_id, {**INTERNAL, "contract_terms": TERMS, **changes, "display_name": "Acme SRL", "domain_id": "acme",
+                                    "legal": dict(LEGAL), "initial_admin_id": "Acme.Admin",
+                                    "items": {"contract": {"effective_from": "2026-11-01"}}}))
+    ok(self, self.generate(draft_id, snapshot=internal_snapshot(PLAN)))
+    return draft_id
+
+  def test_a_draft_without_the_key_reads_contract(self):
+    draft = self.create()
+    self.assertEqual(draft["authority_basis"], "contract")
+    self.assertNotIn("testing_authorizer", draft)
+    self.assertNotIn("authority_basis", self.stored(draft["draft_id"]))
+
+  def test_bad_values_are_refused_and_nothing_is_written(self):
+    draft_id = self.create()["draft_id"]
+    for value in (None, "", "internal", ["contract"]):
+      with self.subTest(basis=value):
+        refused(self, self.update(draft_id, {"authority_basis": value}), 400, "invalid_request")
+    cases = [None, [], "x", {"other": "x"}, {"name": 1}, {"name": "a" * 201}, {"name": "a\x00"}, {"role": "a\nb"}]
+    cases += [{"name": text} for text in ("\u200b", "A\u202eB", "A\u2028B")]
+    for value in cases:
+      with self.subTest(value=str(value)[:40]):
+        refused(self, self.update(draft_id, {"testing_authorizer": value}), 400, "invalid_request")
+    refused(self, self.update(draft_id, {"testing_authorizer": {"email": "nobody"}}), 400, "contact_email_invalid")
+    self.assertNotIn("testing_authorizer", self.stored(draft_id))
+    self.assertNotIn("authority_basis", self.stored(draft_id))
+    draft = ok(self, self.update(draft_id, {"testing_authorizer": {"name": " Mara ", "role": None}}))
+    self.assertEqual(draft["testing_authorizer"], {"name": "Mara", "role": "", "email": ""})
+    with self.assertRaises(TenantStoreError):
+      self.repo.put("tenant_draft", draft_id, record={**self.stored(draft_id), "authority_basis": "other"})
+
+  def test_the_basis_is_locked_by_a_generated_pack_or_a_signed_copy(self):
+    for label, prepare in (("generated", self.complete_fields), ("signed", self.upload)):
+      with self.subTest(label):
+        self.setUp()
+        draft_id = self.create()["draft_id"]
+        ok(self, self.update(draft_id, {"authority_basis": "internal_authority"}))
+        ok(self, self.update(draft_id, {"authority_basis": "contract"}))
+        if label == "generated":
+          prepare(draft_id)
+        else:
+          ok(self, prepare(draft_id))
+        refused(self, self.update(draft_id, {"authority_basis": "internal_authority"}), 409, "authority_basis_locked")
+        ok(self, self.update(draft_id, {"authority_basis": "contract"}))  # the same value still saves
+
+  def test_an_internal_draft_is_incomplete_without_the_testing_authorizer(self):
+    draft_id = self.create()["draft_id"]
+    draft = ok(self, self.update(draft_id, {"authority_basis": "internal_authority"}))
+    fields = ["field:testing_authorizer.name", "field:testing_authorizer.role", "field:testing_authorizer.email"]
+    self.assertEqual([gap for gap in draft["completeness"]["missing"] if "testing" in gap], fields)
+    result = self.generate(draft_id, snapshot=snapshot_of(PLAN, authority_basis="internal_authority",
+                                                          testing_authorizer={"name": "", "role": "", "email": ""}))
+    refused(self, result, 409, "draft_incomplete")
+    self.assertEqual(result["missing"], fields)
+
+  def test_a_pack_of_the_other_basis_or_authorizer_is_refused(self):
+    draft_id = self.create()["draft_id"]
+    refused(self, self.generate(draft_id, snapshot=snapshot_of(PLAN, **INTERNAL)), 409, "draft_changed")
+    ok(self, self.generate(draft_id, snapshot=snapshot_of(PLAN, authority_basis="contract")))
+    other = self.create(request_id=str(uuid4()))["draft_id"]
+    ok(self, self.update(other, {**INTERNAL, "contract_terms": TERMS}))
+    for label, extra in (("no basis", {}), ("contract", {"authority_basis": "contract"}),
+                         ("no authorizer", {"authority_basis": "internal_authority"}),
+                         ("another", {**INTERNAL, "testing_authorizer": {**AUTHORIZER, "name": "Other"}})):
+      with self.subTest(label):
+        result = self.generate(other, snapshot=snapshot_of(PLAN, terms=authority_terms(TERMS), **extra))
+        self.assertIn(result["error"], ("draft_changed", "draft_incomplete"), result)
+    ok(self, self.generate(other, snapshot=internal_snapshot(PLAN)))
+
+  def test_another_authorizer_makes_the_record_stale_and_a_signed_copy_locks_it(self):
+    draft_id = self.internal_draft()
+    changed = {**AUTHORIZER, "role": "CISO"}
+    draft = ok(self, self.update(draft_id, {"testing_authorizer": changed}))
+    self.assertIn("item:contract_stale", draft["completeness"]["missing"])
+    ok(self, self.update(draft_id, {"testing_authorizer": AUTHORIZER}))
+    ok(self, self.upload(draft_id))
+    refused(self, self.update(draft_id, {"testing_authorizer": changed}), 409, "terms_locked")
+    ok(self, self.update(draft_id, {"testing_authorizer": AUTHORIZER}))
+
+  def test_an_authority_record_prints_no_cap_fees_or_payment_days(self):
+    draft_id = self.create()["draft_id"]
+    ok(self, self.update(draft_id, {**INTERNAL, "contract_terms": TERMS}))
+    refused(self, self.generate(draft_id, snapshot=snapshot_of(PLAN, **INTERNAL, terms=printed_terms(TERMS))),
+            409, "draft_changed")
+    snapshot = snapshot_of(PLAN, **INTERNAL, terms=authority_terms(TERMS))
+    ok(self, self.generate(draft_id, snapshot=snapshot))
+    draft = ok(self, self.update(draft_id, {"contract_terms": {**TERMS, "liability_cap_eur": 9, "fees": "x",
+                                                               "payment_days": 7}}))
+    self.assertNotIn("item:contract_stale", draft["completeness"]["missing"])
+
+  def test_an_internal_record_needs_contract_terms_to_be_generated_and_activated(self):
+    draft_id = self.create()["draft_id"]
+    draft = ok(self, self.update(draft_id, {**INTERNAL, "display_name": "Acme SRL", "domain_id": "acme",
+                                            "legal": dict(LEGAL), "items": {"contract": {"effective_from": "2026-11-01"}}}))
+    gaps = ["field:contract_terms.reference", "field:contract_terms.date",
+            "field:contract_terms.node_terms.Node-A.role", "field:contract_terms.node_terms.Node-A.transfer_basis"]
+    self.assertTrue(set(gaps) <= set(draft["completeness"]["missing"]), draft["completeness"])
+    result = self.generate(draft_id, snapshot=snapshot_of(PLAN, **INTERNAL))
+    refused(self, result, 409, "draft_incomplete")
+    self.assertEqual(result["missing"], gaps)
+    ok(self, self.upload(draft_id))
+    result = self.activate(draft_id, str(uuid4()))
+    refused(self, result, 409, "draft_incomplete")
+    self.assertTrue(set(gaps) <= set(result["missing"]), result)
+
+  def test_activation_copies_the_basis_and_authorizer_to_the_tenant(self):
+    draft_id = self.internal_draft()
+    ok(self, self.upload(draft_id))
+    request_id = str(uuid4())
+    ok(self, self.activate(draft_id, request_id))
+    tenant_id = self.finish(draft_id, request_id)
+    receipt, = self.rows("receipt")
+    tenant, = self.rows("tenant")
+    for row in (receipt, tenant):
+      self.assertEqual((row["authority_basis"], row["testing_authorizer"]), ("internal_authority", AUTHORIZER))
+    self.assertEqual(tenant["contract_generated"]["testing_authorizer"], AUTHORIZER)
+    detail = ok(self, self.plugin.get_tenant(self.actor, tenant_id))
+    self.assertEqual(detail["authorityBasis"], "internal_authority")
+    self.assertEqual([entry["authorityBasis"] for entry in detail["contracts"]], ["internal_authority"])
+    contract = ok(self, self.plugin.get_tenant_contract(self.actor, tenant_id))
+    self.assertEqual((contract["authority_basis"], contract["testing_authorizer"]), ("internal_authority", AUTHORIZER))
+    ok(self, self.activate(draft_id, request_id))  # a replay still matches its receipt
+    # The receipt binds both: a tenant row that changed or lost one fails closed.
+    for changed in ({**tenant, "testing_authorizer": {**AUTHORIZER, "name": "Other"}},
+                    {key: value for key, value in tenant.items() if key != "authority_basis"}):
+      self.repo.put("tenant", tenant_id, record=changed)
+      refused(self, self.plugin.get_tenant(self.actor, tenant_id), 503, "unavailable")
+
+  def test_a_contract_tenants_rows_are_as_before_the_change(self):
+    draft_id = self.create()["draft_id"]
+    ok(self, self.update(draft_id, {"testing_authorizer": AUTHORIZER}))  # unused by a contract
+    self.complete_fields(draft_id)
+    ok(self, self.upload(draft_id))
+    request_id = str(uuid4())
+    ok(self, self.activate(draft_id, request_id))
+    tenant_id = self.finish(draft_id, request_id)
+    for row in (*self.rows("receipt"), *self.rows("tenant")):
+      self.assertFalse({"authority_basis", "testing_authorizer"} & set(row))
+    self.assertEqual(ok(self, self.plugin.get_tenant(self.actor, tenant_id))["authorityBasis"], "contract")
+    contract = ok(self, self.plugin.get_tenant_contract(self.actor, tenant_id))
+    self.assertEqual((contract["authority_basis"], contract["testing_authorizer"]), ("contract", None))
+
+  def test_the_one_step_path_accepts_contract_only(self):
+    ref = ok(self, self.plugin.upload_tenant_contract(
+      self.actor, "signed.pdf", base64.b64encode(CONTRACT_PDF).decode("ascii")))["ref"]
+
+    def prepare(basis):
+      return self.plugin.prepare_tenant(self.actor, str(uuid4()), "Acme", "acme", "acme.admin", contract_ref=ref,
+                                        authority_basis=basis, **{
+                                          "legal_name": LEGAL["name"], "registration_id": LEGAL["registration_id"],
+                                          "signer_name": LEGAL["signer_name"], "signer_role": LEGAL["signer_role"]})
+    refused(self, prepare("internal_authority"), 400, "invalid_request")
+    self.assertEqual(self.rows("receipt"), [])
+    ok(self, prepare("contract"))
+
+
 if __name__ == "__main__":
   unittest.main()

@@ -302,7 +302,8 @@ class TestReadTenantContract(_PluginCase):
     self.assertEqual(result["data"], {"legal": legal_dto(LEGAL), "contract": contract_ref(store="fake"),
                                       "compliance_types": None, "framework_agreement": None,
                                       "data_handling": None, "governance": None, "contract_generated": None,
-                                      "contract_id": "c_1", "supersedes": None, "superseded_by": None})
+                                      "contract_id": "c_1", "supersedes": None, "superseded_by": None,
+                                      "authority_basis": "contract", "testing_authorizer": None})
 
   def test_the_tenant_admin_cannot_read_or_download_the_contract(self):
     initial = {"account_id": "initial"}
@@ -335,7 +336,8 @@ class TestReadTenantContract(_PluginCase):
     self.assertEqual(self.plugin.get_tenant_contract(self.actor, self.tenant_id)["data"],
                      {"legal": None, "contract": None, "compliance_types": None, "framework_agreement": None,
                       "data_handling": None, "governance": None, "contract_generated": None,
-                      "contract_id": None, "supersedes": None, "superseded_by": None})
+                      "contract_id": None, "supersedes": None, "superseded_by": None,
+                      "authority_basis": "contract", "testing_authorizer": None})
     result = self.plugin.download_tenant_contract(self.actor, self.tenant_id)
     self.assertEqual((result["status_code"], result["error"]), (404, "not_found"))
 
