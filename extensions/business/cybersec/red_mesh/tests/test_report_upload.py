@@ -154,20 +154,25 @@ class TestIdentification(unittest.TestCase):
         identity = checked(pdf, {sha(original): ("job-1", 1)})
         self.assertEqual((identity["identified_by"], identity["unchanged"]), ("generated_hash", unchanged))
 
-  def test_only_the_signed_part_of_a_report_is_identified_hashed_and_returned(self):
+  def test_only_the_signed_part_of_a_report_is_identified_and_the_whole_upload_is_hashed_and_returned(self):
     signed = sign(build_report())
     nameless = sign(build_report(info=False, xmp=False, footer=False))
     claim = {"RedMeshKind": "assessment", "RedMeshJobId": "job-2", "RedMeshPass": "1"}
     for checked_upload in (report_upload.check_upload, report_upload.check_reviewed):
       with self.subTest(checked_upload.__name__):
-        args = (base64.b64encode(add_info(signed, claim)).decode(), "r.pdf")
+        whole = add_validation_data(signed)
+        args = (base64.b64encode(whole).decode(), "r.pdf")
         if checked_upload is report_upload.check_upload:
           document, _, identity = checked_upload(*args, lambda raw: {})
           self.assertEqual(identity["job_id"], "job-1")
         else:
           document = checked_upload(*args)
-        self.assertEqual((document.raw, document.sha256_hex, document.size_bytes), (signed, sha(signed), len(signed)))
-    self.assertEqual(checked(add_info(nameless, claim), {})["error"], "report_unidentified")
+        self.assertEqual((document.raw, document.sha256_hex, document.size_bytes, document.signed_part),
+                         (whole, sha(whole), len(whole), signed))
+        self.assertEqual(checked_upload(base64.b64encode(add_info(signed, claim)).decode(), "r.pdf",
+                                        *([lambda raw: {}] if checked_upload is report_upload.check_upload else []))["error"],
+                         "document_changed_after_signing")
+    self.assertEqual(checked(add_info(nameless, claim), {})["error"], "document_changed_after_signing")
 
   def test_a_report_encrypted_with_an_empty_password_is_identified(self):
     from pypdf import PdfWriter
@@ -359,6 +364,34 @@ class TestUpload(unittest.TestCase):
       for payload in (result, downloaded, listing(fx, tenant)):
         self.assertNotIn("cid", str(payload).lower().replace("cidr", ""), payload)
 
+  def test_the_uploaded_anchored_and_downloaded_file_have_one_sha256(self):
+    with reviewer() as (fx, tenant), anchoring() as anchors:
+      pdf = add_document_timestamp(add_validation_data(sign(build_report()))) + b"\n"
+      result = upload(fx, tenant, pdf, request_id="r-1")
+      downloaded = download(fx, tenant)
+      self.assertEqual({sha(pdf), result["sha256"], anchors.calls[0]["payload"]["file_sha256"], downloaded["sha256"],
+                        sha(base64.b64decode(downloaded["content_b64"]))}, {sha(pdf)})
+
+  def test_the_full_version_of_a_report_stored_cut_is_a_new_revision_and_only_identical_bytes_are_unchanged(self):
+    with reviewer() as (fx, tenant):
+      original = build_report()
+      record(fx, tenant, original)
+      cut = sign(original)  # what a row from before RM-410 holds
+      full = add_validation_data(cut)
+      self.assertEqual(upload(fx, tenant, cut, request_id="r-1")["revision"], 1)
+      second = upload(fx, tenant, full, request_id="r-2")
+      self.assertEqual((second["revision"], second.get("idempotent_replay"), second["sha256"]), (2, None, sha(full)))
+      third = upload(fx, tenant, full, request_id="r-3")
+      self.assertEqual((third["revision"], third["idempotent_replay"]), (2, True))
+      self.assertEqual(base64.b64decode(download(fx, tenant, 1, 1)["content_b64"]), cut)
+
+  def test_a_request_id_reused_for_another_file_is_refused(self):
+    with reviewer() as (fx, tenant):
+      cut = sign(build_report())
+      upload(fx, tenant, cut, request_id="r-1")
+      refused(self, upload(fx, tenant, add_validation_data(cut), request_id="r-1"), "report_request_id_conflict")
+      self.assertEqual(len(fx.owner.r1fs.files), 1)
+
   def test_the_next_upload_is_the_next_revision_and_a_retry_is_a_replay(self):
     with reviewer() as (fx, tenant):
       pdf_a = sign(build_report(label="a"))
@@ -437,15 +470,6 @@ class TestUpload(unittest.TestCase):
       self.assertNotEqual(result["matched_by"], result["uploaded_by"])
       self.assertRegex(result["matched_at"], r"^\d{4}-\d\d-\d\dT")
       self.assertEqual(listing(fx, tenant)["signed_reports"][0]["matched_by"], result["matched_by"])
-
-  def test_a_request_id_reused_for_another_pass_replays_the_first_revision(self):
-    with reviewer() as (fx, tenant):
-      fx.job["pass_count"] = 2
-      first = upload(fx, tenant, sign(build_report()), request_id="r-1")
-      again = upload(fx, tenant, sign(build_report(pass_nr=2)), request_id="r-1")
-      self.assertEqual((again["idempotent_replay"], again["pass_nr"], again["revision"]),
-                       (True, first["pass_nr"], first["revision"]))
-      self.assertEqual(len(fx.owner.r1fs.files), 1)
 
   def test_a_failed_row_write_keeps_a_file_that_an_earlier_revision_shares_by_cid(self):
     with reviewer() as (fx, tenant):
@@ -807,7 +831,7 @@ class TestUpload(unittest.TestCase):
       return False
     with mock.patch.object(report_upload, "DEADLINE_SECONDS", 4), \
          mock.patch.object(report_upload, "identify_report", identify), \
-         mock.patch.object(report_upload, "validate_document", return_value=mock.Mock(raw=raw, size_bytes=1)), \
+         mock.patch.object(report_upload, "validate_document", return_value=mock.Mock(raw=raw, signed_part=raw, size_bytes=1)), \
          mock.patch.object(report_upload, "_candidates", return_value=list(range(1, len(raw) + 1))), \
          mock.patch.object(report_upload, "verify_signed_document", lambda document: ([], document)):
       started = time.monotonic()
@@ -828,7 +852,7 @@ class TestUpload(unittest.TestCase):
       return False
     with mock.patch.object(report_upload, "DEADLINE_SECONDS", 4), \
          mock.patch.object(report_upload, "identify_report", identify), \
-         mock.patch.object(report_upload, "validate_document", return_value=mock.Mock(raw=raw, size_bytes=1)), \
+         mock.patch.object(report_upload, "validate_document", return_value=mock.Mock(raw=raw, signed_part=raw, size_bytes=1)), \
          mock.patch.object(report_upload, "_candidates", return_value=list(range(1, len(raw) + 1))), \
          mock.patch.object(report_upload, "verify_signed_document", lambda document: ([], document)):
       checked = report_upload.check_upload("", "a.pdf", lambda raw: rows, peers)

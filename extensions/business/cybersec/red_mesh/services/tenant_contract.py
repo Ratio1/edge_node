@@ -5,7 +5,6 @@ and `prepare_tenant` holds a process-wide lock. The administration service only 
 resulting document reference.
 """
 from datetime import datetime, timezone
-import base64
 import hashlib
 
 from ..tenancy.ports import DocumentStoreError
@@ -177,8 +176,8 @@ def image_size(raw, mime):
 
 
 def check_signed_pdf(document):
-  """RM-338. `(signers, document)` of a validated agreement upload, the document cut to its signed part (RM-351), or
-  the refusal that stops it before storage: `document_type_not_pdf` for an image, else the signature check
+  """RM-338. `(signers, document)` of a validated agreement upload, its bytes as uploaded and its `signed_part` marked
+  (RM-410), or the refusal that stops it before storage: `document_type_not_pdf` for an image, else the signature check
   (`pdf_signature.verify_signed_document`)."""
   if document.mime != "application/pdf":
     log_refusal(NOT_PDF)
@@ -214,7 +213,6 @@ def _store(documents, filename, content_b64, uploaded_by, now_fn, *, refusal, en
   signer = None
   if signed:
     signer, document = check_signed_pdf(document)
-    content_b64 = base64.b64encode(document.raw).decode("ascii")
   if max_bytes is not None and document.size_bytes > max_bytes:
     raise ContractRefused(400, refusal or "too_large")
   uploaded_at = (now_fn or (lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))()
@@ -226,6 +224,8 @@ def _store(documents, filename, content_b64, uploaded_by, now_fn, *, refusal, en
   }
   if signer is not None:
     envelope["signer"] = signer
+    # RM-410: the same signed contract with other validation data is the same contract (`signed_hashes`).
+    envelope["signed_sha256"] = hashlib.sha256(document.signed_part).hexdigest()
   ref = documents.put(envelope)
   return {"store": documents.name, "ref": ref, **{key: envelope[key] for key in _REF_FIELDS}}
 

@@ -99,6 +99,13 @@ class ValidatedDocument:
   mime: str               # detected from the bytes
   size_bytes: int
   sha256_hex: str
+  signed_size: int = 0    # RM-410: where the last signature ends, set by the signature check; 0 before it
+
+  @property
+  def signed_part(self) -> bytes:
+    """What the last signature covers, the only bytes to identify a document by. The rest of `raw` is validation
+    data and timestamps (`pdf_tail.py`)."""
+    return self.raw[:self.signed_size] if self.signed_size else self.raw
 
 
 @dataclass(frozen=True)

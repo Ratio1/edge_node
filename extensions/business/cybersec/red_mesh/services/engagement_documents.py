@@ -7,7 +7,6 @@ Storage I/O happens outside the administration lock, as for the tenant contract
 (`tenant_contract.py`, whose `contract_result` shapes these responses too); the administration
 service only sees the verified document references.
 """
-import base64
 from datetime import datetime, timezone
 
 from .authorization_upload import AuthorizationUploadError, validate_document
@@ -36,7 +35,8 @@ def store_engagement_document(documents, *, filename, content_b64, tenant_id, up
   """Validate one engagement document (PDF, PNG or JPEG) and its labels, store it; return its reference.
 
   RM-338: kind `agreement` takes only a signed PDF (checked before storage; the signers go in the
-  envelope, read back by `tenant_contract.document_signer`); the other kinds are unchanged."""
+  envelope, read back by `tenant_contract.document_signer`); the other kinds are unchanged. Every file is stored
+  as it was uploaded."""
   labels = _labels(kind, title, comment)
   try:
     document = validate_document(filename, content_b64, accepted=DOCUMENT_FORMATS)
@@ -47,7 +47,6 @@ def store_engagement_document(documents, *, filename, content_b64, tenant_id, up
   signer = None
   if labels["kind"] == "agreement":
     signer, document = check_signed_pdf(document)
-    content_b64 = base64.b64encode(document.raw).decode("ascii")
   uploaded_at = (now_fn or (lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))()
   envelope = {
     "kind": ENGAGEMENT_DOCUMENT_KIND, "schema_version": ENVELOPE_SCHEMA_VERSION, "tenant_id": tenant_id,
