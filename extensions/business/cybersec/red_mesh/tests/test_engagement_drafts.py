@@ -917,6 +917,18 @@ class TestTenantDraftCascade(_EngagementDraftCase):
     self.assertEqual([row["engagement_draft_id"] for row in ok(self, self.plugin.list_engagement_drafts(self.actor, tenant_id))],
                      [children[1]])
 
+  def test_a_tenant_deleted_with_children_takes_them_with_it(self):
+    draft_id, tenant_id = self.active_tenant()
+    ok(self, self.plugin.close_tenant_draft(self.actor, draft_id))
+    engagement_draft_id = self.child(tenant_id)["engagement_draft_id"]
+    self.fill(engagement_draft_id)  # picks an asset: deleting the tenant deletes its library
+    self.plugin.cfg_instance_id = "jobs"
+    self.store.account("acme.admin", memberships=[])
+    self.assertTrue(ok(self, self.plugin.delete_tenant(self.actor, tenant_id))["deleted"])
+    # RM-382: the delete takes the tenant's engagement drafts with it.
+    self.assertIsNone(self.stored_child(engagement_draft_id))
+    refused(self, self.upload_pack(engagement_draft_id), 404, "not_found")
+
 
 NOTES_PDF = b"%PDF-1.7\n%fixture scope notes\n%%EOF\n"
 

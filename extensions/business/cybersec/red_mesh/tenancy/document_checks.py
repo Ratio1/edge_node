@@ -199,6 +199,7 @@ def document_state(store, tenant_id, owner_id, sha256, row=None, files=None):
   files = owner_files(store, tenant_id, owner_id, row) if files is None else files
   check = store.get(CHECK, tenant_id, sha256, files[sha256]["kind"]) if sha256 in files else None
   if check is None:
+    answer["notCompared"] = sha256 in files and files[sha256]["baseline"] is not None
     return answer
   held = store.get(SCOPE_CHECK, tenant_id, owner_id, sha256)
   outdated = check["status"] == "checked" and _outdated(owner_id, row, sha256, held)
@@ -209,8 +210,8 @@ def document_state(store, tenant_id, owner_id, sha256, row=None, files=None):
                   "matches": baseline["matches"], "addedLines": baseline["added_lines"], "sha256": baseline["sha256"],
                   "snapshotSha256": baseline["snapshot_sha256"]})
   stale = outdated
-  # A file with a generated pack that was never compared with it must not read clean.
-  not_compared = check["status"] == "checked" and baseline is None and files[sha256]["baseline"] is not None
+  # A file with a generated pack and no stored comparison with it must not read clean.
+  not_compared = baseline is None and files[sha256]["baseline"] is not None
   if check["status"] == "checked" and check["profile"] == "authorization" and (targets := targets_of(row)):
     scope = _scope_of(store, tenant_id, owner_id, sha256, targets)
     # Checked against other targets than the owner holds now: that result says nothing.
