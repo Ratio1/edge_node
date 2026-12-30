@@ -1132,6 +1132,9 @@ class TenantAdministrationService:
       **{key: row[key] for key in ("exclusions", "declared_source_ips") if key in row},
       # RM-165 stop-all: the generation the job is launched under; absent when the engagement was never stopped.
       **({"stop_all_generation": stop_all_generation(row)} if stop_all_generation(row) else {}),
+      # RM-382: only internal authority is recorded, so reports of the job name the record; absent reads as a contract.
+      **({"authority_basis": drafts.INTERNAL_AUTHORITY}
+         if drafts.authority_basis(tenant) == drafts.INTERNAL_AUTHORITY else {}),
       # `AuthorizationRef` shape, so reports, exports and SIEM hooks read the job snapshot as
       # before. The signed basis is the engagement's contract, signed by the tenant's legal signer. No
       # document reference: the job is readable under `reports:view`, while the contract itself is

@@ -24,7 +24,8 @@ MODEL_TEST_JOB_CONFIG_SCHEMA = "model_test_job_config_v1"
 MODEL_TEST_ARCHIVE_SCHEMA = "model_test_archive_v1"
 MODEL_TEST_WORKER_RESULT_SCHEMA = "model_test_worker_result_v1"
 _ENGAGEMENT_SNAPSHOT_KEYS = ("engagement_id", "engagement_hash", "contract_sha256", "engagement",
-                             "authorization", "engagement_authorized_ports", "engagement_authorized_tests")
+                             "authorization", "engagement_authorized_ports", "engagement_authorized_tests",
+                             "engagement_authority_basis")
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,8 @@ class ModelTestJobConfig:
   engagement_authorized_tests: str | list | None = None
   engagement: dict | None = None
   authorization: dict | None = None
+  # RM-382: `internal_authority` only; None reads as a contract.
+  engagement_authority_basis: str | None = None
 
   def __post_init__(self):
     object.__setattr__(self, "execution_binding", binding_value(self.execution_binding))
