@@ -534,7 +534,8 @@ def launch_model_test(
       "authorization": engagement["authorization"], "engagement_id": engagement["engagement_id"],
       "engagement_hash": engagement["engagement_hash"], "contract_sha256": engagement["contract_sha256"],
       "engagement_authorized_ports": engagement["authorized_ports"],
-      "engagement_authorized_tests": engagement["authorized_tests"]})
+      "engagement_authorized_tests": engagement["authorized_tests"],
+      **({"engagement_authority_basis": engagement["authority_basis"]} if "authority_basis" in engagement else {})})
 
   persisted_config, secret_ref = attach_model_test_provider_secret(
     owner,

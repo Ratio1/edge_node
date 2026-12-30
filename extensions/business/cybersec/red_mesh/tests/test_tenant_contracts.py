@@ -902,6 +902,11 @@ class TestInternalAuthorityRecords(_ContractSetCase):
     engagement = ok(self, self.plugin.get_engagement(self.actor, tenant_id, engagement_id))["engagement"]
     self.assertEqual(engagement["contractSha256"], self.tenant_row(tenant_id)["contract"]["sha256"])
 
+  def test_a_launch_snapshot_names_the_internal_authority_basis(self):
+    tenant_id, engagement_id = self.internal_tenant()
+    admission = self.admission_service().resolve_execution_admission(self.actor, tenant_id, engagement_id, "ea_1")
+    self.assertEqual(admission.to_dict()["engagement"]["authority_basis"], "internal_authority")
+
   def test_the_records_term_gates_the_launch(self):
     tenant_id, engagement_id = self.internal_tenant(effective_until="2026-10-10")
     with self.assertRaises(AdministrationDenied) as denied:

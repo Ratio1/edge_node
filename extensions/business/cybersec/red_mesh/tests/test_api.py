@@ -482,6 +482,15 @@ class TestPhase1ConfigCID(unittest.TestCase):
         self.assertEqual(config["excluded_features"], [])
         self.assertNotIn("authorized_tests", config)
 
+  def test_the_job_config_names_an_internal_authority_basis_and_no_other(self):
+    # RM-382: reports word themselves from the snapshot; a contract launch records nothing new.
+    for kind, launch in (("network", self._launch_network), ("webapp", self._launch_webapp)):
+      for extra, expected in (({}, None), ({"authority_basis": "internal_authority"}, "internal_authority")):
+        with self.subTest(kind=kind, expected=expected):
+          plugin = self._build_mock_plugin(job_id="engagement-basis")
+          self.assertNotIn("error", launch(plugin, engagement=self._scoped(**extra)))
+          self.assertEqual(self._latest_job_config(plugin).get("engagement_authority_basis"), expected)
+
   def test_an_engagement_admits_single_pass_and_continuous_launches(self):
     # RM-125: both run modes are always allowed (an empty run mode is continuous).
     for launch in (self._launch_network, self._launch_webapp):

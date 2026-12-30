@@ -174,6 +174,8 @@ class JobConfig:
   target_hosts: list = None
   # RM-165 stop-all: the engagement's `stop_all_generation` at launch; None (absent) when it was 0.
   engagement_stop_generation: int = None
+  # RM-382: `internal_authority` when the tenant tests on an internal authority record; None reads as a contract.
+  engagement_authority_basis: str = None
   execution_binding: ExecutionBinding | None = None
 
   def __post_init__(self):
@@ -289,6 +291,7 @@ class JobConfig:
       target_vhosts=d.get("target_vhosts"),
       target_hosts=d.get("target_hosts"),
       engagement_stop_generation=d.get("engagement_stop_generation"),
+      engagement_authority_basis=d.get("engagement_authority_basis"),
     )
 
   # -- Phase 3 PR-3.3: convenience accessors for the typed shape --

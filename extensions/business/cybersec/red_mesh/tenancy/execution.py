@@ -68,12 +68,13 @@ def _validate_engagement(value):
   # RM-165: `stop_all_generation` rides on the facts of an engagement that saw a stop-all.
   if (not isinstance(value, dict)
       or not _ENGAGEMENT_FIELDS <= set(value) <= _ENGAGEMENT_FIELDS | {"credential_attempts", "allow_unauthenticated",
-                                                                        "stop_all_generation", *_ENGAGEMENT_ROE_FIELDS}
+                                                                        "stop_all_generation", "authority_basis", *_ENGAGEMENT_ROE_FIELDS}
       or not (type(value.get("stop_all_generation", 1)) is int and value.get("stop_all_generation", 1) >= 1)
       or not valid_engagement_id(value["engagement_id"]) or not valid_digest(value["engagement_hash"])
       or not valid_digest(value["contract_sha256"])
       or not isinstance(value["context"], dict) or not isinstance(value["authorization"], dict)
       or not isinstance(value.get("allow_unauthenticated", False), bool)
+      or value.get("authority_basis", "internal_authority") != "internal_authority"
       or not isinstance(value.get("exclusions", {}), dict) or not isinstance(value.get("declared_source_ips", []), list)):
     raise ValueError("Invalid execution engagement")
 

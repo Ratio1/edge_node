@@ -1144,6 +1144,9 @@ class TenantAdministrationService:
       **{key: row[key] for key in ("exclusions", "declared_source_ips") if key in row},
       # RM-165 stop-all: the generation the job is launched under; absent when the engagement was never stopped.
       **({"stop_all_generation": stop_all_generation(row)} if stop_all_generation(row) else {}),
+      # RM-382: only internal authority is recorded, so reports of the job name the record; absent reads as a contract.
+      **({"authority_basis": drafts.INTERNAL_AUTHORITY}
+         if drafts.authority_basis(tenant) == drafts.INTERNAL_AUTHORITY else {}),
       # `AuthorizationRef` shape, so reports, exports and SIEM hooks read the job snapshot as
       # before. The signed basis is the engagement's contract, signed by the tenant's legal signer. No
       # document reference: the job is readable under `reports:view`, while the contract itself is
@@ -2203,7 +2206,9 @@ class TenantAdministrationService:
     elif tenant_contracts.valid_contract_id(owner_id):
       tenant, _ = self._platform_tenant(actor, tenant_id)
       contract_id, dash, slot = document_id.partition("-")
-      if not tenant_contracts.valid_contract_id(contract_id) or (dash and slot not in _TENANT_DOCUMENT_KINDS[1:]):
+      # Only the first contract has slot documents (`_contract_documents`).
+      if not tenant_contracts.valid_contract_id(contract_id) or (
+          dash and (contract_id != tenant_contracts.FIRST_CONTRACT_ID or slot not in _TENANT_DOCUMENT_KINDS[1:])):
         raise AdministrationDenied(400, "invalid_request")
       ref = next((ref for owner, named, _, ref in self._contract_documents(tenant)
                   if (owner, named) == (owner_id, document_id)), None)
