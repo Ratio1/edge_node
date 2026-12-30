@@ -298,7 +298,10 @@ def _check_tail(raw, end, verify_timestamp):
   except SignatureRefused as exc:
     raise _refused(exc.cause, exc.error if exc.error == UNAVAILABLE else CHANGED_AFTER_SIGNING, exc.status_code) from None
   except Exception as exc:  # noqa: BLE001 - whatever cannot be explained is refused
-    raise _refused(getattr(exc, "cause", type(exc).__name__), CHANGED_AFTER_SIGNING) from None
+    cause = getattr(exc, "cause", type(exc).__name__)
+    if getattr(exc, "unavailable", False):  # a limit of the check says nothing about the file
+      raise _refused(cause, UNAVAILABLE, 503) from None
+    raise _refused(cause, CHANGED_AFTER_SIGNING) from None
 
 
 def _check(raw):
@@ -449,6 +452,17 @@ def verify_signed_document(document):
   and serve, and `signed_part` marked, the only bytes to identify it by. Raises as `_verified`."""
   signers, end = _verified(document.raw)
   return signers, replace(document, signed_size=end)
+
+
+def signed_part(raw):
+  """RM-410. The bytes of a stored document that may speak for it: a signed file up to its last signature, any other
+  file whole. None when a signed file's signatures cannot be checked now."""
+  if b"/ByteRange" not in raw:
+    return raw
+  try:
+    return raw[:_verified(raw)[1]]
+  except SignatureRefused as exc:
+    return raw if exc.error == NOT_SIGNED else None
 
 
 def _limit_memory():
