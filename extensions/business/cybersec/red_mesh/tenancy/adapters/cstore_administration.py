@@ -249,7 +249,8 @@ class CstoreTenantAdministrationStore:
       records = self._owner.chainstore_hgetall(hkey=hkey)
     except Exception as exc:
       raise TenantStoreUnavailable("Tenant storage cannot be enumerated") from exc
-    if not isinstance(records, dict) or len(records) > MAX_ENUMERATED_RECORDS:
+    # Deleted fields (None) do not count against the cap.
+    if not isinstance(records, dict) or sum(raw is not None for raw in records.values()) > MAX_ENUMERATED_RECORDS:
       raise TenantStoreUnavailable("Tenant storage enumeration is unavailable")
     if self._lenient and None in records.values():
       listed = self._listed()  # a field deleted since is not listed any more; one still listed failed to read

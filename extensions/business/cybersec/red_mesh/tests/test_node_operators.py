@@ -4,9 +4,10 @@ import json
 from uuid import uuid4
 
 from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
+from . import test_tenant_contracts as contracts  # a module import, so its test classes are not collected twice
 from .test_tenant_contracts import _ContractSetCase, SHARED_A, SHARED_C
 from .test_tenant_draft_setup import OWN_NODE
-from .test_tenant_drafts import LEGAL, TENANCY_HKEY, ok, refused, snapshot_of
+from .test_tenant_drafts import INTERNAL, LEGAL, PLAN, TENANCY_HKEY, internal_snapshot, ok, refused, snapshot_of
 
 THIRD = {"operator": "third_party", "name": "Host SRL", "address": "Str. Exemplu 2, Iasi",
          "contact": "ops@example.com", "agreement_date": "2026-09-01"}
@@ -112,25 +113,30 @@ class TestRefusal(_OperatorCase):
     return self.generate(draft_id, snapshot=snapshot_of(self.stored(draft_id)["nodes"]))
 
   def test_a_contract_pack_names_every_undeclared_and_undated_node_and_stores_nothing(self):
+    _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
+    contract_id = ok(self, self.contract_draft(tenant_id))["contract_id"]
+    ok(self, self.update_contract(tenant_id, contract_id, {"effective_from": "2026-10-01",
+                                                           "nodes": [SHARED_A, SHARED_C]}))
     self.forget("Node-A")
     ok(self, self.declare("Node-C", **{**THIRD, "agreement_date": None}))
-    draft_id = self.draft_with([SHARED_A, SHARED_C])
+    pack = lambda: self.generate_contract(tenant_id, contract_id,
+                                          snapshot=printing([SHARED_A, SHARED_C], **{"Node-C": HOST}))
     puts = len(self.documents.puts)
-    self.assert_nodes_refused(self.pack(draft_id), ("Node-A", "undeclared"), ("Node-C", "agreement_date_missing"))
+    self.assert_nodes_refused(pack(), ("Node-A", "undeclared"), ("Node-C", "agreement_date_missing"))
     self.assertEqual(len(self.documents.puts), puts)
     ok(self, self.declare("Node-A"))
     ok(self, self.declare("Node-C", **THIRD))
-    ok(self, self.generate(draft_id, snapshot=printing(self.stored(draft_id)["nodes"], **{"Node-C": HOST})))
+    ok(self, pack())
 
   def test_a_declaration_changed_while_the_pack_is_stored_is_refused(self):
     draft_id = self.draft_with([SHARED_A])
     put = self.documents.put
 
-    def undating_put(*args, **kwargs):
-      ok(self, self.declare("Node-A", **{**THIRD, "agreement_date": None}))
+    def forgetting_put(*args, **kwargs):
+      self.forget("Node-A")
       return put(*args, **kwargs)
-    self.documents.put = undating_put
-    self.assert_nodes_refused(self.pack(draft_id), ("Node-A", "agreement_date_missing"))
+    self.documents.put = forgetting_put
+    self.assert_nodes_refused(self.pack(draft_id), ("Node-A", "undeclared"))
     self.assertIsNone(self.stored(draft_id)["items"]["contract"]["generated"])
 
   def test_activation_of_a_tenant_packed_before_the_declarations_is_refused_and_writes_nothing(self):
@@ -195,21 +201,23 @@ class TestPrintedOperator(_OperatorCase):
     return draft_id
 
   def test_a_generated_contract_must_print_the_recorded_operator(self):
-    draft_id = self.draft()
-    self.host()
+    _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
+    contract_id = ok(self, self.contract_draft(tenant_id))["contract_id"]
+    ok(self, self.update_contract(tenant_id, contract_id, {"effective_from": "2026-10-01", "nodes": [SHARED_A]}))
+    pack = lambda operator: self.generate_contract(tenant_id, contract_id,
+                                                   snapshot=printing([SHARED_A], **{"Node-A": operator}))
+    self.host("Node-A")
     puts = len(self.documents.puts)
     for operator in (None, PROVIDER, {"kind": "third_party", "name": "Other SRL"}):
       with self.subTest(operator=operator):
-        self.assert_operator_changed(self.generate(draft_id, snapshot=printing(OWN_NODE, **{"Node-C": operator})),
-                                     "Node-C")
+        self.assert_operator_changed(pack(operator), "Node-A")
     for operator in ({"kind": "other", "name": None}, {"kind": "provider", "name": "RedMesh SRL"},
                      {"kind": "third_party", "name": None}, "provider"):
       with self.subTest(operator=operator):
-        refused(self, self.generate(draft_id, snapshot=printing(OWN_NODE, **{"Node-C": operator})),
-                400, "invalid_request")
+        refused(self, pack(operator), 400, "invalid_request")
     self.assertEqual(len(self.documents.puts), puts)
-    self.host(agreement_date="2026-01-01")  # the date is not compared
-    ok(self, self.generate(draft_id, snapshot=printing(OWN_NODE, **{"Node-C": HOST})))
+    self.host("Node-A", agreement_date="2026-01-01")  # the date is not compared
+    ok(self, pack(HOST))
 
   def test_a_pack_without_an_operator_is_valid_for_a_provider_node(self):
     draft_id = self.draft()
@@ -217,28 +225,107 @@ class TestPrintedOperator(_OperatorCase):
     ok(self, self.upload(draft_id))
     ok(self, self.activate(draft_id, str(uuid4())))
 
-  def test_a_signed_contract_and_its_activation_follow_the_record(self):
+  def test_a_first_contract_takes_no_third_party(self):
     draft_id = self.draft()
     self.host()
-    ok(self, self.generate(draft_id, snapshot=printing(OWN_NODE, **{"Node-C": HOST})))
+    puts = len(self.documents.puts)
+    for operator in (HOST, PROVIDER):
+      self.assert_third_party(self.generate(draft_id, snapshot=printing(OWN_NODE, **{"Node-C": operator})),
+                              "Node-C", "first_contract")
+    self.assertEqual(len(self.documents.puts), puts)
     ok(self, self.declare("Node-C"))
-    self.assert_operator_changed(self.upload(draft_id), "Node-C")
-    self.assertEqual(self.stored(draft_id)["items"]["contract"]["state"], "generated")
+    ok(self, self.generate(draft_id, snapshot=snapshot_of(OWN_NODE)))
     self.host()
+    self.assert_third_party(self.upload(draft_id), "Node-C", "first_contract")
+    ok(self, self.declare("Node-C"))
     ok(self, self.upload(draft_id))
     request_id = str(uuid4())
-    self.host(name="Other SRL")
-    self.assert_operator_changed(self.activate(draft_id, request_id), "Node-C")
+    self.host()
+    self.assert_third_party(self.activate(draft_id, request_id), "Node-C", "first_contract")
     self.assertIsNone(self.stored(draft_id)["activation"])
-    self.host()
-    ok(self, self.activate(draft_id, request_id))
     ok(self, self.declare("Node-C"))
-    self.assert_operator_changed(self.plugin.activate_tenant(self.actor, request_id), "Node-C")
+    ok(self, self.activate(draft_id, request_id))
     self.host()
+    self.assert_third_party(self.plugin.activate_tenant(self.actor, request_id), "Node-C", "first_contract")
+    ok(self, self.declare("Node-C"))
     tenant_id = ok(self, self.plugin.activate_tenant(self.actor, request_id))["tenantId"]
-    ok(self, self.declare("Node-C"))  # an active contract is not re-evaluated
+    self.host()  # an active contract is not re-evaluated
     ok(self, self.plugin.activate_tenant(self.actor, request_id))
     self.assertEqual(self.node_rows(tenant_id), [("Node-C", "shared", True)])
+
+  def test_an_engagement_of_a_first_contract_draft_takes_no_third_party(self):
+    draft_id = self.draft()
+    ok(self, self.generate(draft_id, snapshot=snapshot_of(OWN_NODE)))
+    child = self.child(draft_id)["engagement_draft_id"]
+    self.fill(child)
+    self.generate_pack(child)
+    self.host()
+    self.assert_third_party(self.generate_pack_raw(child, self.pack_snapshot(child)), "Node-C", "first_contract")
+    self.assert_third_party(self.upload_pack(child), "Node-C", "first_contract")
+
+  def test_an_internal_record_takes_no_third_party_in_its_first_version(self):
+    draft_id = self.create()["draft_id"]
+    ok(self, self.update(draft_id, {**INTERNAL, "contract_terms": contracts.TERMS, "display_name": "Acme SRL",
+                                    "domain_id": "acme", "legal": dict(LEGAL),
+                                    "items": {"contract": {"effective_from": "2026-11-01"}}, "nodes": PLAN}))
+    pack = lambda: self.generate(draft_id, snapshot=internal_snapshot(PLAN))
+    self.host("Node-A")
+    self.assert_third_party(pack(), "Node-A", "internal_record")
+    ok(self, self.declare("Node-A"))
+    ok(self, pack())
+    self.host("Node-A")
+    self.assert_third_party(self.upload(draft_id), "Node-A", "internal_record")
+    ok(self, self.declare("Node-A"))
+    ok(self, self.upload(draft_id))
+    request_id = str(uuid4())
+    self.host("Node-A")
+    self.assert_third_party(self.activate(draft_id, request_id), "Node-A", "internal_record")
+    ok(self, self.declare("Node-A"))
+    ok(self, self.activate(draft_id, request_id))
+    self.host("Node-A")
+    self.assert_third_party(self.plugin.activate_tenant(self.actor, request_id), "Node-A", "internal_record")
+
+  internal_tenant = contracts.TestInternalAuthorityRecords.internal_tenant
+
+  def test_an_internal_record_takes_no_third_party_in_an_amendment_or_engagement(self):
+    tenant_id, old = self.internal_tenant()
+    contract_id = ok(self, self.contract_draft(tenant_id))["contract_id"]
+    plan = self.stored_contract(tenant_id, contract_id)["nodes"]
+    address = plan[0]["node_address"]
+    pack = lambda: self.generate_contract(tenant_id, contract_id, snapshot=internal_snapshot(plan))
+    child = ok(self, self.plugin.create_engagement_draft(self.actor, tenant_id, str(uuid4()), "Pack",
+                                                         supersedes=old))["engagement_draft_id"]
+    ok(self, self.update_child(child, {**contracts.COMPLETE}))  # it copied the assets
+    engagement_pack = lambda: self.generate_pack_raw(child, self.pack_snapshot(child, **INTERNAL))
+
+    def check(call):
+      self.host(address)
+      self.assert_third_party(call(), address, "internal_record")
+      ok(self, self.declare(address))
+      ok(self, call())
+
+    check(pack)
+    check(lambda: self.upload_contract(tenant_id, contract_id))
+    check(engagement_pack)
+    self.generate_pack(child, snapshot=self.pack_snapshot(child, **INTERNAL))
+    check(lambda: self.upload_pack(child))
+    check(lambda: self.plugin.activate_engagement_draft(self.actor, child))
+    check(lambda: self.activate_contract(tenant_id, contract_id))
+
+  def test_a_signed_copy_of_an_undeclared_node_asks_for_the_declaration(self):
+    draft_id = self.draft()
+    ok(self, self.generate(draft_id, snapshot=snapshot_of(OWN_NODE)))
+    self.forget("Node-C")
+    self.assert_nodes_refused(self.upload(draft_id), ("Node-C", "undeclared"))
+    _, tenant_id = self.tenant("beta", nodes=[SHARED_A], fixed=True)
+    contract_id = ok(self, self.contract_draft(tenant_id))["contract_id"]
+    ok(self, self.update_contract(tenant_id, contract_id, {"effective_from": "2026-10-01", "nodes": [SHARED_A]}))
+    ok(self, self.generate_contract(tenant_id, contract_id))
+    child = self.engagement_draft(tenant_id)
+    self.generate_pack(child)
+    self.forget("Node-A")
+    self.assert_nodes_refused(self.upload_contract(tenant_id, contract_id), ("Node-A", "undeclared"))
+    self.assert_nodes_refused(self.upload_pack(child), ("Node-A", "undeclared"))
 
   def test_a_signed_amendment_and_its_activation_follow_the_record(self):
     _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
@@ -265,6 +352,10 @@ class TestPrintedOperator(_OperatorCase):
     snapshot = json.loads(self.pack_snapshot(child))
     snapshot["nodes"][0]["operator"] = operator
     return json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
+
+  def assert_third_party(self, result, address, reason):
+    refused(self, result, 409, "third_party_not_allowed" if reason == "internal_record" else "contract_amendment_required")
+    self.assertEqual(result["nodes"], [{"nodeAddress": address, "reason": reason}])
 
   def assert_amendment_required(self, result, *addresses):
     refused(self, result, 409, "contract_amendment_required")
@@ -359,7 +450,7 @@ class TestPrintedOperator(_OperatorCase):
     nodes = ok(self, self.admission_service().get_engagement_launch_nodes(self.actor, tenant_id, engagement_id))
     self.assertEqual([(node["nodeAddress"], node["eligible"]) for node in nodes["nodes"]], [("Node-C", True)])
 
-  def test_the_operator_changed_while_a_file_is_stored_is_refused(self):
+  def test_the_record_changed_while_a_file_is_stored_is_refused(self):
     draft_id = self.draft()
     put = self.documents.put
 
@@ -369,7 +460,7 @@ class TestPrintedOperator(_OperatorCase):
     for step in (lambda: self.generate(draft_id, snapshot=snapshot_of(OWN_NODE)), lambda: self.upload(draft_id)):
       ok(self, self.declare("Node-C"))
       self.documents.put = redeclaring_put
-      self.assert_operator_changed(step(), "Node-C")
+      self.assert_third_party(step(), "Node-C", "first_contract")
       self.documents.put = put
       ok(self, self.declare("Node-C"))
       ok(self, step())
