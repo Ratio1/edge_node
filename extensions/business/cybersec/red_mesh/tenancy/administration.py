@@ -606,12 +606,14 @@ class TenantAdministrationService:
       self.store.put("tenant", receipt["tenant_id"], record=tenant)
     return self._detail(tenant, creator)
 
-  def _refuse_undeclared_nodes(self, nodes):
+  def _refuse_undeclared_nodes(self, nodes, dated=True):
     """RM-407: `node_operator_required`, naming every planned node without a declared operator, or with a third party's
     that has no agreement date. It guards new contract packs, activations and assignments; launches and running jobs
     are not refused. Called inside the administration lock, which the declaration writes take too."""
     refused = node_operators.refusals([entry["node_address"] for entry in nodes],
                                       lambda address: self.store.get("node_operator", address))
+    if not dated:  # a signed upload is not refused for a missing agreement date
+      refused = [node for node in refused if node["reason"] == "undeclared"]
     if refused:
       raise AdministrationDenied(409, "node_operator_required", nodes=refused)
 
@@ -667,11 +669,10 @@ class TenantAdministrationService:
     internal = bool(bound and bound[1])
     if internal or tenant is None:  # a tenant draft's child is of the first contract
       self._refuse_third_party(checked, internal)
-    if gate:
-      self._refuse_undeclared_nodes(checked)
-    if tenant is not None:
+    if tenant is not None:  # before the gate: a date would not get an unnamed third party in
       self._refuse_operators_outside_contract(tenant, self._pack_source(row)[0],
                                               [entry["node_address"] for entry in checked])
+    self._refuse_undeclared_nodes(checked, dated=gate)
     self._refuse_other_operators(nodes, printed)
 
   @staticmethod
@@ -2167,7 +2168,10 @@ class TenantAdministrationService:
       files = document_checks.owner_files(self.store, tenant_id, engagement_id, engagement,
                                           stored_supporting.get(engagement_id, ()))
       # A withdrawn row stays `unchecked`: the same bytes may be a live file again, and the result is that file's.
-      for row in (row for row in rows[first:] if "withdrawn" not in row):
+      # RM-116: so does the generated pack's, which is never checked, even when the same bytes were also uploaded.
+      generated = document_checks.generated_packs(engagement["documents"])
+      for row in (row for row in rows[first:] if "withdrawn" not in row and not (
+          row["source"] == "engagement_document" and row["kind"] == "other" and row["sha256"] in generated)):
         row["content_check"] = {"status": self._content_status(tenant_id, engagement, row["sha256"], files)}
 
     order = sorted(range(len(rows)), key=lambda index: rows[index]["uploaded_at"], reverse=True)
@@ -2190,6 +2194,8 @@ class TenantAdministrationService:
                   if (owner, named) == (owner_id, document_id)), None)
     else:
       self._authorized_tenant(actor, tenant_id)
+      if not re.fullmatch(r"ed_[1-9][0-9]*", document_id):
+        raise AdministrationDenied(400, "invalid_request")
       row = self.store.get("engagement", tenant_id, owner_id)
       ref = None if row is None else next(
         (document for document in row["documents"] if document["document_id"] == document_id), None)
@@ -2358,9 +2364,9 @@ class TenantAdministrationService:
     if self._assignment_conflict(tenant_id, node_address, mode or "shared")[0] != "assigned":
       if _record_authority(tenant, _contract_in_force(tenant)):
         self._refuse_third_party([{"node_address": node_address}], True)
-      self._refuse_undeclared_nodes([{"node_address": node_address}])
       # Reached only without a node list: a third party needs an amendment that names it.
       self._refuse_operators_outside_contract(tenant, _contract_in_force(tenant), [node_address])
+      self._refuse_undeclared_nodes([{"node_address": node_address}])
     return self._assign_node(account, tenant_id, node_address, mode if mode is not None else "shared", row)
 
   @_endpoint
@@ -3940,7 +3946,9 @@ class TenantAdministrationService:
     if missing:
       raise AdministrationDenied(409, "draft_incomplete", missing=missing)
     printed = drafts.printed_terms(terms, nodes, internal)
-    if carried != drafts.snapshot_terms(printed, internal):
+    # `True == 1 == 1.0` in Python: a number is compared by type too.
+    if carried != drafts.snapshot_terms(printed, internal) or (
+        carried is not None and any(type(carried.get(key, 0)) is not int for key in ("paymentDays", "liabilityCapEur"))):
       raise AdministrationDenied(409, "draft_changed")
     return printed
 
@@ -4267,7 +4275,7 @@ class TenantAdministrationService:
               "comment": "" if generated is None else engagement_drafts.BASELINE_PREFIX + generated["sha256"]}]
     if generated is not None:
       packs.append({**stored["generated"], "kind": "other", "title": engagement_drafts.GENERATED_PACK_TITLE,
-                    "comment": "snapshot sha256 " + generated["snapshot_sha256"]})
+                    "comment": engagement_drafts.SNAPSHOT_PREFIX + generated["snapshot_sha256"]})
     # Instead of "uploader equals creator": each pack's uploader holds the platform role now, as the
     # tenant documents (`_first_preparation_documents`).
     for pack in (*packs, *engagement_drafts.added_refs(row)):
@@ -4360,7 +4368,8 @@ class TenantAdministrationService:
     files = document_checks.owner_files(self.store, scope, owner_id, row)
     # `due`: no record yet, or one made for other targets.
     due = [sha for sha, file in files.items()
-           if document_checks.needs_check(self.store, scope, owner_id, sha, row, file["kind"])]
+           if document_checks.needs_check(self.store, scope, owner_id, sha, row, file["kind"],
+                                          compare=file["baseline"] is not None)]
     return {"scope": scope, "files": files, "due": due, "targets": document_checks.targets_of(row)}
 
   @_endpoint

@@ -119,6 +119,12 @@ class TestPrepareBindsTheContract(_PluginCase):
     self.assertEqual(tenant["legal"], LEGAL)
     self.assertEqual(tenant["contract"], contract_ref(store="fake"))
 
+  def test_one_step_creation_on_an_internal_authority_is_a_bad_request_with_or_without_a_contract(self):
+    for changes in ({"contract_ref": ""}, {}):
+      with self.subTest(changes=changes):
+        result = self.prepare(authority_basis="internal_authority", **changes)
+        self.assertEqual((result["status_code"], result["error"]), (400, "invalid_request"))
+
   def test_creation_without_a_contract_is_refused_before_anything_is_written(self):
     before = len(self.store.writes)
     result = self.prepare(contract_ref="")

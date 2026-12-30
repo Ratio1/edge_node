@@ -91,9 +91,15 @@ def _names(text, target):
   it makes it another name. In doubt: False."""
   if target.startswith("?"):
     return False
-  body = r"(?:(?<=[./:\-])\n)?".join(map(re.escape, "".join(target.lower().split())))
+  compact = "".join(target.split())
+  # A URL's scheme and host match without case, its path and query with case; any other target without case.
+  url = re.match(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/?#]*", compact)
+  head = url.group() if url else compact
+  brk = r"(?:(?<=[./:\-])\n)?"
+  join = lambda part: brk.join(map(re.escape, part))
+  body = "(?i:%s)" % join(head) + (brk + join(compact[len(head):]) if compact[len(head):] else "")
   pattern = r"(?<![\w.\-@])(?<![.\-@]\n)%s(?!/?[\w\-@]|\.\w|:\d)" % body
-  return bool(body) and re.search(pattern, text) is not None
+  return bool(compact) and re.search(pattern, text) is not None
 
 
 def detect(text, profile, targets):
@@ -101,8 +107,8 @@ def detect(text, profile, targets):
   plain = normalize(text)
   found = [item for item, phrases in ITEMS[profile].items() if any(_has(plain, phrase) for phrase in phrases)]
   targets = targets if profile == AUTHORIZATION else []
-  lowered = unicodedata.normalize("NFKC", text).lower()
-  named = [target for target in targets if _names(lowered, target)]
+  printed = unicodedata.normalize("NFKC", text)
+  named = [target for target in targets if _names(printed, target)]
   return {"profile": profile, "found": found, "missing": [item for item in ITEMS[profile] if item not in found],
           "targets_found": named, "targets_missing": [target for target in targets if target not in named]}
 

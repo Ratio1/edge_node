@@ -440,6 +440,28 @@ class TestPrintedOperator(_OperatorCase):
     ok(self, self.activate_contract(tenant_id, self.amendment(tenant_id, **{"Node-A": HOST})))
     self.assertIn(("Node-A", "shared", True), self.node_rows(tenant_id))
 
+  def test_a_signed_upload_names_an_undeclared_fallback_assignment(self):
+    _, tenant_id = self.tenant("acme")  # no node list; Node-C is assigned
+    child = self.engagement_draft(tenant_id)
+    self.generate_pack(child)
+    self.forget("Node-C")
+    self.assert_nodes_refused(self.upload_pack(child), ("Node-C", "undeclared"))
+
+  def test_an_undated_third_party_outside_the_contract_asks_for_the_amendment_first(self):
+    _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
+    child = self.engagement_draft(tenant_id)
+    self.generate_pack(child)
+    self.host("Node-A", agreement_date=None)
+    self.assert_amendment_required(
+      self.generate_pack_raw(child, self.engagement_printing(child, HOST)), "Node-A")
+    ok(self, self.declare("Node-A"))
+    ok(self, self.upload_pack(child))
+    self.host("Node-A", agreement_date=None)
+    self.assert_amendment_required(self.plugin.activate_engagement_draft(self.actor, child), "Node-A")
+    _, listless = self.tenant("beta")
+    self.host("Node-A", agreement_date=None)
+    self.assert_amendment_required(self.assign(listless, "Node-A"), "Node-A")
+
   def test_an_active_engagement_keeps_launching_on_a_node_redeclared_as_a_third_party(self):
     _, tenant_id = self.tenant("acme")
     child = self.engagement_draft(tenant_id)

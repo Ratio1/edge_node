@@ -68,7 +68,7 @@ class TestTenantDelete(unittest.TestCase):
   def tenancy_rows(self):
     rows = {}
     for (hkey, key), value in self.storage.data.items():
-      if hkey == TENANCY_HKEY and value is not None:
+      if hkey in (TENANCY_HKEY, TENANCY_HKEY.replace('"tenancy"', '"tenancy-checks"')) and value is not None:
         rows.setdefault(json.loads(key)[0], []).append(value)
     return rows
 
