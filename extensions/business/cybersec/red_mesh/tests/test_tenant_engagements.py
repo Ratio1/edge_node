@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from .asset_fixture import pick, register_asset
 from .test_tenant_administration import FakeAdministrationStore
-from .contract_fixture import CONTRACT_SHA256, contract_terms
+from .contract_fixture import CONTRACT_SHA256, contract_terms, declare_nodes
 from .engagement_fixture import legacy_engagement
 from extensions.business.cybersec.red_mesh.tenancy.administration import TenantAdministrationService
 from extensions.business.cybersec.red_mesh.tenancy.engagements import scope_of
@@ -35,6 +35,7 @@ class TestTenantEngagements(unittest.TestCase):
     # RM-102: this fixture models no job records, so a release always finds none running.
     self.service = TenantAdministrationService(CstoreAuthAccountReader(self.owner), self.store,
       tenant_node_jobs_reader=lambda tenant_id, node_address: False)
+    declare_nodes(self.store, "node-a", "node-b", "global-only")
     self.actor = {"account_id": "creator"}
     self.tenant = self.new_tenant("tenant")
     self.request = str(uuid4())

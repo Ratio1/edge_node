@@ -9,7 +9,8 @@ from uuid import uuid4
 
 from extensions.business.cybersec.red_mesh.services import data_maintenance
 from .signed_pdf_fixture import signed_variant
-from .contract_fixture import install_contract
+from .contract_fixture import declare_nodes, install_contract
+from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
 from .test_execution_binding_models import binding_payload
 from .test_framework_manifest import static_dir
 from .test_tenant_administration import FakeAdministrationStore
@@ -782,6 +783,46 @@ class TestDataMaintenance(unittest.TestCase):
     del self.storage.data[(TENANCY, tenant)]
     self.assertEqual(self.scan()[(TENANCY, override)]["class"], "current")
 
+  def test_a_node_operator_declaration_is_current(self):
+    declare_nodes(CstoreTenantAdministrationStore(self.storage, "deployment"), "node-a")
+    row = self.scan()[(TENANCY, json.dumps(["node_operator", "deployment", "node-a"], separators=(",", ":")))]
+    self.assertEqual((row["class"], row["reason"]), ("current", ""))
+
+  def check_rows(self, scope, owner_id):
+    """A content check with its manual confirmation, and the owner's scope check, both under `scope`."""
+    store, sha = CstoreTenantAdministrationStore(self.storage, "deployment"), "a" * 64
+    store.put("document_check", scope, sha, "agreement", record={
+      "tenant_id": scope, "sha256": sha, "document_kind": "agreement", "profile": None, "status": "unchecked",
+      "reason": None, "found": [], "missing": [], "checked_at": "2026-12-30T00:00:00Z",
+      "confirmations": {owner_id: {"by": "creator", "at": "2026-12-30T00:00:00Z", "reason": "read by hand",
+                                   "text_sha256": None}}})
+    store.put("document_scope_check", scope, owner_id, sha, record={
+      "tenant_id": scope, "engagement_id": owner_id, "sha256": sha, "found_targets": [], "missing_targets": [],
+      "baseline": None, "checked_at": "2026-12-30T00:00:00Z"})
+    return [(TENANCY, json.dumps([kind, "deployment", *ids], separators=(",", ":")))
+            for kind, ids in (("document_check", (scope, sha, "agreement")),
+                              ("document_scope_check", (scope, owner_id, sha)))]
+
+  def assert_check_rows(self, keys, expected, outcome):
+    rows = self.scan()
+    for key in keys:
+      self.assertEqual((rows[key]["class"], rows[key]["reason"]), expected, key)
+      self.assertEqual(self.clean(rows[key])[0]["outcome"], outcome, key)
+
+  def test_document_checks_of_a_tenant_are_current_until_the_tenant_is_gone(self):
+    keys = self.check_rows(self.tenant, "en_" + str(uuid4()))
+    self.assert_check_rows(keys, ("current", ""), "not_old")
+    del self.storage.data[(TENANCY, json.dumps(["tenant", "deployment", self.tenant], separators=(",", ":")))]
+    self.assert_check_rows(keys, ("orphan", "tenant_gone"), "deleted")
+
+  def test_document_checks_of_a_draft_are_current_until_the_draft_is_gone(self):
+    draft = self.engagement_draft_row(self.tenant, 80)
+    draft_id = json.loads(draft)[2]
+    keys = self.check_rows(draft_id, draft_id)
+    self.assert_check_rows(keys, ("current", ""), "not_old")
+    del self.storage.data[(TENANCY, draft)]
+    self.assert_check_rows(keys, ("orphan", "parent_gone"), "deleted")
+
   def test_a_tenant_activated_from_a_draft_is_current_with_all_its_files(self):
     # RM-109 phase 3: the receipt carries the draft id; tenant and receipt name three documents.
     # RM-110: and the contract's generated baseline, whose file the draft row names too.
@@ -798,6 +839,7 @@ class TestDataMaintenance(unittest.TestCase):
     self.plugin._document_store = lambda: documents
     self.storage.account("acme.admin")
     request = str(uuid4())
+    declare_nodes(CstoreTenantAdministrationStore(self.storage, "deployment"), "node-a")
     draft_id = self.plugin.create_tenant_draft(self.actor, request, "Acme", ["nis2"])["data"]["draft_id"]
     self.assertTrue(self.plugin.update_tenant_draft(self.actor, draft_id, {
       "domain_id": "acme", "initial_admin_id": "acme.admin",

@@ -11,7 +11,7 @@ import re
 from zoneinfo import ZoneInfo
 
 from .assets import normalize_name
-from .drafts import ITEM_STATES, _UUID, _nonempty_text, valid_draft_id, valid_generated
+from .drafts import ITEM_STATES, _UUID, _nonempty_text, valid_draft_id, valid_generated, valid_third_parties
 from .engagements import (EngagementInvalid, asset_scope, MAX_ENGAGEMENT_ASSETS, ROE_RECORD_KEYS, _ROE_NORMALIZERS,
                           _asset_entry_valid, _legacy_scope_valid, _local_instant, _roe_keys_valid,
                           _scope_uniform, derive_scope, normalize_context, normalize_engagement_assets,
@@ -43,6 +43,8 @@ PACK_ROE = "pack_roe"
 # RM-404: the contract's `{reference, date}` the pack printed (a row without it is never stale for
 # them), and the values its contract holds now, set like `SOURCE_NODES` on an answered row.
 PACK_TERMS = "pack_terms"
+# RM-407: `{address: name}` of the third-party operators the pack printed; absent when it printed the Provider for all.
+PACK_THIRD_PARTIES = "pack_third_parties"
 SOURCE_TERMS = "pack_source_terms"
 BLANK_CONTRACT_VALUES = {"reference": "", "date": None}
 # RM-382: the `drafts.authority` the pack printed (absent for a contract), and its source's now (as above).
@@ -432,6 +434,7 @@ def validate_engagement_draft(row, ids):
       or not (contract_pick(row) is None or valid_contract_id(contract_pick(row)))
       or not (row.get(SUPERSEDES) is None or valid_engagement_id(row[SUPERSEDES]))
       or not _carried_valid(carried(row)) or not _roe_keys_valid(row)
+      or (PACK_THIRD_PARTIES in row and not valid_third_parties(row[PACK_THIRD_PARTIES]))
       or not all(_nonempty_text(row.get(key)) for key in ("created_by", "created_at", "updated_by", "updated_at"))):
     raise ValueError("Invalid engagement draft record")
   try:

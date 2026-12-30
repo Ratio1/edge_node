@@ -14,7 +14,8 @@ from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
 from extensions.business.cybersec.red_mesh.services.pdf_signature import verify_signed_pdf
 from extensions.business.cybersec.red_mesh.services.tenant_contract import document_signer
 from .signed_pdf_fixture import signed_variant
-from .contract_fixture import CONTRACT_PDF, CONTRACT_SHA256, FakeDocumentStore, contract_b64, install_attestation, legal_dto
+from .contract_fixture import (CONTRACT_PDF, CONTRACT_SHA256, FakeDocumentStore, contract_b64, declare_nodes,
+                               install_attestation, legal_dto)
 from .test_tenant_administration import FakeAdministrationStore
 
 TENANCY_HKEY = '["redmesh","tenancy",1,"deployment"]'
@@ -84,6 +85,8 @@ class _DraftCase(unittest.TestCase):
     # RM-127: activation assigns the contract's nodes, which must be configured peers.
     self.plugin.cfg_chainstore_peers = ["Node-A", "Node-B", "Node-C"]
     install_attestation(self.plugin)  # RM-339: activations and lifecycle calls queue their anchors
+    declare_nodes(self.repo, *self.plugin.cfg_chainstore_peers)  # RM-407
+    self.store.writes.clear()
 
   # -- helpers ----------------------------------------------------------------------------------
 

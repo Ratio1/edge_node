@@ -20,6 +20,9 @@ ENDPOINT_FIRST_ARGS = {
   # RM-126: the configured peers named by the network monitor, a full-portfolio STA read.
   'list_deployment_nodes': 'actor',
   'set_tenant_node_assignment': 'actor',
+  # RM-407: who operates each node, the Provider only.
+  'list_node_operators': 'actor',
+  'set_node_operator': 'actor',
   'update_tenant_allow_pentester': 'actor',
   'update_tenant_node_failure_policy': 'actor',
   'get_tenant_members': 'actor',

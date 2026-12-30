@@ -17,6 +17,7 @@ from extensions.business.cybersec.red_mesh.repositories import JobStateRepositor
 from extensions.business.cybersec.red_mesh.repositories.cstore import AttestationStoreError
 from extensions.business.cybersec.red_mesh.services import data_maintenance, report_upload
 
+from .contract_fixture import declare_nodes
 from .test_agreement_anchors import PLUGIN, _AnchorCase
 from .test_supporting_documents import PNG_A, PNG_B, PNG_C, b64
 from .test_tenant_drafts import ok, refused
@@ -274,6 +275,7 @@ class TestPreviewAndRun(_BackfillCase):
         ("tenant gone", lambda tenant_id: self.store.data.pop(self.repo._location("tenant", (tenant_id,))))):
       with self.subTest(name), before_anchoring():
         self.store.data = {field: row for field, row in self.store.data.items() if field[0] == "deployment:auth"}
+        declare_nodes(self.repo, *self.plugin.cfg_chainstore_peers)
         tenant_id, rest = self.two_tenants()
         with self.after_the_plan(lambda: change(tenant_id)):
           data = ok(self, self.plugin.run_attestation_backfill(self.actor))
