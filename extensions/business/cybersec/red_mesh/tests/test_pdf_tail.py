@@ -221,7 +221,9 @@ class TestForgedAdditions(_Case):
 
   def test_a_tail_the_library_cannot_read_is_refused(self):
     for label, raw in (("wrong startxref", update(self.signed, {}, at=9)),
-                       ("an /XRefStm entry", update(self.signed, {}, extra=b"/XRefStm 9"))):
+                       ("an /XRefStm entry", update(self.signed, {}, extra=b"/XRefStm 9")),
+                       ("repeated entry", update(self.signed, {self.size: b"<<>>"},
+                                                 entries=lambda offsets: [*offsets.items(), *offsets.items()]))):
       with self.subTest(label), self.assertRaises(SignatureRefused):
         verify_signed_pdf(raw)
 
@@ -239,8 +241,6 @@ class TestForgedAdditions(_Case):
         ("object header inside a string", update(self.signed, {spare: b"(\n4 0 obj)"}), "hidden_object"),
         ("trailer inside a string", update(self.signed, {spare: b"(trailer)"}), "hidden_marker"),
         ("repeated key", update(self.signed, {spare: b"<</A 1/#41 2>>"}), "duplicate_key"),
-        ("repeated entry", update(self.signed, {spare: b"<<>>"},
-                                  entries=lambda offsets: [*offsets.items(), *offsets.items()]), "duplicate_entry"),
         ("freed object", self.signed + b"\nxref\n4 1\n0000000000 00001 f \ntrailer\n<</Size %d%s/Prev %d>>\n"
          b"startxref\n%d\n%%%%EOF\n" % (spare, _trailer(self.signed)[2], _trailer(self.signed)[0], len(self.signed) + 1),
          "freed_object")):

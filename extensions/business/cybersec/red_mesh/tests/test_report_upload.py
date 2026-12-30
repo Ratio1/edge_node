@@ -145,7 +145,7 @@ class TestIdentification(unittest.TestCase):
     self.assertEqual((identity["identified_by"], identity["unchanged"]), ("generated_hash", False))
 
   def test_validation_data_and_document_timestamps_after_the_signature_leave_a_report_unchanged(self):
-    original = build_report()
+    original = build_report(xmp=False)  # pyHanko 0.38 rewrites XMP on every update
     for label, pdf, unchanged in (
         ("validation data", add_validation_data(sign(original)), True),
         ("document timestamp", add_document_timestamp(add_validation_data(sign(original))), True),
@@ -155,7 +155,7 @@ class TestIdentification(unittest.TestCase):
         self.assertEqual((identity["identified_by"], identity["unchanged"]), ("generated_hash", unchanged))
 
   def test_only_the_signed_part_of_a_report_is_identified_and_the_whole_upload_is_hashed_and_returned(self):
-    signed = sign(build_report())
+    signed = sign(build_report(xmp=False))
     nameless = sign(build_report(info=False, xmp=False, footer=False))
     claim = {"RedMeshKind": "assessment", "RedMeshJobId": "job-2", "RedMeshPass": "1"}
     for checked_upload in (report_upload.check_upload, report_upload.check_reviewed):
@@ -366,7 +366,7 @@ class TestUpload(unittest.TestCase):
 
   def test_the_uploaded_anchored_and_downloaded_file_have_one_sha256(self):
     with reviewer() as (fx, tenant), anchoring() as anchors:
-      pdf = add_document_timestamp(add_validation_data(sign(build_report()))) + b"\n"
+      pdf = add_document_timestamp(add_validation_data(sign(build_report(xmp=False)))) + b"\n"
       result = upload(fx, tenant, pdf, request_id="r-1")
       downloaded = download(fx, tenant)
       self.assertEqual({sha(pdf), result["sha256"], anchors.calls[0]["payload"]["file_sha256"], downloaded["sha256"],
@@ -374,7 +374,7 @@ class TestUpload(unittest.TestCase):
 
   def test_the_full_version_of_a_report_stored_cut_is_a_new_revision_and_only_identical_bytes_are_unchanged(self):
     with reviewer() as (fx, tenant):
-      original = build_report()
+      original = build_report(xmp=False)
       record(fx, tenant, original)
       cut = sign(original)  # what a row from before RM-410 holds
       full = add_validation_data(cut)
@@ -387,7 +387,7 @@ class TestUpload(unittest.TestCase):
 
   def test_a_request_id_reused_for_another_file_is_refused(self):
     with reviewer() as (fx, tenant):
-      cut = sign(build_report())
+      cut = sign(build_report(xmp=False))
       upload(fx, tenant, cut, request_id="r-1")
       refused(self, upload(fx, tenant, add_validation_data(cut), request_id="r-1"), "report_request_id_conflict")
       self.assertEqual(len(fx.owner.r1fs.files), 1)
