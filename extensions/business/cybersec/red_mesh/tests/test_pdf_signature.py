@@ -199,6 +199,14 @@ class TestVerifySignedPdf(unittest.TestCase):
       with self.subTest(label):
         self.assertEqual(len(verify_signed_pdf(build())), count)
 
+  def test_a_second_signature_on_a_file_certified_against_changes_is_named(self):
+    from pyhanko.sign.fields import MDPPerm
+    certified = fx.build_signed(certify=True, docmdp_permissions=MDPPerm.NO_CHANGES)
+    # pyHanko refuses to sign such a file; other signing tools do not.
+    with mock.patch("pyhanko.sign.signers.pdf_signer.PdfSigner._enforce_certification_constraints"):
+      twice = fx.build_signed(certified, field="Signature2", common_name="Bob Ionescu")
+    self.assertEqual(refusal(verify_signed_pdf, twice), (400, "document_certified_no_changes"))
+
   def test_an_edit_a_reader_shows_after_the_last_signature_refuses_the_upload(self):
     edited = fx.build_with_page_edit(self.signed)
     classic = fx.build_signed(fx.build_classic())

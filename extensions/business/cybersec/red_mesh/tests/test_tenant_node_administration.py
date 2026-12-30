@@ -9,7 +9,7 @@ from extensions.business.cybersec.red_mesh.tenancy.administration import TenantA
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_identity import CstoreAuthAccountReader
 from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
-from .contract_fixture import contract_terms
+from .contract_fixture import contract_terms, declare_nodes
 
 
 # RM-212: no network monitor behind the service here, so a configured peer reads as `unknown`.
@@ -33,6 +33,8 @@ class TestTenantNodeAdministration(unittest.TestCase):
     self.service = TenantAdministrationService(CstoreAuthAccountReader(self.owner), self.store,
                                               configured_peers_reader=lambda: self.peers,
                                               tenant_node_jobs_reader=self.has_running_job)
+    # RM-407: every address a case assigns.
+    declare_nodes(self.store, "Node-A", "Node-B", "Node-C", "before", "after", "n", "NODE", "\U0001f600" * 256)
     self.actor = {"account_id": "creator"}
     self.tenant = self.create_tenant("one")
 

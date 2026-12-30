@@ -68,6 +68,21 @@ LEGAL_MAX = 200
 _LEGAL_MAX = LEGAL_MAX
 _REASON_MAX = 500
 _NOTE_MAX = 2000
+# RM-404 `contract_terms`: the values of the contract text that are not the node plan.
+NODE_ROLES = ("tests", "storage", "tests_and_storage")
+TRANSFER_KINDS = ("eea", "adequacy", "standard_clauses")
+_TERMS_DEFAULTS = {"reference": "", "date": None, "fees": "", "payment_days": 30, "liability_cap_eur": 5000,
+                   "node_terms": {}}
+_TERMS_NODES_MAX = 256
+_PAYMENT_DAYS_MAX = 365
+_LIABILITY_CAP_MAX = 10 ** 9
+# RM-382: what authorizes the testing, a contract or an internal authority record, and who may authorize a test
+# under such a record. Both keys are optional on stored rows; a row without `authority_basis` reads `contract`.
+INTERNAL_AUTHORITY = "internal_authority"
+AUTHORITY_BASES = ("contract", INTERNAL_AUTHORITY)
+_AUTHORIZER_KEYS = ("name", "role", "email")
+# Terms an authority record does not print (RM-382).
+_PARTY_TERMS = ("fees", "payment_days", "liability_cap_eur")
 DTO_FIELDS = ("draft_id", "display_name", "domain_id", "initial_admin_id", "legal", "compliance_types",
               "items", "applicability", "nodes", "activation", "last_release", "created_by", "created_at",
               "updated_by", "updated_at")
@@ -267,25 +282,185 @@ def normalize_note(value):
   return None if value is None else value.strip() or None
 
 
+def _whole_number(value, maximum):
+  if type(value) is not int or not 1 <= value <= maximum:
+    raise DraftInvalid()
+  return value
+
+
+def _transfer_basis(value):
+  """`{kind, date}` or none; only standard clauses carry a date (none while still blank)."""
+  if value is None:
+    return None
+  if not isinstance(value, dict) or set(value) - {"kind", "date"} or value.get("kind") not in TRANSFER_KINDS:
+    raise DraftInvalid()
+  signed_on = _effective_date(value.get("date"))
+  if signed_on is not None and value["kind"] != "standard_clauses":
+    raise DraftInvalid()
+  return {"kind": value["kind"], "date": signed_on}
+
+
+def _node_term(value):
+  if (not isinstance(value, dict) or set(value) - {"role", "transfer_basis"}
+      or not (value.get("role") is None or value["role"] in NODE_ROLES)):
+    raise DraftInvalid()
+  return {"role": value.get("role"), "transfer_basis": _transfer_basis(value.get("transfer_basis"))}
+
+
+def normalize_contract_terms(value):
+  """RM-404: the whole `contract_terms` object; an absent or null key takes its blank or default. Blanks are
+  allowed (the generation of a pack refuses the required ones, `blank_terms`)."""
+  if not isinstance(value, dict) or set(value) - set(_TERMS_DEFAULTS):
+    raise DraftInvalid()
+  terms = {key: default if value.get(key) is None else value[key] for key, default in _TERMS_DEFAULTS.items()}
+  nodes = terms["node_terms"]
+  if (not isinstance(nodes, dict) or len(nodes) > _TERMS_NODES_MAX
+      or not all(valid_node_address(address) for address in nodes)):
+    raise DraftInvalid()
+  # The reference is one line: `_text` refuses controls, `normalize_note` also the invisible and direction marks.
+  return {"reference": normalize_note(_text(terms["reference"], _LEGAL_MAX)) or "", "date": _effective_date(terms["date"]),
+          "fees": normalize_note(terms["fees"]) or "",
+          "payment_days": _whole_number(terms["payment_days"], _PAYMENT_DAYS_MAX),
+          "liability_cap_eur": _whole_number(terms["liability_cap_eur"], _LIABILITY_CAP_MAX),
+          "node_terms": {address: _node_term(nodes[address]) for address in sorted(nodes)}}
+
+
+def normalize_authority_basis(value):
+  if not isinstance(value, str) or value not in AUTHORITY_BASES:
+    raise DraftInvalid()
+  return value
+
+
+def normalize_testing_authorizer(value):
+  """RM-382: the whole `{name, role, email}` object; an absent or null key is blank. Blanks are allowed (the
+  completeness and the pack refuse them); each is one line without control, invisible or separator characters."""
+  if not isinstance(value, dict) or set(value) - set(_AUTHORIZER_KEYS):
+    raise DraftInvalid()
+  person = {key: normalize_note(_text("" if value.get(key) is None else value[key], _LEGAL_MAX)) or ""
+            for key in _AUTHORIZER_KEYS}
+  if person["email"] and not valid_email(person["email"]):
+    raise DraftInvalid("contact_email_invalid")
+  return person
+
+
+def authority_basis(row):
+  return row.get("authority_basis", "contract")
+
+
+def authority(row):
+  """RM-382: what a row's internal authority adds to its pack and records; `{}` for a contract."""
+  if authority_basis(row) != INTERNAL_AUTHORITY:
+    return {}
+  return {"authority_basis": INTERNAL_AUTHORITY,
+          "testing_authorizer": row.get("testing_authorizer") or {key: "" for key in _AUTHORIZER_KEYS}}
+
+
+def authority_gaps(value):
+  """The `missing` entries of the testing authorizer an `authority` (or a snapshot's) leaves blank."""
+  if value.get("authority_basis") != INTERNAL_AUTHORITY:
+    return []
+  person = value.get("testing_authorizer")
+  person = person if isinstance(person, dict) else {}
+  return [f"field:testing_authorizer.{key}" for key in _AUTHORIZER_KEYS if not person.get(key)]
+
+
+def terms_gaps(row):
+  """RM-382: an internal authority record needs `contract_terms`; without them their required fields are missing.
+  A contract takes a pack without terms (RM-404 rollout), which no internal draft is old enough for."""
+  if authority(row) and row.get("contract_terms") is None:
+    return blank_terms({}, row["nodes"])
+  return []
+
+
+def snapshot_authority(snapshot):
+  """A parsed pack snapshot's authority keys as `authority` answers them: a snapshot without
+  `authority_basis` is a contract's."""
+  carried = {key: snapshot[key] for key in ("authority_basis", "testing_authorizer") if key in snapshot}
+  if carried.get("authority_basis") == "contract":
+    del carried["authority_basis"]
+  return carried
+
+
+def printed_terms(terms, nodes, internal=False):
+  """What a pack of the node plan `nodes` prints of `terms`: one entry per planned node; None without terms.
+  RM-382: an authority record (`internal`) prints no fees, payment days or cap; they are held at their defaults."""
+  if terms is None:
+    return None
+  blank = {"role": None, "transfer_basis": None}
+  if internal:
+    terms = {**terms, **{key: _TERMS_DEFAULTS[key] for key in _PARTY_TERMS}}
+  return {**terms, "node_terms": {entry["node_address"]: terms["node_terms"].get(entry["node_address"], blank)
+                                  for entry in nodes}}
+
+
+def snapshot_terms(printed, internal=False):
+  """`printed_terms` as the console writes it into a pack snapshot (`terms`)."""
+  if printed is None:
+    return None
+  return {"reference": printed["reference"], "date": printed["date"],
+          **({} if internal else {"fees": printed["fees"], "paymentDays": printed["payment_days"],
+                                  "liabilityCapEur": printed["liability_cap_eur"]}),
+          "nodeTerms": {address: {"role": entry["role"], "transferBasis": entry["transfer_basis"]}
+                        for address, entry in printed["node_terms"].items()}}
+
+
+def blank_terms(carried, nodes):
+  """The `missing` entries of the required fields a snapshot's `terms` leaves blank; none for a non-object."""
+  if not isinstance(carried, dict):
+    return []
+  missing = [f"field:contract_terms.{key}" for key in ("reference", "date") if not carried.get(key)]
+  entries = carried.get("nodeTerms") if isinstance(carried.get("nodeTerms"), dict) else {}
+  for address in (node["node_address"] for node in nodes):
+    entry = entries.get(address) if isinstance(entries.get(address), dict) else {}
+    basis = entry.get("transferBasis") if isinstance(entry.get("transferBasis"), dict) else {}
+    if not entry.get("role"):
+      missing.append(f"field:contract_terms.node_terms.{address}.role")
+    if not basis.get("kind") or (basis["kind"] == "standard_clauses" and not basis.get("date")):
+      missing.append(f"field:contract_terms.node_terms.{address}.transfer_basis")
+  return missing
+
+
+def terms_stale(terms, generated, nodes, internal=False):
+  """The pack printed other terms. A pack from before the terms is not stale until the draft has some."""
+  return generated.get("terms") != printed_terms(terms, nodes, internal)
+
+
+def valid_third_parties(value):
+  """RM-407: the `{node address: third party name}` a pack printed."""
+  return (isinstance(value, dict) and bool(value)
+          and all(valid_node_address(address) and nonempty_text(name) for address, name in value.items()))
+
+
 def valid_generated(value, with_nodes=False):
   """The `generated` block: the stored ref of the unsigned pack plus its baseline stamps, or null.
   RM-127: `with_nodes` (the tenant contract) also allows `nodes`, the non-empty node plan the pack
   printed, in the `normalize_nodes` shape; a block written before RM-127 has none. RM-249: and the
   amendment `note` it printed (absent when none). RM-343: and `node_ips`, the IP the pack printed per node
   (absent on a pack from before RM-343 and when no node's IP was known; `normalize_nodes` is untouched, the plan
-  is not the IP). And `term`, the contract dates it was made for (absent on an older pack)."""
+  is not the IP). And `term`, the contract dates it was made for (absent on an older pack). RM-404: and `terms`, the
+  `contract_terms` it printed (absent when the draft had none). RM-382: and `testing_authorizer`, the one an
+  internal authority record printed (absent on a contract). RM-407: and `third_parties`, `{address: name}` of the
+  nodes it printed a third-party operator for (absent when it printed the Provider for all)."""
   nodes = isinstance(value, dict) and with_nodes and "nodes" in value
   note = nodes and "note" in value
   node_ips = nodes and "node_ips" in value
   term = isinstance(value, dict) and with_nodes and "term" in value
+  terms = nodes and "terms" in value
+  person = nodes and "testing_authorizer" in value
+  third = nodes and "third_parties" in value
   return (value is None
           or (isinstance(value, dict) and set(value) == {*DOC_REF_KEYS, *_GENERATED_FIELDS, *(("nodes",) if nodes else ()),
                                                           *(("note",) if note else ()), *(("node_ips",) if node_ips else ()),
-                                                          *(("term",) if term else ())}
+                                                          *(("term",) if term else ()), *(("terms",) if terms else ()),
+                                                          *(("testing_authorizer",) if person else ()),
+                                                          *(("third_parties",) if third else ())}
               and (not nodes or (bool(value["nodes"]) and _same(normalize_nodes, value["nodes"])))
               and (not note or (value["note"] is not None and _same(normalize_note, value["note"])))
               and (not node_ips or valid_node_ips(value["node_ips"], value["nodes"]))
               and (not term or _valid_term(value["term"]))
+              and (not terms or _same(normalize_contract_terms, value["terms"]))
+              and (not person or _same(normalize_testing_authorizer, value["testing_authorizer"]))
+              and (not third or valid_third_parties(value["third_parties"]))
               and valid_doc_ref({key: value[key] for key in DOC_REF_KEYS})
               and value["mime"] == "application/pdf" and valid_digest(value["snapshot_sha256"])
               and all(_nonempty_text(value[key]) for key in ("generated_at", "generated_by"))))
@@ -316,7 +491,8 @@ def apply_changes(row, changes):
   """
   if not isinstance(changes, dict):
     raise DraftInvalid()
-  allowed = {"display_name", "domain_id", "initial_admin_id", "legal", "compliance_types", "items", "nodes"}
+  allowed = {"display_name", "domain_id", "initial_admin_id", "legal", "compliance_types", "items", "nodes",
+             "contract_terms", "authority_basis", "testing_authorizer"}
   if any(key not in allowed for key in changes):
     raise DraftInvalid()
   row = {**row, "legal": dict(row["legal"]), "items": {kind: dict(item) for kind, item in row["items"].items()}}
@@ -333,6 +509,12 @@ def apply_changes(row, changes):
     row["compliance_types"] = normalize_compliance_types(changes["compliance_types"])
   if "nodes" in changes:
     row["nodes"] = normalize_nodes(changes["nodes"])
+  if "contract_terms" in changes:
+    row["contract_terms"] = normalize_contract_terms(changes["contract_terms"])
+  if "authority_basis" in changes:
+    row["authority_basis"] = normalize_authority_basis(changes["authority_basis"])
+  if "testing_authorizer" in changes:
+    row["testing_authorizer"] = normalize_testing_authorizer(changes["testing_authorizer"])
   if "items" in changes:
     items = changes["items"]
     if not isinstance(items, dict) or any(kind not in DOCUMENT_KINDS for kind in items):
@@ -394,6 +576,7 @@ def completeness(row):
   # end date is optional (none = indefinite), the start date is not.
   if not row["items"]["contract"]["effective_from"]:
     missing.append("field:contract.effective_from")
+  missing.extend(authority_gaps(authority(row)) + terms_gaps(row))  # RM-382
   if row["items"]["contract"]["state"] != "signed":
     missing.append("item:contract")
   if contract_stale(row):
@@ -408,11 +591,13 @@ def completeness(row):
 
 def contract_stale(row):
   """RM-127: the contract no longer matches the draft: its generated pack printed other nodes (or
-  none, before RM-127) or other dates, or a signed copy was uploaded with no generated pack behind it."""
+  none, before RM-127), other dates or (RM-404) other terms, or a signed copy was uploaded with no generated pack behind it."""
   contract = row["items"]["contract"]
   if contract["generated"] is None:
     return contract["state"] == "signed"
-  return contract["generated"].get("nodes") != row["nodes"] or term_stale(contract)
+  return (contract["generated"].get("nodes") != row["nodes"] or term_stale(contract)
+          or contract["generated"].get("testing_authorizer") != authority(row).get("testing_authorizer")
+          or terms_stale(row.get("contract_terms"), contract["generated"], row["nodes"], bool(authority(row))))
 
 
 def governance(row):
@@ -446,6 +631,11 @@ def valid_governance(value):
 
 def draft_dto(row):
   dto = {key: row[key] for key in DTO_FIELDS}
+  if "contract_terms" in row:
+    dto["contract_terms"] = row["contract_terms"]
+  dto["authority_basis"] = authority_basis(row)
+  if "testing_authorizer" in row:
+    dto["testing_authorizer"] = row["testing_authorizer"]
   dto["items"] = {kind: {**{key: row["items"][kind][key] for key in _ITEM_FIELDS}, "basis": BASIS[kind],
                          "covered_by": _covered_by(row, kind)} for kind in DOCUMENT_KINDS}
   dto["completeness"] = completeness(row)
@@ -505,6 +695,9 @@ def validate_tenant_draft(row, ids):
       or not isinstance(applicability, dict) or set(applicability) != set(TENANT_RECORDS)
       or not all(_same(normalize_applicability, applicability[record]) for record in TENANT_RECORDS)
       or not _same(normalize_nodes, row["nodes"])
+      or ("contract_terms" in row and not _same(normalize_contract_terms, row["contract_terms"]))
+      or ("authority_basis" in row and not _same(normalize_authority_basis, row["authority_basis"]))
+      or ("testing_authorizer" in row and not _same(normalize_testing_authorizer, row["testing_authorizer"]))
       or not (row.get("activation") is None
               or _valid_stamp(row["activation"], ("actor_id", "request_id", "started_at")))
       or not (row.get("last_release") is None

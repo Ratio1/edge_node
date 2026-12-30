@@ -119,6 +119,12 @@ class TestPrepareBindsTheContract(_PluginCase):
     self.assertEqual(tenant["legal"], LEGAL)
     self.assertEqual(tenant["contract"], contract_ref(store="fake"))
 
+  def test_one_step_creation_on_an_internal_authority_is_a_bad_request_with_or_without_a_contract(self):
+    for changes in ({"contract_ref": ""}, {}):
+      with self.subTest(changes=changes):
+        result = self.prepare(authority_basis="internal_authority", **changes)
+        self.assertEqual((result["status_code"], result["error"]), (400, "invalid_request"))
+
   def test_creation_without_a_contract_is_refused_before_anything_is_written(self):
     before = len(self.store.writes)
     result = self.prepare(contract_ref="")
@@ -302,7 +308,8 @@ class TestReadTenantContract(_PluginCase):
     self.assertEqual(result["data"], {"legal": legal_dto(LEGAL), "contract": contract_ref(store="fake"),
                                       "compliance_types": None, "framework_agreement": None,
                                       "data_handling": None, "governance": None, "contract_generated": None,
-                                      "contract_id": "c_1", "supersedes": None, "superseded_by": None})
+                                      "contract_id": "c_1", "supersedes": None, "superseded_by": None,
+                                      "authority_basis": "contract", "testing_authorizer": None})
 
   def test_the_tenant_admin_cannot_read_or_download_the_contract(self):
     initial = {"account_id": "initial"}
@@ -335,7 +342,8 @@ class TestReadTenantContract(_PluginCase):
     self.assertEqual(self.plugin.get_tenant_contract(self.actor, self.tenant_id)["data"],
                      {"legal": None, "contract": None, "compliance_types": None, "framework_agreement": None,
                       "data_handling": None, "governance": None, "contract_generated": None,
-                      "contract_id": None, "supersedes": None, "superseded_by": None})
+                      "contract_id": None, "supersedes": None, "superseded_by": None,
+                      "authority_basis": "contract", "testing_authorizer": None})
     result = self.plugin.download_tenant_contract(self.actor, self.tenant_id)
     self.assertEqual((result["status_code"], result["error"]), (404, "not_found"))
 
