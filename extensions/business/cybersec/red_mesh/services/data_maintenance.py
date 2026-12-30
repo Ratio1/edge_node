@@ -75,7 +75,7 @@ _PER_JOB = (
 _TENANCY_KINDS = ("tenant", "receipt", "domain", "tenant_node", "engagement", "tenant_draft",
                   "engagement_draft", "super_tenant_profile", "tenant_asset", "tenant_contract_draft",
                   "super_tenant_branding", "super_tenant_integration", "account_profile",
-                  "supporting_document")
+                  "supporting_document", "node_operator", "document_check", "document_scope_check")
 # Graybox credentials that job configs held inline before they moved to an encrypted secret file.
 # Such a config is stored under the engine's fixed default secret, so its bytes are as good as
 # plaintext: it is withheld from the backup (owner, 2026-09-29: no plaintext credential leaves the node).
@@ -188,6 +188,8 @@ class Inventory:
     self._namespace = namespace
     self._read_json = read_json
     self._tenancy_hkey = json.dumps(["redmesh", "tenancy", 1, namespace], separators=(",", ":"))
+    # RM-111: the content-check records, their own hkey with the same field form.
+    self._check_hkey = json.dumps(["redmesh", "tenancy-checks", 1, namespace], separators=(",", ":"))
     # RM-120: the compliance key space (framework maturity self-assessments), its own hkey.
     self._compliance = CstoreComplianceStore(owner, namespace)
     self._compliance_hkey = self._compliance.hkey
@@ -216,7 +218,7 @@ class Inventory:
     self.rows(hkey)[field] = value
     self._files.pop((hkey, field), None)
     self._owed.pop((hkey, field), None)
-    if hkey == self._tenancy_hkey:
+    if hkey in (self._tenancy_hkey, self._check_hkey):
       self._tenancy = None
       self._live = None
 
@@ -255,7 +257,7 @@ class Inventory:
   def _tenancy_fields(self):
     if self._tenancy is None:
       self._tenancy = []
-      for field, value in self.rows(self._tenancy_hkey).items():
+      for field, value in (*self.rows(self._tenancy_hkey).items(), *self.rows(self._check_hkey).items()):
         try:
           decoded = json.loads(field) if isinstance(field, str) else None
         except (ValueError, RecursionError):
@@ -321,7 +323,7 @@ class Inventory:
     names.append(f"{self._instance}:demo:attest")  # RM-345: each Demo (job, event) already sent
     # RM-127: each node's self-published public IP, keyed by the node's address.
     names.append(f"{self._instance}:node_info")
-    names.extend([self._tenancy_hkey, self._compliance_hkey, self._account_hkey])
+    names.extend([self._tenancy_hkey, self._check_hkey, self._compliance_hkey, self._account_hkey])
     names.extend(sorted(self.ledgers()))
     return names
 
@@ -455,7 +457,8 @@ class Inventory:
     except Exception:
       return OLD, "unrecognized"
     if kind in ("tenant_draft", "super_tenant_profile", "super_tenant_branding", "super_tenant_integration",
-                "account_profile"):
+                "account_profile", "node_operator"):
+      # RM-407: a node's declaration is keyed by its address, not a tenant.
       # RM-109: a draft has no tenant; its id is not one, so the related-tenant check below would
       # call every draft an orphan. Current while the store reads it, never orphan or old_tenant.
       # RM-110: the same for the deployment's one super-tenant profile row; RM-134 its branding row;
@@ -471,6 +474,11 @@ class Inventory:
       else:
         present = any(k == "tenant_draft" and i == [parent["draft_id"]] and v is not None
                       for _, k, i, v in self._tenancy_fields())
+      return (CURRENT, "") if present else (ORPHAN, "parent_gone")
+    if kind in ("document_check", "document_scope_check") and ids[0].startswith("ted_"):
+      # RM-111: before activation the scope is the engagement draft, not a tenant.
+      present = any(k == "engagement_draft" and i == [ids[0]] and v is not None
+                    for _, k, i, v in self._tenancy_fields())
       return (CURRENT, "") if present else (ORPHAN, "parent_gone")
     if kind in ("tenant", "receipt"):
       if not isinstance(row.get("contract"), dict) or not isinstance(row.get("legal"), dict):
@@ -545,7 +553,7 @@ class Inventory:
     for suffix, kind, prefixed in _PER_JOB:
       if hkey == self._instance + suffix:
         return self._per_job_class(field, value, kind, prefixed)
-    if hkey == self._tenancy_hkey:
+    if hkey in (self._tenancy_hkey, self._check_hkey):
       for name, kind, ids, _ in self._tenancy_fields():
         if name == field:
           if kind is None:

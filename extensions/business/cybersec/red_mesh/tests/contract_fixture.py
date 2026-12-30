@@ -121,3 +121,11 @@ def install_contract(plugin, uploaded_by="creator", ref="doc-fixture"):
   return {"legal_name": LEGAL["name"], "registration_id": LEGAL["registration_id"],
           "signer_name": LEGAL["signer_name"], "signer_role": LEGAL["signer_role"],
           "contract_ref": ref}
+
+
+def declare_nodes(repo, *addresses):
+  """RM-407: declare each address as operated by the Provider (contract packs, activation and assignment need it)."""
+  for address in addresses:
+    repo.put("node_operator", address, record={
+      "node_address": address, "operator": "provider", "name": None, "address": None, "contact": None,
+      "agreement_date": None, "declared_by": "creator", "declared_at": "2026-10-01T00:00:00+00:00"})

@@ -20,7 +20,7 @@ from extensions.business.cybersec.red_mesh.services.tenant_contract import docum
 from .signed_pdf_fixture import signed_variant
 from .asset_fixture import pick, register_asset
 from .engagement_fixture import legacy_document, legacy_plugin_engagement
-from .contract_fixture import envelope
+from .contract_fixture import declare_nodes, envelope
 from .test_tenant_drafts import (GENERATED_AT, PLAN, PNG, SCHEDULE_PDF, TENANCY_HKEY, _ActivationCase, ok, refused,
                                  snapshot_of)
 
@@ -429,6 +429,7 @@ class TestEngagementDraftDocuments(_EngagementDraftCase):
     parent = self.create()["draft_id"]
     engagement_draft_id = self.child(parent)["engagement_draft_id"]
     other = [{"node_address": "Node-Z", "mode": "private"}]
+    declare_nodes(self.repo, "Node-Z")
     refused(self, self.generate_pack_raw(engagement_draft_id, snapshot_of(other, contractId="c_1")), 409, "draft_changed")
     refused(self, self.generate_pack_raw(engagement_draft_id, snapshot_of(PLAN, contractId="c_2")), 409, "draft_changed")
     refused(self, self.generate_pack_raw(engagement_draft_id, snapshot_of(PLAN)), 409, "draft_changed")
@@ -916,7 +917,7 @@ class TestTenantDraftCascade(_EngagementDraftCase):
     self.assertEqual([row["engagement_draft_id"] for row in ok(self, self.plugin.list_engagement_drafts(self.actor, tenant_id))],
                      [children[1]])
 
-  def test_a_tenant_deleted_with_children_leaves_them_behind(self):
+  def test_a_tenant_deleted_with_children_takes_them_with_it(self):
     draft_id, tenant_id = self.active_tenant()
     ok(self, self.plugin.close_tenant_draft(self.actor, draft_id))
     engagement_draft_id = self.child(tenant_id)["engagement_draft_id"]
@@ -924,11 +925,9 @@ class TestTenantDraftCascade(_EngagementDraftCase):
     self.plugin.cfg_instance_id = "jobs"
     self.store.account("acme.admin", memberships=[])
     self.assertTrue(ok(self, self.plugin.delete_tenant(self.actor, tenant_id))["deleted"])
-    # No cascade from `delete_tenant` (accepted): the row stays for data maintenance, and activation
-    # finds no tenant.
-    self.assertIsNotNone(self.stored_child(engagement_draft_id))
-    ok(self, self.upload_pack(engagement_draft_id))
-    refused(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id), 404, "not_found")
+    # RM-382: the delete takes the tenant's engagement drafts with it.
+    self.assertIsNone(self.stored_child(engagement_draft_id))
+    refused(self, self.upload_pack(engagement_draft_id), 404, "not_found")
 
 
 NOTES_PDF = b"%PDF-1.7\n%fixture scope notes\n%%EOF\n"

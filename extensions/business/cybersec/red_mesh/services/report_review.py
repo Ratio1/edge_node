@@ -132,7 +132,8 @@ def _reviewed_document(review):
   if review is None or not review.reviewed_sha256:
     return {}
   return {"reviewedDocument": {"sha256": review.reviewed_sha256, "filename": review.reviewed_filename,
-                               "size": review.reviewed_size, "uploadedAt": review.reviewed_at}}
+                               "size": review.reviewed_size, "uploadedAt": review.reviewed_at,
+                               **({"changed_after_signing": True} if review.reviewed_changed_after_signing else {})}}
 
 
 def _view(owner, job_id, job_specs, rows):
@@ -368,7 +369,8 @@ def _file_reviewed(documents, document, job_id, pass_nr, decided_at):
                        "sha256": document.sha256_hex, "filename": document.filename, "mime": document.mime,
                        "size_bytes": document.size_bytes, "content_b64": base64.b64encode(document.raw).decode("ascii")})
   return {"reviewed_cid": cid, "reviewed_sha256": document.sha256_hex, "reviewed_filename": document.filename,
-          "reviewed_size": document.size_bytes, "reviewed_at": decided_at}
+          "reviewed_size": document.size_bytes, "reviewed_at": decided_at,
+          "reviewed_changed_after_signing": True if document.changed_after_signing else None}
 
 
 def upload_reviewed_report(owner, job_id, document, *, expected_review_revision=None, actor="", checked_job=_UNSET,

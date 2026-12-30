@@ -5,12 +5,12 @@ and `prepare_tenant` holds a process-wide lock. The administration service only 
 resulting document reference.
 """
 from datetime import datetime, timezone
-import base64
 import hashlib
 
 from ..tenancy.ports import DocumentStoreError
 from ..tenancy.super_tenant_branding import LOGO_FORMATS, LOGO_MAX_BYTES, LOGO_MAX_HEIGHT, LOGO_MAX_WIDTH
 from .authorization_upload import AuthorizationUploadError, validate_document
+from ..tenancy.engagements import signed_flag
 from .pdf_signature import NOT_PDF, SignatureRefused, log_refusal, verify_signed_document
 
 CONTRACT_KIND = "redmesh_tenant_contract"
@@ -177,8 +177,8 @@ def image_size(raw, mime):
 
 
 def check_signed_pdf(document):
-  """RM-338. `(signers, document)` of a validated agreement upload, the document cut to its signed part (RM-351), or
-  the refusal that stops it before storage: `document_type_not_pdf` for an image, else the signature check
+  """RM-338. `(signers, document)` of a validated agreement upload, its bytes as uploaded and its `signed_part` marked
+  (RM-410), or the refusal that stops it before storage: `document_type_not_pdf` for an image, else the signature check
   (`pdf_signature.verify_signed_document`)."""
   if document.mime != "application/pdf":
     log_refusal(NOT_PDF)
@@ -214,7 +214,6 @@ def _store(documents, filename, content_b64, uploaded_by, now_fn, *, refusal, en
   signer = None
   if signed:
     signer, document = check_signed_pdf(document)
-    content_b64 = base64.b64encode(document.raw).decode("ascii")
   if max_bytes is not None and document.size_bytes > max_bytes:
     raise ContractRefused(400, refusal or "too_large")
   uploaded_at = (now_fn or (lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))()
@@ -226,8 +225,25 @@ def _store(documents, filename, content_b64, uploaded_by, now_fn, *, refusal, en
   }
   if signer is not None:
     envelope["signer"] = signer
+    # RM-410: the same signed contract with other validation data is the same contract (`signed_hashes`).
+    envelope["signed_sha256"] = hashlib.sha256(document.signed_part).hexdigest()
+    envelope["changed_after_signing"] = document.changed_after_signing
   ref = documents.put(envelope)
-  return {"store": documents.name, "ref": ref, **{key: envelope[key] for key in _REF_FIELDS}}
+  return {"store": documents.name, "ref": ref, **{key: envelope[key] for key in _REF_FIELDS}, **signed_flag(envelope)}
+
+
+def signed_hashes(documents, contracts):
+  """RM-410. `{sha256 of the file: sha256 of its signed part}` of the stored references `contracts`. An envelope from
+  before the field holds no more than the signed part, so its `sha256` is that. One that cannot be read refuses
+  (503): the duplicate guard must not pass what it could not compare."""
+  hashes = {}
+  for ref in contracts:
+    envelope = documents.get(ref["ref"]) if ref.get("store") == documents.name else None
+    if not isinstance(envelope, dict):
+      raise ContractRefused(503, "unavailable")
+    signed = envelope.get("signed_sha256")
+    hashes[ref["sha256"]] = signed if isinstance(signed, str) else ref["sha256"]
+  return hashes
 
 
 def resolve_contract(documents, ref):
@@ -302,7 +318,7 @@ def _resolve(documents, ref, refusal):
     raise ContractRefused(400, refusal)
   binding = {key: envelope.get(key) for key in _UNBOUND}
   binding["document_kind"] = envelope.get("document_kind", "contract")
-  return {"store": documents.name, "ref": ref, **{key: envelope[key] for key in _REF_FIELDS}}, binding
+  return {"store": documents.name, "ref": ref, **{key: envelope[key] for key in _REF_FIELDS}, **signed_flag(envelope)}, binding
 
 
 def read_branding_logo(documents, logo):

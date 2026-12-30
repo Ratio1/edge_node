@@ -7,11 +7,11 @@ Storage I/O happens outside the administration lock, as for the tenant contract
 (`tenant_contract.py`, whose `contract_result` shapes these responses too); the administration
 service only sees the verified document references.
 """
-import base64
 from datetime import datetime, timezone
 
 from .authorization_upload import AuthorizationUploadError, validate_document
 from .pdf_signature import NOT_PDF, log_refusal
+from ..tenancy.engagements import signed_flag
 from .tenant_contract import CONTRACT_KIND, ContractRefused, check_signed_pdf
 from ..tenancy.engagements import EngagementInvalid, normalize_document_labels
 
@@ -36,7 +36,8 @@ def store_engagement_document(documents, *, filename, content_b64, tenant_id, up
   """Validate one engagement document (PDF, PNG or JPEG) and its labels, store it; return its reference.
 
   RM-338: kind `agreement` takes only a signed PDF (checked before storage; the signers go in the
-  envelope, read back by `tenant_contract.document_signer`); the other kinds are unchanged."""
+  envelope, read back by `tenant_contract.document_signer`); the other kinds are unchanged. Every file is stored
+  as it was uploaded."""
   labels = _labels(kind, title, comment)
   try:
     document = validate_document(filename, content_b64, accepted=DOCUMENT_FORMATS)
@@ -47,7 +48,6 @@ def store_engagement_document(documents, *, filename, content_b64, tenant_id, up
   signer = None
   if labels["kind"] == "agreement":
     signer, document = check_signed_pdf(document)
-    content_b64 = base64.b64encode(document.raw).decode("ascii")
   uploaded_at = (now_fn or (lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))()
   envelope = {
     "kind": ENGAGEMENT_DOCUMENT_KIND, "schema_version": ENVELOPE_SCHEMA_VERSION, "tenant_id": tenant_id,
@@ -58,8 +58,9 @@ def store_engagement_document(documents, *, filename, content_b64, tenant_id, up
   }
   if signer is not None:
     envelope["signer"] = signer
+    envelope["changed_after_signing"] = document.changed_after_signing
   ref = documents.put(envelope)
-  return {"ref": ref, **labels, **{key: envelope[key] for key in _REF_FIELDS}}
+  return {"ref": ref, **labels, **{key: envelope[key] for key in _REF_FIELDS}, **signed_flag(envelope)}
 
 
 def resolve_engagement_document(documents, ref, *, tenant_id, uploaded_by):
@@ -86,7 +87,7 @@ def resolve_engagement_document(documents, ref, *, tenant_id, uploaded_by):
       or document.filename != envelope.get("filename") or document.mime != envelope.get("mime")
       or not isinstance(envelope.get("uploaded_at"), str) or not envelope["uploaded_at"]):
     raise ContractRefused(400, "document_invalid")
-  return {"store": documents.name, "ref": ref, **labels, **{key: envelope[key] for key in _REF_FIELDS}}
+  return {"store": documents.name, "ref": ref, **labels, **{key: envelope[key] for key in _REF_FIELDS}, **signed_flag(envelope)}
 
 
 def _pack_envelope(envelope):

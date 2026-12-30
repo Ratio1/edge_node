@@ -11,7 +11,7 @@ import re
 from zoneinfo import ZoneInfo
 
 from .assets import normalize_name
-from .drafts import ITEM_STATES, _UUID, _nonempty_text, valid_draft_id, valid_generated
+from .drafts import ITEM_STATES, _UUID, _nonempty_text, valid_draft_id, valid_generated, valid_third_parties
 from .engagements import (EngagementInvalid, asset_scope, MAX_ENGAGEMENT_ASSETS, ROE_RECORD_KEYS, _ROE_NORMALIZERS,
                           _asset_entry_valid, _legacy_scope_valid, _local_instant, _roe_keys_valid,
                           _scope_uniform, derive_scope, normalize_context, normalize_engagement_assets,
@@ -40,6 +40,16 @@ PACK_SCOPE = "pack_scope"
 SOURCE_NODES = "pack_source_nodes"
 # RM-165: the engagement-level RoE keys the pack printed (`roe(row)` at that time); a row without it printed none.
 PACK_ROE = "pack_roe"
+# RM-404: the contract's `{reference, date}` the pack printed (a row without it is never stale for
+# them), and the values its contract holds now, set like `SOURCE_NODES` on an answered row.
+PACK_TERMS = "pack_terms"
+# RM-407: `{address: name}` of the third-party operators the pack printed; absent when it printed the Provider for all.
+PACK_THIRD_PARTIES = "pack_third_parties"
+SOURCE_TERMS = "pack_source_terms"
+BLANK_CONTRACT_VALUES = {"reference": "", "date": None}
+# RM-382: the `drafts.authority` the pack printed (absent for a contract), and its source's now (as above).
+PACK_AUTHORITY = "pack_authority"
+SOURCE_AUTHORITY = "pack_source_authority"
 # RM-248: a draft that replaces an engagement names it (`supersedes`, set at creation only) and carries
 # its third-party consent and other documents, stored as on the engagement (`ed_<n>` of the old one).
 # A row without the keys reads as no replacement and no carried document.
@@ -56,8 +66,16 @@ GENERATED_PACK_TITLE = "Generated engagement pack (unsigned)"
 # because the anchors and the DTO tell a pack from a document by its title.
 SIGNED_PACK_TITLE = "Engagement pack"
 RESERVED_TITLES = (SIGNED_PACK_TITLE, GENERATED_PACK_TITLE)
+
+
+def signed_pack(documents):
+  """The signed pack among an engagement's documents (stored rows or their DTOs), else None. The activation
+  anchor names this file's hash."""
+  return next((document for document in documents
+               if document["kind"] == "agreement" and document["title"] == SIGNED_PACK_TITLE), None)
 # The signed pack's comment names the generated pack it was signed from (activation writes it).
 BASELINE_PREFIX = "baseline sha256 "
+SNAPSHOT_PREFIX = "snapshot sha256 "
 
 
 def reserved_title(title):
@@ -160,6 +178,13 @@ def new_draft(engagement_draft_id, parent, display_name, actor_id, now):
 
 def contract_pick(row):
   return row.get(CONTRACT_PICK)
+
+
+def contract_values(terms):
+  """RM-404: what an engagement pack prints of a contract's `contract_terms`; all blank without them."""
+  if terms is None:
+    return dict(BLANK_CONTRACT_VALUES)
+  return {"reference": terms["reference"], "date": terms["date"]}
 
 
 def pack_contract(row):
@@ -319,9 +344,16 @@ def completeness(row):
     missing.append(f"item:{DOCUMENT_KIND}")
   # RM-252: the binding or the source's nodes moved after the pack was generated; an old row has no stored keys.
   source_nodes = row.get(SOURCE_NODES)
+  source_terms = row.get(SOURCE_TERMS)  # RM-404: likewise the contract's reference and date
   stale = pack_contract(row) is not None and (
       pack_contract(row) != (contract_pick(row) or FIRST_CONTRACT_ID)
-      or (PACK_NODES in row and source_nodes is not None and row[PACK_NODES] != source_nodes))
+      or (PACK_NODES in row and source_nodes is not None and row[PACK_NODES] != source_nodes)
+      or (PACK_TERMS in row and source_terms is not None and row[PACK_TERMS] != source_terms))
+  source_authority = row.get(SOURCE_AUTHORITY)  # RM-382: and the basis and testing authorizer
+  if row["document"]["generated"] is not None:
+    stale = stale or (source_authority is not None and row.get(PACK_AUTHORITY, {}) != source_authority)
+  elif row["document"]["state"] == "signed":
+    stale = stale or bool(source_authority)  # an internal authority needs the pack it was signed from
   # RM-251: any generated pack, older ones too (no stored keys at all), printed "all" unless it stored a scope.
   printed = row.get(PACK_SCOPE, {entry["asset_id"]: ["all", "all"] for entry in row["assets"]})
   if stale or (row["document"]["generated"] is not None
@@ -403,6 +435,7 @@ def validate_engagement_draft(row, ids):
       or not (contract_pick(row) is None or valid_contract_id(contract_pick(row)))
       or not (row.get(SUPERSEDES) is None or valid_engagement_id(row[SUPERSEDES]))
       or not _carried_valid(carried(row)) or not _roe_keys_valid(row)
+      or (PACK_THIRD_PARTIES in row and not valid_third_parties(row[PACK_THIRD_PARTIES]))
       or not all(_nonempty_text(row.get(key)) for key in ("created_by", "created_at", "updated_by", "updated_at"))):
     raise ValueError("Invalid engagement draft record")
   try:

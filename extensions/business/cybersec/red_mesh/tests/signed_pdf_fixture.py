@@ -245,9 +245,9 @@ def build_certificate_encrypted():
   return out.getvalue()
 
 
-def add_field_document_timestamp(pdf, box=(0, 0, 0, 0)):
+def add_field_document_timestamp(pdf, box=(0, 0, 0, 0), entries=None):
   """A document timestamp in a new field with an appearance, as long-term validation tools append it; `box` is the
-  field's place on the page, no area by default."""
+  field's place on the page, no area by default. `entries` `{key: value}` are added to the field."""
   from pyhanko.pdf_utils import generic
   from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
   from pyhanko.sign import fields, signers
@@ -259,6 +259,8 @@ def add_field_document_timestamp(pdf, box=(0, 0, 0, 0)):
     generic.NameObject("/Type"): generic.NameObject("/XObject"), generic.NameObject("/Subtype"): generic.NameObject("/Form"),
     generic.NameObject("/BBox"): generic.ArrayObject([generic.NumberObject(value) for value in box])})
   field[generic.NameObject("/AP")] = generic.DictionaryObject({generic.NameObject("/N"): writer.add_object(form)})
+  for key, value in (entries or {}).items():
+    field[generic.NameObject(key)] = value
   out = BytesIO()
   signers.PdfTimeStamper(timestamper(), field_name="Stamp").timestamp_pdf(
     writer, "sha256", ValidationContext(trust_roots=[_asn1(_certificate(_key("ca"), "Test CA"))], allow_fetching=False),

@@ -230,12 +230,13 @@ def check_upload(raw_b64, filename, hash_index_reader, confirm=None):  # the rea
     document = validate_document(filename, raw_b64, accepted=("application/pdf",))
     if document.size_bytes > MAX_PDF_BYTES:
       return _refused_before_check("too_large")
-    signers, document = verify_signed_document(document)  # from here on `document` is its signed part only
+    signers, document = verify_signed_document(document)
+    signed = document.signed_part  # RM-410: nothing appended after the signatures names or matches a report
     deadline = time.monotonic() + DEADLINE_SECONDS
-    index = hash_index_reader(document.raw)
+    index = hash_index_reader(signed)
     matched = {}  # row -> {prefix hash: stop} of the prefixes that name it
-    for stop in _candidates(document.raw):
-      digest = hashlib.sha256(document.raw[:stop]).hexdigest()
+    for stop in _candidates(signed):
+      digest = hashlib.sha256(signed[:stop]).hexdigest()
       row = index.get(digest)
       if row is not None:
         matched.setdefault(tuple(row), {}).setdefault(digest, stop)
@@ -243,7 +244,7 @@ def check_upload(raw_b64, filename, hash_index_reader, confirm=None):  # the rea
     if left <= 0:
       raise _Refused("report_identify_timeout")
     try:
-      embedded = identify_report(document.raw, left)
+      embedded = identify_report(signed, left)
     except _Refused as exc:
       if exc.code != "report_unidentified":
         raise
@@ -251,7 +252,7 @@ def check_upload(raw_b64, filename, hash_index_reader, confirm=None):  # the rea
     known = {row: set(hashes) if not confirm else set() for row, hashes in matched.items()}  # row -> its confirmed prefix hashes
     if confirm:
       def ask(row, timeout):  # `confirm` answers the confirmed prefix hashes (a bare True: every matched one)
-        answer = confirm(document.raw, {"job_id": row[0], "pass_nr": row[1]}, timeout)
+        answer = confirm(signed, {"job_id": row[0], "pass_nr": row[1]}, timeout)
         return set(matched[row]) if answer is True else {digest for digest in (answer or ()) if digest in matched[row]}
       for row in matched:  # rows this process already knows confirmed: no wait, no budget, so they always count
         known[row] = ask(row, 0)
@@ -261,7 +262,7 @@ def check_upload(raw_b64, filename, hash_index_reader, confirm=None):  # the rea
           known[row] = ask(row, left) if left > 0 else set()
     # `unchanged` reads the earliest confirmed prefix only: an unconfirmed earlier prefix never decides it
     rows = [(row[0], row[1], bool(known[row]), min((matched[row][d] for d in known[row]), default=0)) for row in matched]
-    return document, signers, decide_identity(embedded, rows, document.raw)
+    return document, signers, decide_identity(embedded, rows, signed)
   except AuthorizationUploadError as exc:
     return _refused_before_check(NOT_PDF if exc.code == "bad_mime" else exc.code)
   except SignatureRefused as exc:
@@ -310,7 +311,7 @@ def _matched_download(owner, raw, job_id, pass_nr, tenant_id, timeout=None):
 
 _PUBLIC_FIELDS = ("job_id", "pass_nr", "revision", "sha256", "size_bytes", "filename", "signers", "uploaded_by",
                   "uploaded_at", "identified_by", "unchanged", "download_recorded", "matched_by", "matched_at",
-                  "anchor_state")
+                  "anchor_state", "changed_after_signing")
 
 
 def _live_anchor_states(owner, tenant_id, listed):
@@ -368,6 +369,8 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
                      if request_id and request_id in (row.get("request_id"), *row.get("request_ids", ())) and row.get("tenant_id") == tenant_id), None)
     if replayed and replayed.get("uploaded_by") != signer:  # a request id replays only for the account that first used it
       return refusal("report_request_id_conflict")
+    if replayed and replayed.get("sha256") != document.sha256_hex:  # RM-410: an id never answers for another file
+      return refusal("report_request_id_conflict")
     same = None if replayed else next((row for row in _revisions(owner, job_id, pass_nr)
                                        if row.get("tenant_id") == tenant_id and row.get("sha256") == document.sha256_hex), None)
     duplicate, bound = same is not None, False
@@ -392,7 +395,7 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
       row = replayed
     else:
       existing = _revisions(owner, job_id, pass_nr)
-      matched = (_matched_download(owner, document.raw, job_id, pass_nr, tenant_id)
+      matched = (_matched_download(owner, document.signed_part, job_id, pass_nr, tenant_id)
                  if identity["identified_by"] == "generated_hash" else None)
       revision = _next_revision(owner, job_id, pass_nr, existing)
       row = {"tenant_id": tenant_id, "job_id": job_id, "pass_nr": pass_nr, "revision": revision,
@@ -401,11 +404,14 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
              "identified_by": identity["identified_by"], "unchanged": identity["unchanged"],
              "download_recorded": matched is not None, "request_id": request_id or "", "anchor_state": "pending",
              "launcher": job_specs.get("launcher")}
+      if document.changed_after_signing:
+        row["changed_after_signing"] = True
       if matched:
         row.update(matched_by=matched.get("actor"), matched_at=matched.get("at"))
       envelope = {"kind": KIND, "job_id": job_id, "pass_nr": pass_nr, "sha256": document.sha256_hex,
                   "filename": document.filename, "mime": document.mime, "size_bytes": document.size_bytes,
-                  "content_b64": base64.b64encode(document.raw).decode("ascii")}
+                  "content_b64": base64.b64encode(document.raw).decode("ascii"),
+                  "changed_after_signing": document.changed_after_signing}
       filed = {row["cid"] for row in _job_rows(owner, job_id) if isinstance(row.get("cid"), str)}  # read before the put: the store may be down when the write fails
       if ledger is not None:
         ledger.checkpoint()
@@ -429,7 +435,8 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
         owner._log_audit_event("signed_report_stored", {"job_id": job_id, "pass_nr": pass_nr, "revision": revision})
   if not replayed or write:  # a pure replay leaves a pending anchor to the sweep: anchoring writes the row
     row = _anchor_row(owner, row)  # outside the lock: the anchor may wait on the network
-  return {"status": "ok", **({"idempotent_replay": True} if replayed else {}), **_public(row), **({"unchanged": True} if duplicate or request_id in row.get("request_ids", ()) else {})}  # an alias id always answered a re-upload of the same bytes
+  return {"status": "ok", **({"idempotent_replay": True} if replayed else {}), **_public(row),
+          "changed_after_signing": document.changed_after_signing, **({"unchanged": True} if duplicate or request_id in row.get("request_ids", ()) else {})}  # an alias id always answered a re-upload of the same bytes
 
 
 def _unanchored(row):
@@ -617,7 +624,9 @@ def read_signed_report(owner, documents, job_id, pass_nr, revision, *, tenant_id
     envelope = _file_bytes(documents, {"cid": review.reviewed_cid, "sha256": review.reviewed_sha256})
     if envelope is None:
       return refusal("report_file_unavailable")
-    return {"status": "ok", **_public(row), "sha256": review.reviewed_sha256, "size_bytes": review.reviewed_size,
+    original = {key: value for key, value in _public(row).items() if key != "changed_after_signing"}  # not this file's
+    return {"status": "ok", **original, **({"changed_after_signing": True} if review.reviewed_changed_after_signing else {}),
+            "sha256": review.reviewed_sha256, "size_bytes": review.reviewed_size,
             "filename": review.reviewed_filename, "variant": "reviewed", "hasReviewed": True,
             "content_b64": envelope["content_b64"]}
   envelope = _file_bytes(documents, row)

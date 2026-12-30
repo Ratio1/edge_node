@@ -111,6 +111,11 @@ class TestTenantExecutionModel(unittest.TestCase):
                       "contract_sha256": engagement["contract_sha256"],
                       "engagement": engagement["context"], "authorization": engagement["authorization"]})
 
+  def test_the_job_config_names_an_internal_authority_basis(self):
+    result, captured = self.launch(self.model_context({**self.engagement, "authority_basis": "internal_authority"}))
+    self.assertNotIn("error", result, result)
+    self.assertEqual(captured[0]["engagement_authority_basis"], "internal_authority")
+
   def test_conflicting_provider_denies_before_dns_client_or_secret_effects(self):
     for provider in ({**_provider(), "base_url": "https://foreign.example/v1"},
                      {**_provider(), "model": "other-model"},

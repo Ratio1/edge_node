@@ -388,7 +388,8 @@ class _Docs:
 def _pdf(raw=b"%PDF reviewed"):
   from types import SimpleNamespace
   return SimpleNamespace(raw=raw, sha256_hex=hashlib.sha256(raw).hexdigest(), filename="reviewed.pdf",
-                         mime="application/pdf", size_bytes=len(raw))
+                         mime="application/pdf", size_bytes=len(raw),
+                         changed_after_signing=False)
 
 
 class TestReviewIsNotAttested(unittest.TestCase):

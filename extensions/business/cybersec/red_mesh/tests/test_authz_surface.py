@@ -20,6 +20,9 @@ ENDPOINT_FIRST_ARGS = {
   # RM-126: the configured peers named by the network monitor, a full-portfolio STA read.
   'list_deployment_nodes': 'actor',
   'set_tenant_node_assignment': 'actor',
+  # RM-407: who operates each node, the Provider only.
+  'list_node_operators': 'actor',
+  'set_node_operator': 'actor',
   'update_tenant_allow_pentester': 'actor',
   'update_tenant_node_failure_policy': 'actor',
   'get_tenant_members': 'actor',
@@ -136,7 +139,13 @@ ENDPOINT_FIRST_ARGS = {
   'add_supporting_document': 'actor',
   'withdraw_supporting_document': 'actor',
   'list_supporting_documents': 'actor',
+  # RM-116: every document bound to a tenant, and the signature status of one.
+  'list_tenant_documents': 'actor',
+  'get_tenant_document_signature': 'actor',
   'download_supporting_document': 'actor',
+  # RM-111: the document content check, Super-Tenant Admin only.
+  'confirm_document_content': 'actor',
+  'recheck_document_content': 'actor',
   'authorize_tenant_membership': 'actor',
   # RM-083: an account is approved together with its one tenant membership.
   'authorize_tenant_account_creation': 'actor',

@@ -9,7 +9,7 @@ listed and downloadable; nothing deletes one but the deletion of its tenant or o
 from .assets import normalize_name
 from .drafts import _UUID, _nonempty_text
 from .engagement_drafts import CARRIED_KINDS, valid_tenant_id
-from .engagements import valid_doc_ref, valid_engagement_id
+from .engagements import signed_flag, valid_doc_ref, valid_engagement_id
 from .tenant_contracts import valid_contract_id
 
 KIND = "supporting_document"
@@ -36,7 +36,7 @@ def new_row(tenant_id, owner_id, document_id, document):
     raise ValueError("Invalid supporting document kind")
   return {"tenant_id": tenant_id, "owner_id": owner_id, "document_id": document_id,
           "document_kind": document["kind"], **{key: document[key] for key in (*_LABELS, *_REF_KEYS)},
-          "withdrawn": None}
+          **signed_flag(document), "withdrawn": None}
 
 
 def withdraw(row, reason, actor_id, now):
@@ -46,7 +46,7 @@ def withdraw(row, reason, actor_id, now):
 
 def doc_ref(row):
   """The stored reference as `read_engagement_document` and the engagement documents take it."""
-  return {**{key: row[key] for key in (*_LABELS, *_REF_KEYS)}, "kind": row["document_kind"]}
+  return {**{key: row[key] for key in (*_LABELS, *_REF_KEYS)}, **signed_flag(row), "kind": row["document_kind"]}
 
 
 def validate_supporting_document(row, ids):
@@ -76,4 +76,5 @@ def dto(row, detail=False, uploader=False):
     **({"comment": row["comment"], "filename": row["filename"], "mime": row["mime"], "sizeBytes": row["size_bytes"]}
        if detail else {}),
     **({"uploadedBy": row["uploaded_by"]} if uploader else {}),
+    **signed_flag(row),
   }

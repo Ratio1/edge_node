@@ -5,11 +5,12 @@ also the completion marker, so uncertain successful publication cannot cause a r
 an initial administrator. The lock/read-backs only mitigate local races; CStore's documented
 distributed consistency limitations still apply.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from collections import namedtuple
 import copy
 import json
+import logging
 import re
 from threading import RLock
 from uuid import UUID, uuid4
@@ -19,6 +20,7 @@ from .policy import (PLATFORM_ROLES, TENANT_LOCAL_ROLES, TenantPolicyContext, au
                      resolve_operation_roles, valid_account_scope)
 from .execution import CurrentExecutionFacts, ExecutionBinding, ResolvedExecutionContext
 from .ports import TenantStoreError
+from ..attestation_v2.body import activation_key, document_key, slot_document_id
 from .nodes import NODE_ASSIGNMENT_MODES, node_assignment_mode, valid_node_address
 from .deployment_nodes import global_ip, ip_reason, named_entry, node_readiness
 from .assets import canonical_digest, normalize_name, valid_digest
@@ -26,13 +28,13 @@ from .integrations import integration_ids, valid_integration_id
 from .engagements import (MAX_ENGAGEMENT_DOCUMENTS, SUSPEND_STATE_KEYS, EngagementInvalid, document_id_for, engagement_hash,
                           engagement_id_for, normalize_asset_requests,
                           normalize_context, asset_scope, with_scope,
-                          asset_allows_unauthenticated, build_engagement_assets, check_credential_attempts, credential_attempts_of, normalize_engagement_assets, valid_doc_ref, valid_engagement_id,
+                          asset_allows_unauthenticated, build_engagement_assets, check_credential_attempts, credential_attempts_of, normalize_engagement_assets, signed_flag, valid_doc_ref, valid_engagement_id,
                           ROE_RECORD_KEYS, check_conditional_cleared, is_conditional, normalize_declared_source_ips, normalize_exclusions,
                           normalize_local_window, normalize_window_tz, stop_all_generation, target_excluded,
                           HOST_CREDENTIALS, WINRM_UNSUPPORTED, host_credential_of, host_credential_view,
                           normalize_host_credential_entry)
-from . import (account_profile, drafts, engagement_drafts, super_tenant_branding, super_tenant_integrations, super_tenant_profile,
-               supporting_documents, tenant_assets, tenant_contracts)
+from . import (account_profile, document_checks, drafts, engagement_drafts, node_operators, super_tenant_branding,
+               super_tenant_integrations, super_tenant_profile, supporting_documents, tenant_assets, tenant_contracts)
 
 
 _ADMINISTRATION_LOCK = RLock()
@@ -166,6 +168,23 @@ def _contract_term(tenant, contract_id):
   return {key: block[key] for key in ("effective_from", "effective_until")}
 
 
+def _contract_printed_terms(tenant, contract_id):
+  """RM-404: the `contract_terms` one contract of the tenant printed; None for a contract without them."""
+  if contract_id == tenant_contracts.FIRST_CONTRACT_ID:
+    generated = tenant.get("contract_generated")
+  else:
+    generated = (_contract_blocks(tenant).get(contract_id) or {}).get("contract_generated")
+  return (generated or {}).get("terms")
+
+
+def _record_authority(tenant, contract_id):
+  """RM-382: `drafts.authority` of one contract of the tenant: the tenant's basis, and the testing authorizer of
+  that record (`c_1` keeps it on the tenant row)."""
+  source = tenant if contract_id == tenant_contracts.FIRST_CONTRACT_ID else _contract_blocks(tenant).get(contract_id)
+  return drafts.authority({"authority_basis": drafts.authority_basis(tenant),
+                           "testing_authorizer": (source or {}).get("testing_authorizer")})
+
+
 def _contract_nodes(tenant):
   """RM-127: the nodes the tenant's contract printed; empty for a one-step tenant and for one activated
   from a pack generated before RM-127. RM-249: the nodes of the contract in force alone (an
@@ -190,9 +209,21 @@ def _contract_sha256s(tenant):
     block["contract"]["sha256"] for block in _contract_blocks(tenant).values()]
 
 
+def _refuse_same_contract(tenant, document, signed_hashes):
+  """RM-410. `contract_in_use` when `document` is one of the tenant's contracts: the same file, or the same signed
+  part under other validation data. `signed_hashes` `{file sha256: signed-part sha256}` was read outside the lock and
+  must cover all of them."""
+  existing = _contract_sha256s(tenant)
+  hashes = signed_hashes or {}
+  if not {*existing, document["sha256"]} <= set(hashes):
+    raise AdministrationDenied(409, "draft_changed")
+  if {document["sha256"], hashes[document["sha256"]]} & {value for sha in existing for value in (sha, hashes[sha])}:
+    raise AdministrationDenied(409, "contract_in_use")
+
+
 def _valid_contract(value):
   return (isinstance(value, dict)
-          and set(value) == {*_CONTRACT_TEXT_FIELDS, "sha256", "size_bytes"}
+          and set(value) == {*_CONTRACT_TEXT_FIELDS, "sha256", "size_bytes", *signed_flag(value)}
           and all(isinstance(value[key], str) and value[key] for key in _CONTRACT_TEXT_FIELDS)
           and isinstance(value["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", value["sha256"]) is not None
           and type(value["size_bytes"]) is int and value["size_bytes"] > 0)
@@ -201,6 +232,9 @@ def _valid_contract(value):
 # RM-109: what a draft activation adds to the receipt; the tenant copies all but the draft id.
 _DRAFT_TENANT_FIELDS = ("compliance_types", "framework_agreement", "data_handling", "governance")
 _DRAFT_RECEIPT_FIELDS = ("draft_id", *_DRAFT_TENANT_FIELDS)
+# RM-382: on the receipt and tenant of an internal-authority activation only, both or neither; outside the set
+# above so receipts written before it stay valid.
+_AUTHORITY_FIELDS = ("authority_basis", "testing_authorizer")
 _TENANT_DOCUMENT_KINDS = ("contract", "framework_agreement", "data_handling")
 
 
@@ -222,7 +256,7 @@ def _suspension_log(row, event, by, at):
 class TenantAdministrationService:
   def __init__(self, accounts, store, configured_peers_reader=None, tenant_node_jobs_reader=None,
                node_directory_reader=None, super_tenant_permissions_reader=None,
-               integration_config_reader=None, compliance=None):
+               integration_config_reader=None, compliance=None, eth_address_reader=None):
     self.accounts = accounts
     self.store = store
     # RM-120: the compliance key space (framework maturity self-assessments), injected like the
@@ -240,6 +274,8 @@ class TenantAdministrationService:
     # configured peers. Injected like `configured_peers_reader`; it only decorates reads, so a
     # missing or failing reader names nothing and never fails a read.
     self.node_directory_reader = node_directory_reader
+    # RM-404: `address -> 0x...`, the ETH address the node address's public key derives (offline, no chain read).
+    self.eth_address_reader = eth_address_reader
     # RM-102: `(tenant_id, node_address) -> bool`, whether the tenant still has a running job on
     # the node. Injected like `configured_peers_reader`; a draining row is read at every point that
     # matters, never written by a background sweep.
@@ -303,6 +339,10 @@ class TenantAdministrationService:
                  for key in ("framework_agreement", "data_handling"))
           or not drafts.valid_governance(receipt["governance"])):
         raise TenantStoreError("Invalid creation receipt")
+    if any(key in receipt for key in _AUTHORITY_FIELDS):
+      if ("draft_id" not in receipt or receipt.get("authority_basis") != drafts.INTERNAL_AUTHORITY
+          or not drafts._same(drafts.normalize_testing_authorizer, receipt.get("testing_authorizer"))):
+        raise TenantStoreError("Invalid creation receipt")
     return receipt
 
   @staticmethod
@@ -315,8 +355,8 @@ class TenantAdministrationService:
     # the tenant copies them from its receipt, so both sides match exactly or not at all. RM-109:
     # the same for the terms a draft activation adds (the draft id stays on the receipt); RM-110:
     # and for the contract's generated baseline.
-    contract_terms = {key: receipt[key] for key in ("legal", "contract", *_DRAFT_TENANT_FIELDS, "contract_generated")
-                      if key in receipt}
+    contract_terms = {key: receipt[key] for key in ("legal", "contract", *_DRAFT_TENANT_FIELDS, "contract_generated",
+                                                   *_AUTHORITY_FIELDS) if key in receipt}
     return {**contract_terms,
       "tenant_id": receipt["tenant_id"], "actor_id": receipt["actor_id"],
       "request_id": receipt["request_id"], "display_name": receipt["display_name"],
@@ -356,7 +396,8 @@ class TenantAdministrationService:
     optional = () if "root_admin_id" in tenant else ("root_admin_id",)
     if (any(tenant.get(key) != value for key, value in expected.items()
             if key not in mutable and key not in optional)
-        or any(key in tenant and key not in expected for key in (*_DRAFT_TENANT_FIELDS, "contract_generated"))
+        or any(key in tenant and key not in expected for key in (*_DRAFT_TENANT_FIELDS, "contract_generated",
+                                                                *_AUTHORITY_FIELDS))
         or type(tenant.get("active")) is not bool or type(tenant.get("allow_pentester")) is not bool):
       raise TenantStoreError("Tenant receipt binding mismatch")
     if "allow_pentester_changed_by" in tenant or "allow_pentester_changed_at" in tenant:
@@ -390,7 +431,7 @@ class TenantAdministrationService:
 
   @_endpoint
   def prepare_tenant(self, actor, request_id, display_name=None, domain_id=None, initial_admin_id=None, legal=None,
-                     contract=None, draft_id=None, draft_documents=None):
+                     contract=None, draft_id=None, draft_documents=None, authority_basis=None):
     """`contract` is the document reference `services.tenant_contract.resolve_contract` verified
     outside this lock; this method never reads the document store.
 
@@ -403,6 +444,9 @@ class TenantAdministrationService:
       draft, intent, legal, contract, terms = self._draft_terms(creator, request_id, draft_id, draft_documents)
     else:
       draft, terms = None, {}
+      # RM-382: an internal authority record is activated from a draft only.
+      if authority_basis not in (None, "", "contract"):
+        raise AdministrationDenied(400, "invalid_request")
       domain_id = _domain(domain_id)
       initial_admin_id = canonical_account_id(initial_admin_id)
       if not isinstance(display_name, str) or not 1 <= len(display_name.strip()) <= 120 or not initial_admin_id:
@@ -436,6 +480,9 @@ class TenantAdministrationService:
       # RM-343: a pack IP that has drifted refuses before the marker, receipt, reservation or tenant is written;
       # `activate_tenant` checks again, since the IP can drift between the two calls.
       generated = terms.get("contract_generated") or {}
+      self._refuse_third_party(generated.get("nodes") or [], bool(drafts.authority(terms)))
+      self._refuse_undeclared_nodes(generated.get("nodes") or [])
+      self._refuse_other_operators(generated.get("nodes") or [], generated.get("third_parties"))
       self._refuse_node_ip_drift(generated.get("nodes") or [], generated.get("node_ips") or {})
       if draft is not None and draft["activation"] is None:
         # The marker goes before the receipt, so every receipt of a draft has one.
@@ -486,7 +533,7 @@ class TenantAdministrationService:
               "initial_admin_id": draft["initial_admin_id"] or None}
     terms = {"draft_id": draft_id, "compliance_types": list(draft["compliance_types"]),
              "framework_agreement": stored["framework_agreement"], "data_handling": stored["data_handling"],
-             "governance": drafts.governance(draft)}
+             "governance": drafts.governance(draft), **drafts.authority(draft)}
     # RM-110: the unsigned baseline outlives the draft as the tenant's `contract_generated`; a draft
     # whose pack was never generated adds nothing.
     if draft["items"]["contract"]["generated"] is not None:
@@ -501,6 +548,7 @@ class TenantAdministrationService:
     return (receipt.get("draft_id") == terms["draft_id"]
             and receipt.get("compliance_types") == terms["compliance_types"]
             and receipt.get("governance") == terms["governance"]
+            and all(receipt.get(key) == terms.get(key) for key in _AUTHORITY_FIELDS)
             and all((receipt.get(key) is None) == (terms.get(key) is None)
                     and (terms.get(key) is None or _same_contract(receipt[key], terms[key]))
                     for key in (*_TENANT_DOCUMENT_KINDS[1:], "contract_generated")))
@@ -559,12 +607,120 @@ class TenantAdministrationService:
         admin = self._initial_admin(receipt["initial_admin_id"], receipt["initial_admin_generation"])
         if TenantMembership("tenant_admin", receipt["tenant_id"]) not in admin.tenant_memberships:
           raise AdministrationDenied(409, "initial_admin_required")
+      self._refuse_third_party(_contract_nodes(tenant),
+                               bool(_record_authority(tenant, tenant_contracts.FIRST_CONTRACT_ID)))
+      self._refuse_undeclared_nodes(_contract_nodes(tenant))
+      self._refuse_other_operators(_contract_nodes(tenant), (tenant.get("contract_generated") or {}).get("third_parties"))
       self._refuse_node_ip_drift(_contract_nodes(tenant), self._contract_lineage(tenant, _contract_in_force(tenant))[3])
       self._assign_contract_nodes(creator, tenant, _contract_nodes(tenant))
       # RM-339: the clock of the commit decides whether c_1 is anchored; `created_at` (the preparation) is its time.
       tenant = {**tenant, "active": True, "committed_at": datetime.now(timezone.utc).isoformat()}
       self.store.put("tenant", receipt["tenant_id"], record=tenant)
     return self._detail(tenant, creator)
+
+  def _refuse_undeclared_nodes(self, nodes, dated=True):
+    """RM-407: `node_operator_required`, naming every planned node without a declared operator, or with a third party's
+    that has no agreement date. It guards new contract packs, activations and assignments; launches and running jobs
+    are not refused. Called inside the administration lock, which the declaration writes take too."""
+    refused = node_operators.refusals([entry["node_address"] for entry in nodes],
+                                      lambda address: self.store.get("node_operator", address))
+    if not dated:  # a signed upload is not refused for a missing agreement date
+      refused = [node for node in refused if node["reason"] == "undeclared"]
+    if refused:
+      raise AdministrationDenied(409, "node_operator_required", nodes=refused)
+
+  def _refuse_third_party(self, nodes, internal):
+    """RM-407: for a client's first contract (`contract_amendment_required`, contract 4.2 and 4.5) and for an internal
+    authority record in any version (`third_party_not_allowed`, record 3.4): neither takes a third-party node."""
+    reason = "internal_record" if internal else "first_contract"
+    third = [{"nodeAddress": entry["node_address"], "reason": reason} for entry in nodes
+             if (self.store.get("node_operator", entry["node_address"]) or {}).get("operator") == "third_party"]
+    if third:
+      raise AdministrationDenied(409, "third_party_not_allowed" if internal else "contract_amendment_required",
+                                 nodes=third)
+
+  def _refuse_other_operators(self, nodes, printed):
+    """RM-407: `node_operator_required` for a node with no record (a pack older than the declarations), else
+    `draft_changed`, naming each planned node whose recorded operator is not the one the document prints
+    (`printed`: `{address: third party name}`, None or an absent address for the Provider). Never asked of an active
+    contract or engagement. Inside the lock of the write it guards."""
+    changed = node_operators.differences([entry["node_address"] for entry in nodes], printed or {},
+                                         lambda address: self.store.get("node_operator", address))
+    undeclared = [node for node in changed if node["reason"] == "undeclared"]
+    if undeclared:
+      raise AdministrationDenied(409, "node_operator_required", nodes=undeclared)
+    if changed:
+      raise AdministrationDenied(409, "draft_changed", nodes=changed)
+
+  def _refuse_operators_outside_contract(self, tenant, contract_id, addresses):
+    """RM-407: `contract_amendment_required`, naming each node whose recorded operator is not the one the contract
+    names; a contract without recorded operators names the Provider. An undeclared node is the gate's to refuse."""
+    if contract_id != tenant_contracts.FIRST_CONTRACT_ID and self._pending_pick(tenant["tenant_id"], contract_id):
+      generated = self.store.get("tenant_contract_draft", tenant["tenant_id"], contract_id)["generated"]
+    elif contract_id == tenant_contracts.FIRST_CONTRACT_ID:
+      generated = tenant.get("contract_generated")
+    else:
+      generated = (_contract_blocks(tenant).get(contract_id) or {}).get("contract_generated")
+    outside = [{**node, "reason": "operator_not_in_contract"} for node in node_operators.differences(
+      addresses, (generated or {}).get("third_parties") or {}, lambda address: self.store.get("node_operator", address))
+      if node["reason"] == "operator_changed"]
+    if outside:
+      raise AdministrationDenied(409, "contract_amendment_required", nodes=outside)
+
+  def _refuse_engagement_operators(self, row, nodes, printed, gate=True):
+    """RM-407: the operator checks of one engagement pack. `nodes` are the pack's; a contract without a node list
+    launches on the tenant's live assignments, so those are checked then. `gate` is off for a signed upload, which is
+    not refused for a missing agreement date. A tenant draft's child has no contract in force yet."""
+    tenant_id = row["parent"].get("tenant_id")
+    tenant = None if tenant_id is None else self.store.get("tenant", tenant_id)
+    checked = nodes
+    if not checked and tenant is not None:
+      checked = [assignment for assignment in self.store.list_node_assignments(tenant_id)
+                 if assignment["active"] is True and not assignment.get("draining")]
+    bound = self._bound_record(row)
+    internal = bool(bound and bound[1])
+    if internal or tenant is None:  # a tenant draft's child is of the first contract
+      self._refuse_third_party(checked, internal)
+    if tenant is not None:  # before the gate: a date would not get an unnamed third party in
+      self._refuse_operators_outside_contract(tenant, self._pack_source(row)[0],
+                                              [entry["node_address"] for entry in checked])
+    self._refuse_undeclared_nodes(checked, dated=gate)
+    self._refuse_other_operators(nodes, printed)
+
+  @staticmethod
+  def _snapshot_third_parties(snapshot):
+    """RM-407: `{address: name}` of the third-party operators a snapshot's nodes print; None when it prints none.
+    Already shape-checked by `_snapshot_nodes`."""
+    try:
+      names = {entry["nodeAddress"]: node_operators.printed_name(entry.get("operator"))
+               for entry in json.loads(snapshot).get("nodes", [])}
+    except drafts.DraftInvalid:
+      raise AdministrationDenied(400, "invalid_request") from None
+    return {address: name for address, name in names.items() if name is not None} or None
+
+  @_endpoint
+  def set_node_operator(self, actor, node_address, operator=None, name=None, address=None, contact=None,
+                        agreement_date=None):
+    """RM-407: declare who operates a node, replacing any earlier declaration. The Provider only."""
+    account = self._actor(actor, creator=True)
+    try:
+      declared = node_operators.declaration(node_address, operator, name, address, contact, agreement_date)
+    except drafts.DraftInvalid:
+      raise AdministrationDenied(400, "invalid_request") from None
+    # A day of tolerance for the writer's time zone; a stored row is not re-judged by a later clock.
+    if (declared["agreement_date"] or "") > (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat():
+      raise AdministrationDenied(400, "invalid_request")
+    self.store.put("node_operator", node_address, record={
+      **declared, "declared_by": account.account_id, "declared_at": datetime.now(timezone.utc).isoformat()})
+    return {"accountId": account.account_id,
+            "declaration": node_operators.declaration_dto(self.store.get("node_operator", node_address))}
+
+  @_endpoint
+  def list_node_operators(self, actor):
+    """RM-407: every declared node, by address. The Provider only: the rows carry a third party's contact."""
+    self._actor(actor, creator=True)
+    rows = sorted(self.store.list_node_operators(), key=lambda row: row["node_address"])
+    return {"operators": [node_operators.declaration_dto(row) for row in rows]}
 
   def _refuse_node_ip_drift(self, nodes, node_ips):
     """RM-343: before any write, each planned node whose pack printed an IP must publish that IP now
@@ -684,7 +840,8 @@ class TenantAdministrationService:
             "adminCount": len({m["accountId"] for m in active if m["role"] == "tenant_admin"}),
             "allowPentester": tenant["allow_pentester"], "createdBy": tenant["created_by"],
             "rootAdminId": tenant.get("root_admin_id"),
-            "createdAt": tenant["created_at"], "lastActivityAt": None}
+            "createdAt": tenant["created_at"], "lastActivityAt": None,
+            "authorityBasis": drafts.authority_basis(tenant)}
 
   def _detail(self, tenant, account):
     detail = {**self._row(tenant), "nodeFailurePolicy": self._node_failure_policy(tenant),
@@ -838,6 +995,16 @@ class TenantAdministrationService:
       return {}
     return directory if isinstance(directory, dict) else {}
 
+  def _eth_address(self, address):
+    """RM-404: the node's ETH address, or None when it cannot be derived; one bad address never fails a read."""
+    if self.eth_address_reader is None:
+      return None
+    try:
+      found = self.eth_address_reader(address)
+    except Exception:
+      return None
+    return found if isinstance(found, str) and re.fullmatch("0x[0-9a-fA-F]{40}", found) else None
+
   def _reauth_eligible_nodes(self, tenant_id):
     """RM-102: reauthorization keeps a draining row eligible, with no job check -- a stale local
     job view must never be the reason a still-running job is cut off."""
@@ -977,6 +1144,9 @@ class TenantAdministrationService:
       **{key: row[key] for key in ("exclusions", "declared_source_ips") if key in row},
       # RM-165 stop-all: the generation the job is launched under; absent when the engagement was never stopped.
       **({"stop_all_generation": stop_all_generation(row)} if stop_all_generation(row) else {}),
+      # RM-382: only internal authority is recorded, so reports of the job name the record; absent reads as a contract.
+      **({"authority_basis": drafts.INTERNAL_AUTHORITY}
+         if drafts.authority_basis(tenant) == drafts.INTERNAL_AUTHORITY else {}),
       # `AuthorizationRef` shape, so reports, exports and SIEM hooks read the job snapshot as
       # before. The signed basis is the engagement's contract, signed by the tenant's legal signer. No
       # document reference: the job is readable under `reports:view`, while the contract itself is
@@ -1190,8 +1360,7 @@ class TenantAdministrationService:
     for row in rows:
       contract_id, _ = self._engagement_contract(tenant, row["contract_sha256"])
       fleet = next((entry for entry in facts["contracts"] if entry["id"] == contract_id), {"nodes": [], "node_ips": {}})
-      pack = next((doc for doc in row["documents"]
-                   if doc["kind"] == "agreement" and doc["title"] == engagement_drafts.SIGNED_PACK_TITLE), None)
+      pack = engagement_drafts.signed_pack(row["documents"])
       generated = [doc for doc in row["documents"] if doc["title"] == engagement_drafts.GENERATED_PACK_TITLE]
       facts["engagements"].append({
         "id": row["engagement_id"], "at": row["created_at"], "committed_at": row.get("committed_at"),
@@ -1313,8 +1482,8 @@ class TenantAdministrationService:
         if node["state"] != "retired" and node["nodeAddress"] not in peers:
           held.setdefault(node["nodeAddress"], []).append({"tenantId": tenant["tenant_id"], "state": node["state"]})
     names = self._node_directory(held)
-    return {"nodes": [{"nodeAddress": peer, **named_entry(directory, peer), "readiness": node_readiness(
-      directory, peer, True)} for peer in peers],
+    return {"nodes": [{"nodeAddress": peer, "eth_address": self._eth_address(peer), **named_entry(directory, peer),
+                       "readiness": node_readiness(directory, peer, True)} for peer in peers],
             "notInDeployment": [{"nodeAddress": address, "alias": named_entry(names, address)["alias"],
                                  "tenants": sorted(held[address], key=lambda t: t["tenantId"])}
                                 for address in sorted(held)]}
@@ -1332,7 +1501,7 @@ class TenantAdministrationService:
   @staticmethod
   def _engagement_document(ref):
     return {"sha256": ref["sha256"], "filename": ref["filename"], "mime": ref["mime"],
-            "sizeBytes": ref["size_bytes"], "uploadedAt": ref["uploaded_at"]}
+            "sizeBytes": ref["size_bytes"], "uploadedAt": ref["uploaded_at"], **signed_flag(ref)}
 
   def _engagement_status(self, row):
     """RM-248: the lifecycle state on the backend clock: revoked, expired, scheduled, suspended, active."""
@@ -1464,12 +1633,12 @@ class TenantAdministrationService:
       tenant_contracts.FIRST_CONTRACT_ID, contract, tenant.get("contract_generated"),
       _contract_term(tenant, tenant_contracts.FIRST_CONTRACT_ID),
       (tenant.get("contract_generated") or {}).get("nodes") or [], None, tenant.get("contract_superseded_by"),
-      in_force != tenant_contracts.FIRST_CONTRACT_ID)]
+      in_force != tenant_contracts.FIRST_CONTRACT_ID, basis=drafts.authority_basis(tenant))]
     for contract_id, block in _contract_blocks(tenant).items():
       entries.append(tenant_contracts.contract_entry(
         contract_id, block["contract"], block["contract_generated"],
         _contract_term(tenant, contract_id), block["nodes"],
-        block["supersedes"], block["superseded_by"], contract_id != in_force))
+        block["supersedes"], block["superseded_by"], contract_id != in_force, basis=drafts.authority_basis(tenant)))
     return entries
 
   @staticmethod
@@ -1907,6 +2076,153 @@ class TenantAdministrationService:
     row = self._supporting_row(tenant_id, owner_id, document_id)
     return {key: row[key] for key in ("store", "ref", "sha256", "filename", "size_bytes")}
 
+  # RM-116: every document bound to a tenant, read from the records above. Nothing is written and no file is
+  # read. A document is named by `(owner_id, document_id)`: a contract file by its contract id, a `c_1` slot by
+  # `slot_document_id`, the others by their own ids.
+
+  def _contract_documents(self, tenant):
+    """`(contract id, document id, kind, stored reference)` of every activated contract file."""
+    if tenant.get("contract") is None:
+      return
+    for contract_id in (tenant_contracts.FIRST_CONTRACT_ID, *_contract_blocks(tenant)):
+      if contract_id == tenant_contracts.FIRST_CONTRACT_ID:
+        refs = {kind: tenant.get(kind) for kind in _TENANT_DOCUMENT_KINDS}
+      else:
+        refs = {"contract": _contract_blocks(tenant)[contract_id]["contract"]}
+      for kind, ref in refs.items():
+        if ref is None:
+          continue
+        if not _valid_contract(ref):
+          raise TenantStoreError("Invalid tenant contract record")
+        yield contract_id, contract_id if kind == "contract" else slot_document_id(contract_id, kind), kind, ref
+
+  @staticmethod
+  def _document_row(source, owner_id, document_id, kind, title, sha256, uploaded_at, can_download, **more):
+    """One row of the list; `more` holds the keys only some rows have. `proof` is filled by the caller."""
+    return {"source": source, "document_id": document_id, "owner_id": owner_id, "kind": kind, "title": title,
+            "sha256": sha256, "uploaded_at": uploaded_at, "can_download": can_download, **more,
+            "proof": {"status": "not_anchored"}, "content_check": {"status": "unchecked"}}
+
+  def _content_status(self, tenant_id, engagement, sha256, files):
+    """RM-111's `state` of one listed file, from the stored records; no check is started. `unavailable` when this
+    file's record cannot be read."""
+    try:
+      return document_checks.document_state(
+        self.store, tenant_id, engagement["engagement_id"], sha256, engagement, files)["state"]
+    except TenantStoreError:
+      return "unavailable"
+
+  @_endpoint
+  def list_tenant_documents(self, actor, tenant_id):
+    """`proof_keys` holds, per row, the anchor event keys that are the file's own proof; the plugin reads the
+    anchors outside this lock and never answers the keys."""
+    tenant, account = self._authorized_tenant(actor, tenant_id)
+    admin = holds_platform_role(account)
+    platform = any(membership.role in PLATFORM_ROLES for membership in account.tenant_memberships)
+    documents_right = self._permission(account, tenant, "engagements:documents")
+    rows, keys = [], []
+
+    def add(proof_keys, *args, **more):
+      rows.append(self._document_row(*args, **more))
+      keys.append(proof_keys)
+
+    def supporting(owner_id, detail, can_download, **parent):
+      for row in stored_supporting.get(owner_id, ()):
+        view = supporting_documents.dto(row, detail, admin)
+        more = {snake: view[camel] for camel, snake in (("comment", "comment"), ("filename", "filename"),
+                                                        ("mime", "mime"), ("sizeBytes", "size_bytes"),
+                                                        ("uploadedBy", "uploaded_by")) if camel in view}
+        if view["withdrawn"] is not None:
+          more["withdrawn"] = view["withdrawn"]
+        add([document_key(owner_id, row["document_id"], event) for event in ("activated", "uploaded")],
+            "supporting_document", owner_id, row["document_id"], row["document_kind"], row["title"], row["sha256"],
+            row["uploaded_at"], can_download, **more, **parent)
+
+    # Read once for the tenant: a read per owner would scan the whole namespace under the lock each time.
+    stored_supporting = {}
+    for row in self.store.list_supporting_documents(tenant_id):
+      stored_supporting.setdefault(row["owner_id"], []).append(row)
+
+    def file_facts(ref):
+      return {"filename": ref["filename"], "mime": ref["mime"], "size_bytes": ref["size_bytes"],
+              **({"uploaded_by": ref["uploaded_by"]} if platform else {})}
+
+    if admin:
+      contracts = {}
+      for contract_id, document_id, kind, ref in self._contract_documents(tenant):
+        _, superseded_by, _, _ = self._contract_lineage(tenant, contract_id)
+        contracts[contract_id] = {"contract_id": contract_id,
+                                  **({"superseded_by": superseded_by} if superseded_by else {})}
+        proof = (activation_key(tenant_id, contract_id, tenant_contracts.contract_no(contract_id))
+                 if kind == "contract" else document_key(contract_id, document_id, "activated"))
+        add([proof], "tenant_contract", contract_id, document_id, kind, ref["filename"], ref["sha256"],
+            ref["uploaded_at"], True, contract=contracts[contract_id], **file_facts(ref))
+      for contract_id, contract in contracts.items():
+        supporting(contract_id, True, True, contract=contract)
+
+    engagements = self.store.list_engagements(tenant_id)
+    replacements = self._replacements(engagements)
+    for engagement in engagements:
+      engagement_id = engagement["engagement_id"]
+      superseded_by = engagement.get("superseded_by") or replacements.get(engagement_id)
+      parent = {"engagement_id": engagement_id, "display_name": engagement["display_name"],
+                "active": engagement["active"],
+                **({"revoked_at": engagement["revoked_at"]} if not engagement["active"] else {}),
+                **({"superseded_by": superseded_by} if superseded_by else {})}
+      # The activation anchor names the signed pack's hash, so it is that file's own proof (`_attest_engagement`).
+      pack = engagement_drafts.signed_pack(engagement["documents"])
+      first = len(rows)
+      for document in engagement["documents"]:
+        proof = (activation_key(tenant_id, engagement_id, 1) if document is pack
+                 else document_key(engagement_id, document["document_id"], "activated"))
+        add([proof], "engagement_document", engagement_id, document["document_id"], document["kind"],
+            document["title"], document["sha256"], document["uploaded_at"], documents_right,
+            comment=document["comment"], engagement=parent, **file_facts(document))
+      supporting(engagement_id, admin or documents_right, documents_right, engagement=parent)
+      # Contract files are not checked: their rows stay `unchecked`.
+      files = document_checks.owner_files(self.store, tenant_id, engagement_id, engagement,
+                                          stored_supporting.get(engagement_id, ()))
+      # A withdrawn row stays `unchecked`: the same bytes may be a live file again, and the result is that file's.
+      # RM-116: so does the generated pack's, which is never checked, even when the same bytes were also uploaded.
+      generated = document_checks.generated_packs(engagement["documents"])
+      for row in (row for row in rows[first:] if "withdrawn" not in row and not (
+          row["source"] == "engagement_document" and row["kind"] == "other" and row["sha256"] in generated)):
+        row["content_check"] = {"status": self._content_status(tenant_id, engagement, row["sha256"], files)}
+
+    order = sorted(range(len(rows)), key=lambda index: rows[index]["uploaded_at"], reverse=True)
+    return {"tenant_id": tenant_id, "documents": [rows[index] for index in order],
+            "proof_keys": [keys[index] for index in order]}
+
+  @_endpoint
+  def tenant_document_ref(self, actor, tenant_id, owner_id, document_id):
+    """The stored reference of one listed document, for the signature read: visible as its row is, and an
+    engagement's supporting file, whose facts need `engagements:documents`, needs it here too."""
+    if not isinstance(document_id, str) or not (tenant_contracts.valid_contract_id(owner_id)
+                                                or valid_engagement_id(owner_id)):
+      raise AdministrationDenied(400, "invalid_request")
+    if supporting_documents.valid_document_id(document_id):
+      self._supporting_owner(actor, tenant_id, owner_id, "engagements:documents")
+      ref = self._supporting_row(tenant_id, owner_id, document_id)
+    elif tenant_contracts.valid_contract_id(owner_id):
+      tenant, _ = self._platform_tenant(actor, tenant_id)
+      contract_id, dash, slot = document_id.partition("-")
+      # Only the first contract has slot documents (`_contract_documents`).
+      if not tenant_contracts.valid_contract_id(contract_id) or (
+          dash and (contract_id != tenant_contracts.FIRST_CONTRACT_ID or slot not in _TENANT_DOCUMENT_KINDS[1:])):
+        raise AdministrationDenied(400, "invalid_request")
+      ref = next((ref for owner, named, _, ref in self._contract_documents(tenant)
+                  if (owner, named) == (owner_id, document_id)), None)
+    else:
+      self._authorized_tenant(actor, tenant_id)
+      if not re.fullmatch(r"ed_[1-9][0-9]*", document_id):
+        raise AdministrationDenied(400, "invalid_request")
+      row = self.store.get("engagement", tenant_id, owner_id)
+      ref = None if row is None else next(
+        (document for document in row["documents"] if document["document_id"] == document_id), None)
+    if ref is None:
+      raise AdministrationDenied(404, "not_found")
+    return {key: ref[key] for key in ("store", "ref", "sha256")}
+
   def _assignment_conflict(self, tenant_id, node_address, mode):
     """RM-102 conflict precedence for (tenant, node, mode), over every tenant's live row for the
     node: own row draining; own live row, same mode (`assigned`, idempotent); own live row, the other
@@ -2064,6 +2380,13 @@ class TenantAdministrationService:
       raise TenantStoreError("Node eligibility is unavailable")
     if node_address not in peers:
       raise AdministrationDenied(400, "ineligible_node")
+    # RM-407: an assignment the tenant already holds is only answered.
+    if self._assignment_conflict(tenant_id, node_address, mode or "shared")[0] != "assigned":
+      if _record_authority(tenant, _contract_in_force(tenant)):
+        self._refuse_third_party([{"node_address": node_address}], True)
+      # Reached only without a node list: a third party needs an amendment that names it.
+      self._refuse_operators_outside_contract(tenant, _contract_in_force(tenant), [node_address])
+      self._refuse_undeclared_nodes([{"node_address": node_address}])
     return self._assign_node(account, tenant_id, node_address, mode if mode is not None else "shared", row)
 
   @_endpoint
@@ -2098,17 +2421,24 @@ class TenantAdministrationService:
       block = _contract_blocks(tenant).get(contract_id)
       if block is None:
         raise AdministrationDenied(404, "not_found")
-      return {"legal": _legal_dto(legal), "contract": block["contract"],
+      return {"legal": _legal_dto(legal), "contract": block["contract"], **self._authority_dto(tenant, contract_id),
               "compliance_types": tenant.get("compliance_types"),
               "framework_agreement": None, "data_handling": None, "governance": None,
               "contract_generated": block["contract_generated"], "contract_id": contract_id,
               **{key: block[key] for key in ("effective_from", "effective_until", "nodes", "supersedes", "superseded_by")}}
     return {"legal": _legal_dto(legal), "contract": contract,
+            **self._authority_dto(tenant, tenant_contracts.FIRST_CONTRACT_ID),
             **{key: tenant.get(key) for key in _DRAFT_TENANT_FIELDS},
             "contract_generated": tenant.get("contract_generated"),
             # RM-133: a tenant without a contract names none.
             "contract_id": tenant_contracts.FIRST_CONTRACT_ID if contract is not None else None, "supersedes": None,
             "superseded_by": tenant.get("contract_superseded_by")}
+
+  @staticmethod
+  def _authority_dto(tenant, contract_id):
+    """RM-382: the basis and, for an internal authority record, its testing authorizer."""
+    return {"authority_basis": drafts.authority_basis(tenant),
+            "testing_authorizer": _record_authority(tenant, contract_id).get("testing_authorizer")}
 
   def _platform_tenant(self, actor, tenant_id):
     """An active tenant read by a full-portfolio Super-Tenant Admin: the tenant check first, then
@@ -2128,7 +2458,8 @@ class TenantAdministrationService:
   # RM-139: the retired tenant `integration` rows are deleted at plugin start, not here.
   # RM-261: the supporting documents of its engagements and contracts go with it, rows and files.
   # RM-335 R5d: the supporting rows go first, while their parents still give their anchors a source.
-  _DELETABLE_KINDS = ("supporting_document", "engagement", "tenant_node", "tenant_contract_draft")
+  _DELETABLE_KINDS = ("supporting_document", "engagement", "tenant_node", "tenant_contract_draft",
+                      "document_check", "document_scope_check")
 
   def _tenant_for_delete(self, actor, tenant_id):
     account = self._actor(actor)
@@ -2155,6 +2486,18 @@ class TenantAdministrationService:
       raise AdministrationDenied(409, "tenant_has_members")
     return tenant, account
 
+  def _tenant_engagement_drafts(self, tenant_id):
+    """RM-382: `(ids, file references)` of the tenant's open engagement drafts, read raw: they hold the testing
+    authorizer, so they go with the tenant. Carried files are the engagement's, never the draft's."""
+    found = []
+    for ids in self.store.child_record_ids("engagement_draft", {"tenant_id": tenant_id}):
+      row = self.store.raw_record("engagement_draft", *ids) or {}
+      slot = row.get("document") if isinstance(row.get("document"), dict) else {}
+      carried = row.get(engagement_drafts.CARRIED) if isinstance(row.get(engagement_drafts.CARRIED), list) else []
+      found.append((ids, [slot.get("document"), slot.get("generated"),
+                          *(entry for entry in carried if isinstance(entry, dict) and entry.get("added"))]))
+    return found
+
   def _tenant_document_refs(self, tenant):
     """Every stored document the tenant's records point at, read from the raw rows. RM-110: the
     contract's generated baseline (`contract_generated.ref`) is one of them."""
@@ -2173,6 +2516,8 @@ class TenantAdministrationService:
       refs.extend(documents)
     for ids in self.store.tenant_record_ids("supporting_document", tenant["tenant_id"]):
       refs.append(self.store.raw_record("supporting_document", *ids) or {})
+    for _, files in self._tenant_engagement_drafts(tenant["tenant_id"]):
+      refs.extend(files)
     # RM-120: revision snapshots of the tenant's framework assessments, from the compliance rows.
     refs.extend(compliance.document_refs(self, tenant["tenant_id"]))
     done = set(tenant.get("deleting", {}).get("deleted_refs", []))
@@ -2238,6 +2583,13 @@ class TenantAdministrationService:
     tenant, _ = self._tenant_for_delete(actor, tenant_id)
     if not isinstance(tenant.get("deleting"), dict) or self._tenant_document_refs(tenant):
       raise AdministrationDenied(409, "conflict")
+    # RM-111: check records under draft ids, which the kinds below do not reach: open drafts, and the drafts of
+    # engagements whose records an activation could not move. Before the engagement rows go.
+    drafts_ = {ids[-1] for ids in self.store.child_record_ids("engagement_draft", {"tenant_id": tenant_id})}
+    drafts_ |= {"ted_" + ids[-1][3:] for ids in self.store.tenant_record_ids("engagement", tenant_id)
+                if valid_engagement_id(ids[-1])}
+    for draft_id in sorted(drafts_):
+      document_checks.drop_draft_records(self.store, draft_id)
     counts = {}
     for kind in self._DELETABLE_KINDS:
       ids = self.store.tenant_record_ids(kind, tenant_id)
@@ -2248,6 +2600,8 @@ class TenantAdministrationService:
             raise TenantStoreError("Owed anchor not written")
         self.store.delete(kind, *record_ids)
       counts[kind] = len(ids)
+    for record_ids, _ in self._tenant_engagement_drafts(tenant_id):
+      self.store.delete("engagement_draft", *record_ids)
     # RM-125: the assets name their tenant in the row, not the key; found unvalidated, as above.
     asset_ids = self.store.child_record_ids("tenant_asset", {"tenant_id": tenant_id})
     for record_ids in asset_ids:
@@ -2862,9 +3216,16 @@ class TenantAdministrationService:
     # RM-127: the signed contract lists the nodes; the copy is dropped first, in its own update.
     if previous["items"]["contract"]["state"] == "signed" and row["nodes"] != previous["nodes"]:
       raise AdministrationDenied(409, "nodes_locked")
+    # RM-382: the basis decides what the draft's documents are, so it is fixed by the first of them.
+    if (drafts.authority_basis(row) != drafts.authority_basis(previous)
+        and any(item["generated"] or item["document"] for item in previous["items"].values())):
+      raise AdministrationDenied(409, "authority_basis_locked")
     contract = previous["items"]["contract"]  # and its dates
     if contract["state"] == "signed" and drafts.term_of(row["items"]["contract"]) != drafts.term_of(contract):
       raise AdministrationDenied(409, "term_locked")
+    if contract["state"] == "signed" and any(
+        row.get(key) != previous.get(key) for key in ("contract_terms", "testing_authorizer")):
+      raise AdministrationDenied(409, "terms_locked")
     row = {**row, "items": {**row["items"], "contract": drafts.keep_printed_term(row["items"]["contract"], contract)}}
     self._check_node_plan(account, previous, row)
     return {"draft": self._write_tenant_draft(row, account, previous), "dropped": dropped}
@@ -2885,6 +3246,9 @@ class TenantAdministrationService:
     kind = self._draft_document_kind(document_kind)
     if not valid_doc_ref(document) or document["uploaded_by"] != account.account_id:
       raise AdministrationDenied(400, "contract_invalid" if kind == "contract" else "document_invalid")
+    if kind == "contract":
+      self._refuse_third_party(previous["nodes"], bool(drafts.authority(previous)))
+      self._refuse_other_operators(previous["nodes"], (previous["items"][kind]["generated"] or {}).get("third_parties"))
     row = previous
     replaced = row["items"][kind]["document"]
     row = {**row, "items": {**row["items"], kind: {**row["items"][kind], "state": "signed",
@@ -3194,6 +3558,12 @@ class TenantAdministrationService:
                     or signed and engagement_drafts.pack_contract(row) == contract_id)
                for row in self.store.list_engagement_drafts())
 
+  def _signed_pack_names(self, tenant_id, contract_id):
+    """RM-404: does an engagement draft's signed pack name this contract, by its pick or as printed."""
+    return any(row["parent"].get("tenant_id") == tenant_id and row["document"]["state"] == "signed"
+               and contract_id in (engagement_drafts.contract_pick(row), engagement_drafts.pack_contract(row))
+               for row in self.store.list_engagement_drafts())
+
   @staticmethod
   def _plan(nodes):
     return [{"node_address": entry["node_address"], "mode": entry["mode"]} for entry in nodes]
@@ -3228,14 +3598,43 @@ class TenantAdministrationService:
       raise AdministrationDenied(409, "contract_superseded")
 
   def _engagement_out(self, row):
-    """RM-252: a row as answered, with the nodes its source holds now beside it for the stale item."""
-    return {**row, engagement_drafts.SOURCE_NODES: self._pack_source(row)[1]}
+    """RM-252: a row as answered, with what its source holds now beside it for the stale item."""
+    return {**row, **self._source_fields(row)}
+
+  def _source_fields(self, row):
+    bound = self._bound_record(row)
+    return {engagement_drafts.SOURCE_NODES: self._pack_source(row)[1],
+            engagement_drafts.SOURCE_TERMS: None if bound is None else engagement_drafts.contract_values(bound[0]),
+            engagement_drafts.SOURCE_AUTHORITY: None if bound is None else bound[1]}
+
+  def _bound_record(self, row):
+    """`(contract_terms, authority)` of the record an engagement pack must print now (None when unreadable): a
+    tenant draft's or pending amendment's, else its contract's on the tenant. RM-404: the terms; RM-382: the
+    `drafts.authority`."""
+    parent = row["parent"]
+    if "draft_id" in parent:
+      found = self.store.get("tenant_draft", parent["draft_id"])
+      return None if found is None else (found.get("contract_terms"), drafts.authority(found))
+    pick = engagement_drafts.contract_pick(row) or tenant_contracts.FIRST_CONTRACT_ID
+    if self._pending_pick(parent["tenant_id"], pick):
+      pending = self.store.get("tenant_contract_draft", parent["tenant_id"], pick)
+      return pending.get("contract_terms"), drafts.authority(pending)
+    else:
+      tenant = self.store.get("tenant", parent["tenant_id"])
+      if tenant is None:
+        return None
+      return _contract_printed_terms(tenant, pick), _record_authority(tenant, pick)
+
+  def _bound_contract_values(self, row):
+    """RM-404: the reference and date of the bound record; None when unreadable."""
+    bound = self._bound_record(row)
+    return None if bound is None else engagement_drafts.contract_values(bound[0])
 
   def _write_engagement_out(self, row, account, previous=None):
     """`_write_engagement_draft` answered as `_engagement_out`, the source read BEFORE the write, so a
     failed read writes nothing (the plugin then discards an uploaded file the row would reference)."""
-    source = self._pack_source(row)[1]
-    return {**self._write_engagement_draft(row, account, previous), engagement_drafts.SOURCE_NODES: source}
+    source = self._source_fields(row)
+    return {**self._write_engagement_draft(row, account, previous), **source}
 
   def _draft_assets(self, requests, parent, previous):
     """RM-125 phase 2b: an `assets` change as stored entries (an empty list clears them). An asset
@@ -3269,6 +3668,8 @@ class TenantAdministrationService:
     if not valid_doc_ref(document) or document["uploaded_by"] != account.account_id:
       raise AdministrationDenied(400, "document_invalid")
     slot = previous["document"]
+    self._refuse_engagement_operators(previous, self._pack_source(previous)[1] or (),
+                                      previous.get(engagement_drafts.PACK_THIRD_PARTIES), gate=False)
     row = {**previous, "document": {**slot, "state": "signed", "document": dict(document)}}
     return {"draft": self._write_engagement_out(row, account),
             "replaced": slot["document"]["ref"] if slot["document"] is not None else None}
@@ -3328,6 +3729,7 @@ class TenantAdministrationService:
     row = self._unlocked_engagement_draft(engagement_draft_id)
     if not set(engagement_drafts.document_refs(row)) <= set(deleted_refs):
       raise AdministrationDenied(409, "conflict")
+    document_checks.drop_draft_records(self.store, engagement_draft_id)
     self.store.delete("engagement_draft", engagement_draft_id)
     return {"engagement_draft_id": engagement_draft_id}
 
@@ -3530,8 +3932,51 @@ class TenantAdministrationService:
     term = json.loads(snapshot).get("term")
     if term is not None and term != {"effectiveFrom": slot["effective_from"], "effectiveUntil": slot["effective_until"]}:
       raise AdministrationDenied(409, "draft_changed")
+    authority = drafts.authority(row)
+    self._refuse_other_authority(json.loads(snapshot), authority)
+    if authority or not contract_id:  # a client's further contracts are amendments
+      self._refuse_third_party(nodes, bool(authority))
+    self._refuse_undeclared_nodes(nodes)
+    third_parties = self._snapshot_third_parties(snapshot)
+    self._refuse_other_operators(nodes, third_parties)
+    terms = self._snapshot_contract_terms(json.loads(snapshot).get("terms"), row.get("contract_terms"), nodes,
+                                          bool(authority))
     return {"accountId": account.account_id, "nodes": nodes, "note": note, "node_ips": self._snapshot_node_ips(snapshot),
-            "term": drafts.term_of(slot)}
+            "term": drafts.term_of(slot), "terms": terms, "authority": authority, "third_parties": third_parties}
+
+  @staticmethod
+  def _refuse_other_authority(snapshot, authority):
+    """RM-382: a pack prints the basis of its record and, for an internal authority, its complete testing
+    authorizer; a pack made for the other basis or another person is refused."""
+    carried = drafts.snapshot_authority(snapshot)
+    if carried.get("authority_basis") == authority.get("authority_basis"):
+      missing = drafts.authority_gaps(carried)
+      if missing:
+        raise AdministrationDenied(409, "draft_incomplete", missing=missing)
+    if carried != authority:
+      raise AdministrationDenied(409, "draft_changed")
+
+  @staticmethod
+  def _snapshot_contract_terms(carried, terms, nodes, internal=False):
+    """RM-404: the terms a contract pack printed, refused unless its snapshot's `terms` (`carried`) are complete and
+    what the draft holds now. A contract draft without terms takes a snapshot without them."""
+    if internal and carried is None:
+      carried = {}  # RM-382: no rollout window, so an authority record always prints terms
+    missing = [] if carried is None else drafts.blank_terms(carried, nodes)
+    if missing:
+      raise AdministrationDenied(409, "draft_incomplete", missing=missing)
+    printed = drafts.printed_terms(terms, nodes, internal)
+    # `True == 1 == 1.0` in Python: a number is compared by type too.
+    if carried != drafts.snapshot_terms(printed, internal) or (
+        carried is not None and any(type(carried.get(key, 0)) is not int for key in ("paymentDays", "liabilityCapEur"))):
+      raise AdministrationDenied(409, "draft_changed")
+    return printed
+
+  def _refuse_other_contract_values(self, row, carried):
+    """RM-404: an engagement pack prints the reference and date of its bound contract, blank for a contract
+    without terms. A snapshot without `terms` names none to compare."""
+    if carried is not None and carried != self._bound_contract_values(row):
+      raise AdministrationDenied(409, "draft_changed")
 
   def _pack_snapshot(self, row, snapshot):
     """RM-252: the contract and nodes an engagement pack's snapshot printed, refused (`draft_changed`)
@@ -3546,7 +3991,15 @@ class TenantAdministrationService:
     if (contract_id != source[0] or (source[1] is not None and nodes != source[1])
         or scope != engagement_drafts.scope(row) or roe != engagement_drafts.roe(row)):
       raise AdministrationDenied(409, "draft_changed")
-    return {"contractId": contract_id, "nodes": nodes, "scope": scope, "roe": roe}
+    third_parties = self._snapshot_third_parties(snapshot)
+    self._refuse_engagement_operators(row, nodes, third_parties)
+    terms = printed.get("terms")
+    self._refuse_other_contract_values(row, terms)
+    bound = self._bound_record(row)
+    authority = {} if bound is None else bound[1]
+    self._refuse_other_authority(printed, authority)
+    return {"contractId": contract_id, "nodes": nodes, "scope": scope, "roe": roe, "terms": terms,
+            "authority": authority, "third_parties": third_parties}
 
   @staticmethod
   def _snapshot_roe(printed):
@@ -3603,7 +4056,8 @@ class TenantAdministrationService:
   @_endpoint
   def attach_generated_document(self, actor, draft_id, engagement_draft_id, document_kind, document, snapshot_sha256,
                                 generated_at, nodes=None, tenant_id=None, contract_id=None, note=None,
-                                pack_contract=None, pack_scope=None, pack_roe=None, node_ips=None, term=None):
+                                pack_contract=None, pack_scope=None, pack_roe=None, node_ips=None, term=None,
+                                terms=None, authority=None, third_parties=None):
     """Write the `generated` block (the stored ref plus the baseline stamps; `uploaded_by` and
     `generated_by` are the generating admin) and set the item `generated`, from `missing`,
     `generated` or `awaiting_signature` (never from `signed`). Answers the row and the ref of the
@@ -3625,6 +4079,14 @@ class TenantAdministrationService:
         generated["node_ips"] = node_ips
       # As authorized, not the draft's now: a date saved while the file was being stored makes the pack stale.
       generated["term"] = term
+      # RM-404: likewise the terms; an engagement pack's are re-checked below instead.
+      if terms is not None:
+        generated["terms"] = terms
+      # RM-382: and the testing authorizer of an internal authority record; a later change makes it stale.
+      if authority:
+        generated["testing_authorizer"] = authority["testing_authorizer"]
+      if third_parties is not None:
+        generated["third_parties"] = third_parties
     if (not drafts.valid_generated(generated, with_nodes=with_nodes)
         or generated["uploaded_by"] != account.account_id):
       raise AdministrationDenied(400, refusal)
@@ -3637,8 +4099,20 @@ class TenantAdministrationService:
       if (pack_contract != source[0] or (source[1] is not None and nodes != source[1])
           or pack_scope != engagement_drafts.scope(previous) or pack_roe != engagement_drafts.roe(previous)):
         raise AdministrationDenied(409, "draft_changed")
+      self._refuse_other_contract_values(previous, terms)
+      bound = self._bound_record(previous)
+      if (authority or {}) != ({} if bound is None else bound[1]):
+        raise AdministrationDenied(409, "draft_changed")
     if with_nodes and (nodes != previous["nodes"] or (contract_id and note != previous.get("note"))):
       raise AdministrationDenied(409, "draft_changed")
+    if engagement_draft_id:  # RM-407: again, under the lock of this write
+      self._refuse_engagement_operators(previous, nodes or [], third_parties)
+    else:
+      internal = bool(drafts.authority(previous))
+      if internal or draft_id:
+        self._refuse_third_party(nodes or [], internal)
+      self._refuse_undeclared_nodes(nodes or [])
+      self._refuse_other_operators(nodes or [], third_parties)
     replaced = slot["generated"]["ref"] if slot["generated"] is not None else None
     if draft_id:
       slot = {**slot, "state": "generated", "generated": generated}
@@ -3647,8 +4121,18 @@ class TenantAdministrationService:
       row = self._write_tenant_contract_draft({**previous, "state": "generated", "generated": generated}, account)
     else:
       # RM-252: the pack is stored with the contract and nodes its snapshot printed.
+      # RM-404: and the contract values. A snapshot without `terms` printed blanks; that is recorded only while the
+      # contract has none, so a console that never sends them does not get a pack that is stale at once.
+      values = terms
+      if values is None and self._bound_contract_values(previous) == engagement_drafts.BLANK_CONTRACT_VALUES:
+        values = dict(engagement_drafts.BLANK_CONTRACT_VALUES)
       row = self._write_engagement_out(
-        {**{key: value for key, value in previous.items() if key != engagement_drafts.PACK_ROE},
+        {**{key: value for key, value in previous.items()
+            if key not in (engagement_drafts.PACK_ROE, engagement_drafts.PACK_TERMS, engagement_drafts.PACK_AUTHORITY,
+                           engagement_drafts.PACK_THIRD_PARTIES)},
+         **({engagement_drafts.PACK_TERMS: values} if values else {}),
+         **({engagement_drafts.PACK_AUTHORITY: authority} if authority else {}),
+         **({engagement_drafts.PACK_THIRD_PARTIES: third_parties} if third_parties else {}),
          engagement_drafts.PACK_PICK: pack_contract, engagement_drafts.PACK_NODES: nodes,
          engagement_drafts.PACK_SCOPE: pack_scope, **({engagement_drafts.PACK_ROE: pack_roe} if pack_roe else {}),
          "document": {**slot, "state": "generated", "generated": generated}}, account)
@@ -3776,7 +4260,7 @@ class TenantAdministrationService:
         return None
       revoked = self._finish_replacement(existing)
       if not keep_draft:
-        self.store.delete("engagement_draft", engagement_draft_id)
+        self._close_activated_draft(engagement_draft_id, tenant_id, engagement_id)
       return {"engagementId": engagement_id, "tenantId": tenant_id, "replayed": True,
               "engagementHash": existing["engagement_hash"], "actor": account.account_id, "revoked": revoked}
     if replay_only:
@@ -3797,6 +4281,8 @@ class TenantAdministrationService:
     if not completeness["complete"]:
       raise AdministrationDenied(409, "draft_incomplete", missing=completeness["missing"],
                                  reasons=completeness["reasons"])
+    if not amendment or preflight:  # RM-407: before the first write; an amendment's resume is not re-judged
+      self._refuse_engagement_operators(row, self._pack_source(row)[1] or (), row.get(engagement_drafts.PACK_THIRD_PARTIES))
     tenant, account = self._authorized_tenant(actor, tenant_id, "engagements:create")
     if revoke_superseded:
       self._authorized_tenant(actor, tenant_id, "engagements:revoke")
@@ -3809,7 +4295,7 @@ class TenantAdministrationService:
               "comment": "" if generated is None else engagement_drafts.BASELINE_PREFIX + generated["sha256"]}]
     if generated is not None:
       packs.append({**stored["generated"], "kind": "other", "title": engagement_drafts.GENERATED_PACK_TITLE,
-                    "comment": "snapshot sha256 " + generated["snapshot_sha256"]})
+                    "comment": engagement_drafts.SNAPSHOT_PREFIX + generated["snapshot_sha256"]})
     # Instead of "uploader equals creator": each pack's uploader holds the platform role now, as the
     # tenant documents (`_first_preparation_documents`).
     for pack in (*packs, *engagement_drafts.added_refs(row)):
@@ -3857,9 +4343,108 @@ class TenantAdministrationService:
     self.store.put("engagement", tenant_id, engagement_id, record=record)
     revoked = self._finish_replacement(record)
     if not keep_draft:
-      self.store.delete("engagement_draft", engagement_draft_id)
+      self._close_activated_draft(engagement_draft_id, tenant_id, engagement_id)
     return {"engagementId": engagement_id, "tenantId": tenant_id, "replayed": False,
             "engagementHash": record["engagement_hash"], "actor": account.account_id, "revoked": revoked}
+
+  def _close_activated_draft(self, engagement_draft_id, tenant_id, engagement_id):
+    """The activated draft's content-check records move to the engagement, then the row goes."""
+    try:
+      document_checks.move_draft_records(self.store, engagement_draft_id, tenant_id, engagement_id)
+    except TenantStoreError as exc:  # advisory records: they never block an activation
+      logging.getLogger(__name__).warning("content check records not moved: %s", type(exc).__name__)
+    self.store.delete("engagement_draft", engagement_draft_id)
+
+  # RM-111: the document content check. The plugin reads and parses the file outside this lock; these operations
+  # name the files an owner holds and write and read the records.
+
+  def _checked_owner(self, tenant_id, owner_id):
+    """`(scope tenant, row)` of an engagement draft (scope: its own id) or an engagement."""
+    if engagement_drafts.valid_engagement_draft_id(owner_id):
+      return owner_id, self._engagement_draft(owner_id)
+    row = self.store.get("engagement", tenant_id, self._engagement_id(owner_id))
+    if row is None:
+      raise AdministrationDenied(404, "not_found")
+    return tenant_id, row
+
+  def _checked_file(self, tenant_id, owner_id, sha256):
+    if not document_checks.valid_sha256(sha256):
+      raise AdministrationDenied(400, "invalid_request")
+    scope, row = self._checked_owner(tenant_id, owner_id)
+    files = document_checks.owner_files(self.store, scope, owner_id, row)
+    if sha256 not in files:
+      raise AdministrationDenied(404, "not_found")
+    return scope, row, files
+
+  def _check_answer(self, scope, owner_id, sha256, row, files):
+    return {"sha256": sha256, "contentCheck": document_checks.document_state(
+      self.store, scope, owner_id, sha256, row, files)}
+
+  @_endpoint
+  def content_check_targets(self, actor, tenant_id, owner_id):
+    """The owner's files and targets, for the check the plugin runs after a write."""
+    self._actor(actor, creator=True)
+    scope, row = self._checked_owner(tenant_id, owner_id)
+    files = document_checks.owner_files(self.store, scope, owner_id, row)
+    # `due`: no record yet, or one made for other targets.
+    due = [sha for sha, file in files.items()
+           if document_checks.needs_check(self.store, scope, owner_id, sha, row, file["kind"],
+                                          compare=file["baseline"] is not None)]
+    return {"scope": scope, "files": files, "due": due, "targets": document_checks.targets_of(row)}
+
+  @_endpoint
+  def authorize_content_check(self, actor, tenant_id, owner_id, sha256):
+    self._actor(actor, creator=True)
+    scope, row, files = self._checked_file(tenant_id, owner_id, sha256)
+    return {"scope": scope, "file": files[sha256], "targets": document_checks.targets_of(row)}
+
+  @_endpoint
+  def record_content_check(self, actor, tenant_id, owner_id, sha256, result):
+    self._actor(actor, creator=True)
+    scope, row, files = self._checked_file(tenant_id, owner_id, sha256)
+    document_checks.record_result(self.store, scope, owner_id, sha256, files[sha256]["kind"], result,
+                                  files[sha256]["baseline"])
+    return self._check_answer(scope, owner_id, sha256, row, files)
+
+  @_endpoint
+  def confirm_document_content(self, actor, tenant_id, owner_id, sha256, reason, text_sha256=None):
+    """A Super-Tenant Admin records that they read this file: only one with warnings checked for the owner's
+    targets, or one that could not be checked. A scan with no text names its checked text version."""
+    account = self._actor(actor, creator=True)
+    scope, row, files = self._checked_file(tenant_id, owner_id, sha256)
+    kind = files[sha256]["kind"]
+    state = document_checks.document_state(self.store, scope, owner_id, sha256, row, files)["state"]
+    if state != "not_checkable" and (state != "warnings" or document_checks.needs_check(
+        self.store, scope, owner_id, sha256, row, kind)):
+      raise AdministrationDenied(409, "nothing_to_confirm")
+    if text_sha256 is not None or self.store.get(document_checks.CHECK, scope, sha256, kind)["reason"] == "no_text":
+      text = None
+      if document_checks.valid_sha256(text_sha256) and text_sha256 != sha256 and text_sha256 in files:
+        text = self.store.get(document_checks.CHECK, scope, text_sha256, files[text_sha256]["kind"])
+      if text is None or text["status"] != "checked":
+        raise AdministrationDenied(400, "text_version_invalid")
+    try:
+      document_checks.record_confirmation(self.store, scope, owner_id, sha256, kind, account.account_id, reason,
+                                          text_sha256)
+    except (ValueError, TypeError):
+      raise AdministrationDenied(400, "invalid_request") from None
+    return {**self._check_answer(scope, owner_id, sha256, row, files), "tenantId": row.get("tenant_id"),
+            "accountId": account.account_id}
+
+  @_endpoint
+  def content_check_states(self, actor, tenant_id, owner_id):
+    """`{sha256: state}` of an owner's files. A draft is the Super-Tenant Admin's; an engagement's states are
+    read with its reports, the findings only with its documents."""
+    if engagement_drafts.valid_engagement_draft_id(owner_id):
+      self._actor(actor, creator=True)
+      detail = True
+    else:
+      tenant, account = self._authorized_tenant(actor, tenant_id)
+      detail = holds_platform_role(account) or self._permission(account, tenant, "engagements:documents")
+    scope, row = self._checked_owner(tenant_id, owner_id)
+    files = document_checks.owner_files(self.store, scope, owner_id, row)
+    states = {sha: document_checks.document_state(self.store, scope, owner_id, sha, row, files) for sha in files}
+    return states if detail else {sha: {"state": value["state"]} for sha, value in states.items()}
 
   # RM-133 step 2: contract drafts, a tenant's further contracts prepared on the active tenant. A
   # full-portfolio Super-Tenant Admin only, after the tenant check (as `get_tenant_contract`). The
@@ -3930,6 +4515,11 @@ class TenantAdministrationService:
     now = datetime.now(timezone.utc)
     row = tenant_contracts.new_draft(tenant_id, contract_id, request_id, account.account_id, now.isoformat())
     row = {**row, "supersedes": supersedes, "nodes": nodes, "effective_from": now.date().isoformat()}
+    terms = _contract_printed_terms(tenant, supersedes)
+    if terms is not None:
+      row["contract_terms"] = copy.deepcopy(terms)
+    # RM-382: a later record has the tenant's basis and starts from the authorizer of the one it continues.
+    row.update(copy.deepcopy(_record_authority(tenant, supersedes)))
     self.store.put("tenant_contract_draft", tenant_id, contract_id, record=row)
     return self.store.get("tenant_contract_draft", tenant_id, contract_id)
 
@@ -3960,12 +4550,22 @@ class TenantAdministrationService:
       raise AdministrationDenied(409, "note_locked")
     if previous["state"] == "signed" and drafts.term_of(row) != drafts.term_of(previous):
       raise AdministrationDenied(409, "term_locked")
+    terms_changed = row.get("contract_terms") != previous.get("contract_terms")
+    authorizer_changed = row.get("testing_authorizer") != previous.get("testing_authorizer")
+    if previous["state"] == "signed" and (terms_changed or authorizer_changed):
+      raise AdministrationDenied(409, "terms_locked")
     row = drafts.keep_printed_term(row, previous)
     if dropped and self._draft_named(tenant_id, contract_id):
       raise AdministrationDenied(409, "contract_draft_in_use")
     # RM-249: a signed copy of an engagement names this contract draft as it is.
     if ((row["nodes"] != previous["nodes"] or row.get("note") != previous.get("note"))
         and self._draft_named(tenant_id, contract_id, signed=True)):
+      raise AdministrationDenied(409, "contract_draft_in_use")
+    # RM-404: of the terms a signed engagement pack prints only reference and date; an unsigned one goes stale.
+    # RM-382: it also prints an authority record's testing authorizer.
+    if ((authorizer_changed or engagement_drafts.contract_values(row.get("contract_terms"))
+         != engagement_drafts.contract_values(previous.get("contract_terms")))
+        and self._signed_pack_names(tenant_id, contract_id)):
       raise AdministrationDenied(409, "contract_draft_in_use")
     for entry in row["nodes"]:
       if entry not in previous["nodes"]:
@@ -3987,7 +4587,15 @@ class TenantAdministrationService:
     return {"accountId": account.account_id}
 
   @_endpoint
-  def attach_tenant_contract_document(self, actor, tenant_id, contract_id, document):
+  def tenant_contract_refs(self, actor, tenant_id):
+    """RM-410. The stored file reference of every contract of the tenant, for the duplicate guards."""
+    tenant, _ = self._platform_tenant(actor, tenant_id)
+    contract = tenant.get("contract")
+    return ([dict(contract)] if _valid_contract(contract) else []) + [
+      dict(block["contract"]) for block in _contract_blocks(tenant).values()]
+
+  @_endpoint
+  def attach_tenant_contract_document(self, actor, tenant_id, contract_id, document, signed_hashes=None):
     """Bind an uploaded signed copy (`store_tenant_contract_document`) and sign the draft. Answers
     the row and the ref the slot held before, whose file the plugin deletes after this write."""
     tenant, account = self._platform_tenant(actor, tenant_id)
@@ -3997,11 +4605,13 @@ class TenantAdministrationService:
     # The same bytes as another contract of the tenant would make two contracts share a sha256,
     # which readers resolve by: refused as in use (a fresh upload has a fresh ref, so the ref scan
     # alone would let it through).
-    if document["sha256"] in _contract_sha256s(tenant):
-      raise AdministrationDenied(409, "contract_in_use")
+    _refuse_same_contract(tenant, document, signed_hashes)
     replaced = previous["document"]
     if replaced is not None and self._draft_named(tenant_id, contract_id):
       raise AdministrationDenied(409, "contract_draft_in_use")
+    if drafts.authority(previous):
+      self._refuse_third_party(previous["nodes"], True)
+    self._refuse_other_operators(previous["nodes"], (previous["generated"] or {}).get("third_parties"))
     row = {**previous, "state": "signed", "document": dict(document)}
     return {"draft": self._write_tenant_contract_draft(row, account),
             "replaced": replaced["ref"] if replaced is not None else None}
@@ -4039,7 +4649,7 @@ class TenantAdministrationService:
     return {"contract_id": contract_id}
 
   @_endpoint
-  def activate_tenant_contract(self, actor, tenant_id, contract_id, documents=None, copies=None):
+  def activate_tenant_contract(self, actor, tenant_id, contract_id, documents=None, copies=None, signed_hashes=None):
     """One further contract's activation (`tenant-contracts.md` 11-11b). `documents` and `copies` (the packs
     of each engagement draft picking this contract) are as the plugin verified them outside this lock.
     Every check runs before the first write; the writes follow in order, each skipped when done:
@@ -4068,8 +4678,7 @@ class TenantAdministrationService:
       if uploader is None or not uploader.active or not holds_platform_role(uploader):
         raise AdministrationDenied(400, "contract_invalid")
     self._refuse_documents_in_use({row["document"]["ref"], row["generated"]["ref"]}, exclude=(tenant_id, contract_id))
-    if row["document"]["sha256"] in _contract_sha256s(tenant):
-      raise AdministrationDenied(409, "contract_in_use")
+    _refuse_same_contract(tenant, row["document"], signed_hashes)
     # RM-249: a revision replaces the contract in force; the replaced one is archived, and its
     # engagements take no new pass. A draft with no `supersedes` is not an amendment.
     replaced = {}
@@ -4104,6 +4713,10 @@ class TenantAdministrationService:
   def _preflight_amendment(self, actor, account, tenant, row, copies):
     """Every check before the first write of an amendment's activation."""
     tenant_id = tenant["tenant_id"]
+    if drafts.authority(row):
+      self._refuse_third_party(row["nodes"], True)
+    self._refuse_undeclared_nodes(row["nodes"])
+    self._refuse_other_operators(row["nodes"], row["generated"].get("third_parties"))
     for entry in row["nodes"]:
       self._refuse_own_node(tenant_id, entry)
     self._assign_contract_nodes(account, tenant, row["nodes"], check_only=True)

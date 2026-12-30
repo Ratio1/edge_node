@@ -6,8 +6,10 @@ child's start-up (the node's own modules take seconds and hundreds of MB to impo
 from __future__ import annotations
 
 import json
+import os
 import logging
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -29,18 +31,27 @@ _ERROR_TYPE = re.compile(rb"(?:\w+\.)*(\w*(?:Error|Exception))(?::|$)")
 logger = logging.getLogger(__name__)
 
 
-def run_child(script, raw, timeout):
+def run_child(script, raw, timeout, *args):
   """`script` run as `python -I` with `raw` on stdin: the JSON object it prints, `{}` when it fails or prints anything
-  else. The child is killed after `timeout` seconds (`subprocess.TimeoutExpired`)."""
-  done = subprocess.run([sys.executable, "-I", str(script)], capture_output=True, timeout=timeout, input=raw)
-  if done.returncode == 0:
+  else. The child is killed after `timeout` seconds (`subprocess.TimeoutExpired`), and its process group with it,
+  so that no helper it started survives."""
+  with subprocess.Popen([sys.executable, "-I", str(script), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, start_new_session=True) as child:
     try:
-      return json.loads(done.stdout)
+      stdout, stderr = child.communicate(raw, timeout=timeout)
+    finally:
+      try:
+        os.killpg(child.pid, signal.SIGKILL)
+      except OSError:  # nothing left in the group
+        pass
+  if child.returncode == 0:
+    try:
+      return json.loads(stdout)
     except ValueError:
       pass
-  lines = done.stderr.strip().splitlines()
+  lines = stderr.strip().splitlines()
   kind = _ERROR_TYPE.match(lines[-1]) if lines else None
-  logger.warning("%s gave no verdict: return code %s, %s", Path(script).name, done.returncode,
+  logger.warning("%s gave no verdict: return code %s, %s", Path(script).name, child.returncode,
                  kind.group(1).decode() if kind else "no exception type")
   return {}
 

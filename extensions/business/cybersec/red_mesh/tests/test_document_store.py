@@ -28,7 +28,8 @@ class _Repo:
     self.puts.append(payload)
     return self.cid
 
-  def get_json(self, cid, *, secret=None):
+  def get_json(self, cid, *, secret=None, show_logs=None):
+    self.get_logs = show_logs
     if self.fail:
       raise RuntimeError("r1fs down")
     return self.stored.get(cid)
@@ -78,6 +79,11 @@ class TestR1fsDocumentStore(unittest.TestCase):
     self.assertIsNone(store.get("QmB"))
     self.assertIsNone(store.get("QmMissing"))
     self.assertIsNone(store.get(""))
+
+  def test_a_read_keeps_the_reference_out_of_the_node_log(self):
+    artifacts = _Repo(stored={"QmA": {"kind": "k"}})
+    R1fsDocumentStore(artifacts).get("QmA")
+    self.assertIs(artifacts.get_logs, False)
 
   def test_backend_failures_surface_as_store_errors(self):
     store = R1fsDocumentStore(_Repo(fail=True))

@@ -1489,7 +1489,9 @@ def announce_launch(
         # RM-165: the exclusions and declared source IPs, each only when the engagement has them.
         **{"engagement_" + key: engagement[key] for key in ("exclusions", "declared_source_ips") if key in engagement},
         # RM-165 stop-all: the generation this launch runs under (absent when the engagement was never stopped).
-        "engagement_stop_generation": engagement.get("stop_all_generation")} if engagement is not None else {}),
+        "engagement_stop_generation": engagement.get("stop_all_generation"),
+        # RM-382: absent for a contract.
+        "engagement_authority_basis": engagement.get("authority_basis")} if engagement is not None else {}),
     # RM-165: the bound target's pin, vhosts and CIDR expansion (after the exclusions) for the workers.
     **(target_snapshot(execution_context.to_dict()["asset_target"], (engagement or {}).get("exclusions"))
        if execution_context is not None else {}),
