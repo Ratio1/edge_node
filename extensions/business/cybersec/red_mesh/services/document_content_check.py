@@ -97,7 +97,8 @@ def _names(text, target):
   head = url.group() if url else compact
   brk = r"(?:(?<=[./:\-])\n)?"
   join = lambda part: brk.join(map(re.escape, part))
-  body = "(?i:%s)" % join(head) + (brk + join(compact[len(head):]) if compact[len(head):] else "")
+  # ASCII case only: Unicode folding reads a dotless i as `i`, which is another DNS name.
+  body = "(?ai:%s)" % join(head) + (brk + join(compact[len(head):]) if compact[len(head):] else "")
   pattern = r"(?<![\w.\-@])(?<![.\-@]\n)%s(?!/?[\w\-@]|\.\w|:\d)" % body
   return bool(compact) and re.search(pattern, text) is not None
 

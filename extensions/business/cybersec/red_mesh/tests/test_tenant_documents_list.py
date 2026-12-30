@@ -256,12 +256,16 @@ class TestContentCheck(_ListCase):
     self.assertEqual((checks[supporting_id], checks[generated["document_id"]]),
                      ({"status": "not_checkable"}, {"status": "unchecked"}))
 
-  def test_a_malformed_engagement_document_id_is_a_bad_request(self):
+  def test_a_malformed_document_id_is_a_bad_request(self):
     engagement_id = self.activated()
     for document_id in ("ed_bad", "ed_0", "x"):
       with self.subTest(document_id):
         refused(self, self.signature(engagement_id, document_id), 400, "invalid_request")
     refused(self, self.signature(engagement_id, "ed_99"), 404, "not_found")
+    for document_id in ("c_bad", "c_0", "c_1-other", "x"):
+      with self.subTest(document_id):
+        refused(self, self.signature("c_1", document_id), 400, "invalid_request")
+    refused(self, self.signature("c_1", "c_99"), 404, "not_found")
 
   def test_a_withdrawn_row_never_reads_the_result_of_the_same_bytes_added_again(self):
     engagement_id = self.activated()

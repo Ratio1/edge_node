@@ -129,6 +129,9 @@ class TestUrlCase(unittest.TestCase):
       with self.subTest(text=text):
         found = content.detect(f"In scope: {text}", content.AUTHORIZATION, [target])["targets_found"]
         self.assertEqual(found, [target] if named else [])
+    # A dotless i is another DNS name, though Unicode case folding would read it as `i`.
+    self.assertEqual(content.detect("In scope: https://cl\u0131ent.example.com", content.AUTHORIZATION,
+                                    ["https://client.example.com"])["targets_found"], [])
     self.assertEqual(content.detect("Host App.Example.com", content.AUTHORIZATION,
                                     ["app.example.com"])["targets_found"], ["app.example.com"])
 
@@ -425,6 +428,8 @@ class TestContentCheckFlow(_EngagementDraftCase):
           signed = ok(self, self.upload_pack(draft_id, build_signed(document())))
           sha = signed["document"]["document"]["sha256"]
           engagement_id = ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))["engagementId"]
+        before = self.engagement(tenant_id, engagement_id)["contentChecks"][sha]
+        self.assertEqual((before["state"], before["notCompared"]), ("unchecked", True))
         if gone:
           self.documents.envelopes.pop(block["ref"])
         check = ok(self, self.plugin.recheck_document_content(self.actor, tenant_id, engagement_id, sha))["contentCheck"]

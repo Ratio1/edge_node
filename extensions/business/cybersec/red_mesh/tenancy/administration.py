@@ -2190,6 +2190,9 @@ class TenantAdministrationService:
       ref = self._supporting_row(tenant_id, owner_id, document_id)
     elif tenant_contracts.valid_contract_id(owner_id):
       tenant, _ = self._platform_tenant(actor, tenant_id)
+      contract_id, dash, slot = document_id.partition("-")
+      if not tenant_contracts.valid_contract_id(contract_id) or (dash and slot not in _TENANT_DOCUMENT_KINDS[1:]):
+        raise AdministrationDenied(400, "invalid_request")
       ref = next((ref for owner, named, _, ref in self._contract_documents(tenant)
                   if (owner, named) == (owner_id, document_id)), None)
     else:
