@@ -14,7 +14,7 @@ from extensions.business.cybersec.red_mesh.services.tenant_contract import (
   ContractRefused, resolve_contract, resolve_draft_document, resolve_engagement_pack, resolve_tenant_contract_document)
 from extensions.business.cybersec.red_mesh.services.pdf_signature import verify_signed_pdf
 from extensions.business.cybersec.red_mesh.services.tenant_contract import document_signer
-from .signed_pdf_fixture import signed_variant
+from .signed_pdf_fixture import add_validation_data, signed_variant
 from .asset_fixture import pick
 from .engagement_fixture import legacy_plugin_engagement
 from .contract_fixture import FakeDocumentStore, envelope
@@ -435,6 +435,26 @@ class TestInUseAndDelete(_ContractSetCase):
                                     legal={"name": "Other SRL", "registration_id": "RO2", "signer_name": "A", "signer_role": "B"},
                                     contract=dict(held))
     refused(self, result, 409, "contract_in_use")
+
+  def test_the_same_signed_contract_under_other_validation_data_is_in_use(self):
+    full = add_validation_data(SIGNED_2)
+    for label, held, again, before_the_field in (("full after bare", SIGNED_2, full, False),
+                                                 ("bare after full", full, SIGNED_2, False),
+                                                 ("full after a row from before the field", SIGNED_2, full, True)):
+      with self.subTest(label):
+        self.setUp()
+        _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
+        contract_id = self.ready_contract(tenant_id, [SHARED_A], signed=held)
+        ok(self, self.activate_contract(tenant_id, contract_id))
+        ref = self.tenant_row(tenant_id)["contracts"][contract_id]["contract"]
+        self.assertEqual(ref["sha256"], hashlib.sha256(held).hexdigest())
+        self.assertEqual(self.documents.envelopes[ref["ref"]]["signed_sha256"], hashlib.sha256(SIGNED_2).hexdigest())
+        if before_the_field:
+          del self.documents.envelopes[ref["ref"]]["signed_sha256"]
+        next_id = ok(self, self.contract_draft(tenant_id))["contract_id"]
+        refused(self, self.upload_contract(tenant_id, next_id, raw=again), 409, "contract_in_use")
+        self.assertEqual(self.stored_contract(tenant_id, next_id)["state"], "missing")
+        ok(self, self.upload_contract(tenant_id, next_id, raw=SIGNED_3))
 
   def test_tenant_delete_lists_and_removes_every_contract_file_and_draft(self):
     tenant_id, contract_id = self.second_contract_tenant()

@@ -230,6 +230,20 @@ def _store(documents, filename, content_b64, uploaded_by, now_fn, *, refusal, en
   return {"store": documents.name, "ref": ref, **{key: envelope[key] for key in _REF_FIELDS}}
 
 
+def signed_hashes(documents, contracts):
+  """RM-410. `{sha256 of the file: sha256 of its signed part}` of the stored references `contracts`. An envelope from
+  before the field holds no more than the signed part, so its `sha256` is that. One that cannot be read refuses
+  (503): the duplicate guard must not pass what it could not compare."""
+  hashes = {}
+  for ref in contracts:
+    envelope = documents.get(ref["ref"]) if ref.get("store") == documents.name else None
+    if not isinstance(envelope, dict):
+      raise ContractRefused(503, "unavailable")
+    signed = envelope.get("signed_sha256")
+    hashes[ref["sha256"]] = signed if isinstance(signed, str) else ref["sha256"]
+  return hashes
+
+
 def resolve_contract(documents, ref):
   """The document reference for a stored contract, re-verified from its bytes (one-step path).
 
