@@ -5,10 +5,13 @@ from unittest.mock import patch
 
 from extensions.business.cybersec.red_mesh.attestation_v2.body import activation_key, document_key
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
+from extensions.business.cybersec.red_mesh.services import document_content_check
+from extensions.business.cybersec.red_mesh.tenancy import document_checks
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import (
   CstoreTenantAdministrationStore,
 )
 from extensions.business.cybersec.red_mesh.tenancy.engagement_drafts import SIGNED_PACK_TITLE
+from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
 from extensions.business.cybersec.red_mesh.tenancy.tenant_contracts import contract_no
 
 from .test_agreement_anchors import _AnchorCase
@@ -77,7 +80,7 @@ class TestRows(_ListCase):
     for row in rows:
       self.assertLessEqual(ROW_KEYS, set(row), row)
       self.assertLessEqual(set(row), ROW_KEYS | OPTIONAL_KEYS, row)
-      self.assertEqual(row["content_check"], {"status": "unchecked"})
+      self.assertEqual(set(row["content_check"]), {"status"})
       self.assertTrue(row["can_download"])
       self.assertIn("uploaded_by", row)
     self.assertFalse(keys_of(rows) & PRIVATE_KEYS)
@@ -205,6 +208,73 @@ class TestProof(_ListCase):
     reply = self.plugin.list_tenant_documents(self.actor, self.tenant_id)
     self.assertEqual(reply["anchorStatus"], "disabled")
     self.assertEqual({row["proof"]["status"] for row in ok(self, reply)["documents"]}, {"not_anchored"})
+
+
+class TestContentCheck(_ListCase):
+  def sha(self, owner_id, document_id):
+    return self.row(document_id, owner_id)["sha256"]
+
+  def record(self, owner_id, document_id, status, **result):
+    """A stored check result of the file, as a run of the check leaves it."""
+    sha256 = self.sha(owner_id, document_id)
+    files = document_checks.owner_files(self.repo, self.tenant_id, owner_id,
+                                        document_checks.owner_row(self.repo, self.tenant_id, owner_id))
+    targets = document_checks.targets_of(document_checks.owner_row(self.repo, self.tenant_id, owner_id))
+    result = {"status": status, "profile": "authorization", "found": [], "missing": [], "reason": None,
+              "targets_found": targets, "targets_missing": [], **result}
+    document_checks.record_result(self.repo, self.tenant_id, owner_id, sha256, files[sha256]["kind"], result)
+
+  def checks(self, owner_id, actor=None):
+    return {row["document_id"]: row["content_check"] for row in self.documents_of(actor) if row["owner_id"] == owner_id}
+
+  def test_each_row_reads_the_readers_state_and_a_role_without_documents_gets_no_more(self):
+    engagement_id = self.activated()
+    supporting_id = self.supporting(engagement_id, raw=PNG_A)
+    contract_supporting = self.supporting("c_1", raw=PNG_B)
+    self.record(engagement_id, "ed_1", "checked", missing=["testing_window"])
+    self.record(engagement_id, supporting_id, "not_checkable", reason="no_text")
+    expected = {"ed_1": {"status": "warnings"}, supporting_id: {"status": "not_checkable"}}
+    admin = self.checks(engagement_id)
+    self.assertEqual({document_id: admin[document_id] for document_id in expected}, expected)
+    self.assertEqual(self.checks(engagement_id, self.member(self.tenant_id)), admin)
+    # A contract's files are not checked.
+    self.assertEqual(set(map(json.dumps, self.checks("c_1").values())), {json.dumps({"status": "unchecked"})})
+    self.assertIn(contract_supporting, self.checks("c_1"))
+
+  def test_a_withdrawn_row_never_reads_the_result_of_the_same_bytes_added_again(self):
+    engagement_id = self.activated()
+    withdrawn_id = self.supporting(engagement_id, raw=PNG_A)
+    ok(self, self.withdraw(self.tenant_id, engagement_id, withdrawn_id))
+    live_id = self.supporting(engagement_id, raw=PNG_A)
+    self.record(engagement_id, live_id, "not_checkable", reason="no_text")
+    checks = self.checks(engagement_id)
+    self.assertEqual((checks[live_id], checks[withdrawn_id]), ({"status": "not_checkable"}, {"status": "unchecked"}))
+
+  def test_the_list_never_starts_a_check(self):
+    engagement_id = self.activated()
+    repository_writes = len(self.store.writes)
+    with patch.object(document_content_check, "run_check", side_effect=AssertionError("a check ran")) as run:
+      self.documents_of()
+    run.assert_not_called()
+    self.assertEqual(len(self.store.writes), repository_writes)
+    self.assertTrue(self.checks(engagement_id))
+
+  def test_an_unreadable_check_record_leaves_only_its_own_document_unavailable(self):
+    engagement_id = self.activated()
+    supporting_id = self.supporting(engagement_id, raw=PNG_A)
+    self.record(engagement_id, "ed_1", "checked", missing=["testing_window"])
+    self.record(engagement_id, supporting_id, "not_checkable", reason="no_text")
+    before = self.checks(engagement_id)
+    sha256 = self.sha(engagement_id, supporting_id)
+    real = CstoreTenantAdministrationStore.get
+
+    def get(store, kind, *ids):
+      if kind == document_checks.CHECK and ids[1] == sha256:
+        raise TenantStoreError("Invalid document check storage record")
+      return real(store, kind, *ids)
+    with patch.object(CstoreTenantAdministrationStore, "get", get):
+      self.assertEqual(self.checks(engagement_id), {**before, supporting_id: {"status": "unavailable"}})
+      self.assertEqual(self.row(supporting_id, engagement_id)["proof"]["status"], "queued")
 
 
 class TestSignature(_ListCase):

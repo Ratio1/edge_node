@@ -2066,6 +2066,15 @@ class TenantAdministrationService:
             "sha256": sha256, "uploaded_at": uploaded_at, "can_download": can_download, **more,
             "proof": {"status": "not_anchored"}, "content_check": {"status": "unchecked"}}
 
+  def _content_status(self, tenant_id, engagement, sha256, files):
+    """RM-111's `state` of one listed file, from the stored records; no check is started. `unavailable` when this
+    file's record cannot be read."""
+    try:
+      return document_checks.document_state(
+        self.store, tenant_id, engagement["engagement_id"], sha256, engagement, files)["state"]
+    except TenantStoreError:
+      return "unavailable"
+
   @_endpoint
   def list_tenant_documents(self, actor, tenant_id):
     """`proof_keys` holds, per row, the anchor event keys that are the file's own proof; the plugin reads the
@@ -2125,6 +2134,7 @@ class TenantAdministrationService:
                 **({"superseded_by": superseded_by} if superseded_by else {})}
       # The activation anchor names the signed pack's hash, so it is that file's own proof (`_attest_engagement`).
       pack = engagement_drafts.signed_pack(engagement["documents"])
+      first = len(rows)
       for document in engagement["documents"]:
         proof = (activation_key(tenant_id, engagement_id, 1) if document is pack
                  else document_key(engagement_id, document["document_id"], "activated"))
@@ -2132,6 +2142,12 @@ class TenantAdministrationService:
             document["title"], document["sha256"], document["uploaded_at"], documents_right,
             comment=document["comment"], engagement=parent, **file_facts(document))
       supporting(engagement_id, admin or documents_right, documents_right, engagement=parent)
+      # Contract files are not checked: their rows stay `unchecked`.
+      files = document_checks.owner_files(self.store, tenant_id, engagement_id, engagement,
+                                          stored_supporting.get(engagement_id, ()))
+      # A withdrawn row stays `unchecked`: the same bytes may be a live file again, and the result is that file's.
+      for row in (row for row in rows[first:] if "withdrawn" not in row):
+        row["content_check"] = {"status": self._content_status(tenant_id, engagement, row["sha256"], files)}
 
     order = sorted(range(len(rows)), key=lambda index: rows[index]["uploaded_at"], reverse=True)
     return {"tenant_id": tenant_id, "documents": [rows[index] for index in order],

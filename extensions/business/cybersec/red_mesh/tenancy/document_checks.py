@@ -103,9 +103,10 @@ def targets_of(row):
   return list(dict.fromkeys(filter(None, (target_of(asset) for asset in row["assets"]))))
 
 
-def owner_files(store, tenant_id, owner_id, row):
+def owner_files(store, tenant_id, owner_id, row, supporting=None):
   """`{sha256: file}` of the files of an owner that the check covers (never the generated pack):
-  `{ref, sha256, kind, signed_pack, mime, baseline}`; `ref` is the stored reference, `kind` the document kind."""
+  `{ref, sha256, kind, signed_pack, mime, baseline}`; `ref` is the stored reference, `kind` the document kind.
+  `supporting`: the owner's supporting rows, when the caller has read them already."""
   files = {}
 
   def add(ref, kind, **extra):
@@ -129,7 +130,7 @@ def owner_files(store, tenant_id, owner_id, row):
   for document in documents:
     if not (document["kind"] == "other" and document["sha256"] in generated):
       add(document, document["kind"], signed_pack=document["title"] == "Engagement pack")
-  for document in store.list_supporting_documents(tenant_id, owner_id):
+  for document in store.list_supporting_documents(tenant_id, owner_id) if supporting is None else supporting:
     if document["withdrawn"] is None:
       add(document, document["document_kind"])
   return files
