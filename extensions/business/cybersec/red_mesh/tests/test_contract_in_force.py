@@ -40,6 +40,7 @@ class TestContractInForce(_ContractSetCase):
     after = self.service.resolve_execution_admission(self.actor, tenant_id, second["engagementId"], "ea_1").to_dict()["engagement"]
     signed = self.repo.get("tenant", tenant_id)["contracts"]["c_2"]["contract"]
     self.assertEqual(after["authorization"]["document_sha256"], after["contract_sha256"])
+    self.assertNotIn("authority_basis", after)  # RM-382: a contract is the default and is not recorded
     self.assertEqual({key: after["authorization"]["document_" + key] for key in ("filename", "size_bytes")},
                      {key: signed[key] for key in ("filename", "size_bytes")})
     # A job admitted before the amendment keeps its stored `c_1` snapshot.

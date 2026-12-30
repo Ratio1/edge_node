@@ -265,6 +265,8 @@ class TestContentCheck(_ListCase):
     for document_id in ("c_bad", "c_0", "c_1-other", "x"):
       with self.subTest(document_id):
         refused(self, self.signature("c_1", document_id), 400, "invalid_request")
+    # Only the first contract has slot documents: on an amendment such an id is malformed, not merely absent.
+    refused(self, self.signature("c_2", "c_2-framework_agreement"), 400, "invalid_request")
     refused(self, self.signature("c_1", "c_99"), 404, "not_found")
 
   def test_a_withdrawn_row_never_reads_the_result_of_the_same_bytes_added_again(self):

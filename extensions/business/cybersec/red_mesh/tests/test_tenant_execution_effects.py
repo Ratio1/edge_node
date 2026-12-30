@@ -22,6 +22,13 @@ def context(target, engagement=True):
   })
 
 
+def test_the_model_test_job_config_keeps_the_authority_basis():
+  from extensions.business.cybersec.red_mesh.model_testing.artifacts import ModelTestJobConfig
+  stored = ModelTestJobConfig.from_dict({"job_type": "model_test", "engagement_authority_basis": "internal_authority"})
+  assert stored.to_dict()["engagement_authority_basis"] == "internal_authority"
+  assert "engagement_authority_basis" not in ModelTestJobConfig.from_dict({"job_type": "model_test"}).to_dict()
+
+
 def test_saved_network_target_is_derived_and_actual_override_denied_without_dns():
   from extensions.business.cybersec.red_mesh.tenancy.effective_targets import resolve_launch_target, validate_effective_config
   admission = context({"kind": "network", "address": "192.0.2.1"})
