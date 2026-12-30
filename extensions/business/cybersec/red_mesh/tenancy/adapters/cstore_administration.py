@@ -7,7 +7,7 @@ import json
 from ..ports import TenantStoreError, TenantStoreUnavailable
 from ..nodes import validate_node_assignment
 from ..engagements import validate_engagement
-from ..drafts import validate_tenant_draft
+from ..drafts import DraftInvalid, validate_tenant_draft
 from ..engagement_drafts import validate_engagement_draft
 from ..account_profile import validate_account_profile
 from ..super_tenant_branding import validate_super_tenant_branding
@@ -17,6 +17,7 @@ from ..tenant_assets import validate_tenant_asset
 from ..tenant_contracts import validate_tenant_contract_draft
 from ..supporting_documents import validate_supporting_document
 from ..document_checks import validate_document_check, validate_document_scope_check
+from ..node_operators import validate_node_operator
 
 MAX_ENUMERATED_RECORDS = 10000
 # RM-107 retired the tenant `asset` kind (the engagement owns its targets): a kind outside this list
@@ -35,7 +36,8 @@ MAX_ENUMERATED_RECORDS = 10000
 _KINDS = frozenset({"tenant", "receipt", "domain", "tenant_node", "integration", "engagement", "tenant_draft",
                     "engagement_draft", "super_tenant_profile", "tenant_asset", "tenant_contract_draft",
                     "super_tenant_branding", "super_tenant_integration", "account_profile", "supporting_document",
-                    "document_check", "document_scope_check"})
+                    "document_check", "document_scope_check",
+                     "node_operator"})
 
 
 class CstoreTenantAdministrationStore:
@@ -161,6 +163,11 @@ class CstoreTenantAdministrationStore:
         (validate_document_check if kind == "document_check" else validate_document_scope_check)(raw, ids)
       except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
         raise TenantStoreError("Invalid document check storage record") from exc
+    if kind == "node_operator":
+      try:
+        validate_node_operator(raw, ids)
+      except (DraftInvalid, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+        raise TenantStoreError("Invalid node operator storage record") from exc
     return raw
 
   def put(self, kind, *ids, record):
@@ -316,6 +323,10 @@ class CstoreTenantAdministrationStore:
     rows = list(self._rows("supporting_document", ((ids, raw) for ids, raw in self._fields("supporting_document", tenant_id)
                                                    if owner_id is None or ids[0:2] == [tenant_id, owner_id]), self._validate))
     return sorted(rows, key=lambda row: (row["uploaded_at"], row["document_id"]))
+
+  def list_node_operators(self):
+    """RM-407. Every node's declaration; a malformed one fails the read closed."""
+    return [self._validate(raw, "node_operator", ids) for ids, raw in self._fields("node_operator")]
 
   def list_tenant_drafts(self):
     """RM-109. Every draft of the namespace; a malformed one fails the read closed."""

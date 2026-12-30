@@ -20,7 +20,7 @@ from extensions.business.cybersec.red_mesh.services.tenant_contract import docum
 from .signed_pdf_fixture import signed_variant
 from .asset_fixture import pick, register_asset
 from .engagement_fixture import legacy_document, legacy_plugin_engagement
-from .contract_fixture import envelope
+from .contract_fixture import declare_nodes, envelope
 from .test_tenant_drafts import (GENERATED_AT, PLAN, PNG, SCHEDULE_PDF, TENANCY_HKEY, _ActivationCase, ok, refused,
                                  snapshot_of)
 
@@ -429,6 +429,7 @@ class TestEngagementDraftDocuments(_EngagementDraftCase):
     parent = self.create()["draft_id"]
     engagement_draft_id = self.child(parent)["engagement_draft_id"]
     other = [{"node_address": "Node-Z", "mode": "private"}]
+    declare_nodes(self.repo, "Node-Z")
     refused(self, self.generate_pack_raw(engagement_draft_id, snapshot_of(other, contractId="c_1")), 409, "draft_changed")
     refused(self, self.generate_pack_raw(engagement_draft_id, snapshot_of(PLAN, contractId="c_2")), 409, "draft_changed")
     refused(self, self.generate_pack_raw(engagement_draft_id, snapshot_of(PLAN)), 409, "draft_changed")

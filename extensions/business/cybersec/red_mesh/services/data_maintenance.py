@@ -75,7 +75,7 @@ _PER_JOB = (
 _TENANCY_KINDS = ("tenant", "receipt", "domain", "tenant_node", "engagement", "tenant_draft",
                   "engagement_draft", "super_tenant_profile", "tenant_asset", "tenant_contract_draft",
                   "super_tenant_branding", "super_tenant_integration", "account_profile",
-                  "supporting_document")
+                  "supporting_document", "node_operator")
 # Graybox credentials that job configs held inline before they moved to an encrypted secret file.
 # Such a config is stored under the engine's fixed default secret, so its bytes are as good as
 # plaintext: it is withheld from the backup (owner, 2026-09-29: no plaintext credential leaves the node).
@@ -455,7 +455,8 @@ class Inventory:
     except Exception:
       return OLD, "unrecognized"
     if kind in ("tenant_draft", "super_tenant_profile", "super_tenant_branding", "super_tenant_integration",
-                "account_profile"):
+                "account_profile", "node_operator"):
+      # RM-407: a node's declaration is keyed by its address, not a tenant.
       # RM-109: a draft has no tenant; its id is not one, so the related-tenant check below would
       # call every draft an orphan. Current while the store reads it, never orphan or old_tenant.
       # RM-110: the same for the deployment's one super-tenant profile row; RM-134 its branding row;

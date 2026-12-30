@@ -425,6 +425,12 @@ def terms_stale(terms, generated, nodes, internal=False):
   return generated.get("terms") != printed_terms(terms, nodes, internal)
 
 
+def valid_third_parties(value):
+  """RM-407: the `{node address: third party name}` a pack printed."""
+  return (isinstance(value, dict) and bool(value)
+          and all(valid_node_address(address) and nonempty_text(name) for address, name in value.items()))
+
+
 def valid_generated(value, with_nodes=False):
   """The `generated` block: the stored ref of the unsigned pack plus its baseline stamps, or null.
   RM-127: `with_nodes` (the tenant contract) also allows `nodes`, the non-empty node plan the pack
@@ -433,24 +439,28 @@ def valid_generated(value, with_nodes=False):
   (absent on a pack from before RM-343 and when no node's IP was known; `normalize_nodes` is untouched, the plan
   is not the IP). And `term`, the contract dates it was made for (absent on an older pack). RM-404: and `terms`, the
   `contract_terms` it printed (absent when the draft had none). RM-382: and `testing_authorizer`, the one an
-  internal authority record printed (absent on a contract)."""
+  internal authority record printed (absent on a contract). RM-407: and `third_parties`, `{address: name}` of the
+  nodes it printed a third-party operator for (absent when it printed the Provider for all)."""
   nodes = isinstance(value, dict) and with_nodes and "nodes" in value
   note = nodes and "note" in value
   node_ips = nodes and "node_ips" in value
   term = isinstance(value, dict) and with_nodes and "term" in value
   terms = nodes and "terms" in value
   person = nodes and "testing_authorizer" in value
+  third = nodes and "third_parties" in value
   return (value is None
           or (isinstance(value, dict) and set(value) == {*DOC_REF_KEYS, *_GENERATED_FIELDS, *(("nodes",) if nodes else ()),
                                                           *(("note",) if note else ()), *(("node_ips",) if node_ips else ()),
                                                           *(("term",) if term else ()), *(("terms",) if terms else ()),
-                                                          *(("testing_authorizer",) if person else ())}
+                                                          *(("testing_authorizer",) if person else ()),
+                                                          *(("third_parties",) if third else ())}
               and (not nodes or (bool(value["nodes"]) and _same(normalize_nodes, value["nodes"])))
               and (not note or (value["note"] is not None and _same(normalize_note, value["note"])))
               and (not node_ips or valid_node_ips(value["node_ips"], value["nodes"]))
               and (not term or _valid_term(value["term"]))
               and (not terms or _same(normalize_contract_terms, value["terms"]))
               and (not person or _same(normalize_testing_authorizer, value["testing_authorizer"]))
+              and (not third or valid_third_parties(value["third_parties"]))
               and valid_doc_ref({key: value[key] for key in DOC_REF_KEYS})
               and value["mime"] == "application/pdf" and valid_digest(value["snapshot_sha256"])
               and all(_nonempty_text(value[key]) for key in ("generated_at", "generated_by"))))

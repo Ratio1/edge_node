@@ -9,7 +9,8 @@ from uuid import uuid4
 
 from extensions.business.cybersec.red_mesh.services import data_maintenance
 from .signed_pdf_fixture import signed_variant
-from .contract_fixture import install_contract
+from .contract_fixture import declare_nodes, install_contract
+from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
 from .test_execution_binding_models import binding_payload
 from .test_framework_manifest import static_dir
 from .test_tenant_administration import FakeAdministrationStore
@@ -782,6 +783,11 @@ class TestDataMaintenance(unittest.TestCase):
     del self.storage.data[(TENANCY, tenant)]
     self.assertEqual(self.scan()[(TENANCY, override)]["class"], "current")
 
+  def test_a_node_operator_declaration_is_current(self):
+    declare_nodes(CstoreTenantAdministrationStore(self.storage, "deployment"), "node-a")
+    row = self.scan()[(TENANCY, json.dumps(["node_operator", "deployment", "node-a"], separators=(",", ":")))]
+    self.assertEqual((row["class"], row["reason"]), ("current", ""))
+
   def test_a_tenant_activated_from_a_draft_is_current_with_all_its_files(self):
     # RM-109 phase 3: the receipt carries the draft id; tenant and receipt name three documents.
     # RM-110: and the contract's generated baseline, whose file the draft row names too.
@@ -798,6 +804,7 @@ class TestDataMaintenance(unittest.TestCase):
     self.plugin._document_store = lambda: documents
     self.storage.account("acme.admin")
     request = str(uuid4())
+    declare_nodes(CstoreTenantAdministrationStore(self.storage, "deployment"), "node-a")
     draft_id = self.plugin.create_tenant_draft(self.actor, request, "Acme", ["nis2"])["data"]["draft_id"]
     self.assertTrue(self.plugin.update_tenant_draft(self.actor, draft_id, {
       "domain_id": "acme", "initial_admin_id": "acme.admin",

@@ -3,7 +3,7 @@ import unittest
 from uuid import uuid4
 
 from .test_tenant_administration import FakeAdministrationStore
-from .contract_fixture import contract_terms, install_attestation, install_contract
+from .contract_fixture import contract_terms, declare_nodes, install_attestation, install_contract
 from extensions.business.cybersec.red_mesh.tenancy.administration import TenantAdministrationService
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_identity import CstoreAuthAccountReader
@@ -181,6 +181,7 @@ class TestDeploymentNodeReads(unittest.TestCase):
     self.owner = FakeAdministrationStore()
     self.store = CstoreTenantAdministrationStore(self.owner, "deployment")
     self.peers = ["0xai_rm4", "0xai_rm3"]
+    declare_nodes(self.store, *self.peers)
     self.netmon = NETMON
     self.service = TenantAdministrationService(
       CstoreAuthAccountReader(self.owner), self.store,
