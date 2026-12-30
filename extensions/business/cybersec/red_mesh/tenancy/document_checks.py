@@ -10,7 +10,7 @@ import re
 
 from .assets import normalize_name
 from .drafts import _nonempty_text
-from .engagement_drafts import valid_engagement_draft_id, valid_tenant_id
+from .engagement_drafts import BASELINE_PREFIX, SIGNED_PACK_TITLE, valid_engagement_draft_id, valid_tenant_id
 from .engagements import DOCUMENT_KINDS, valid_engagement_id
 
 CHECK = "document_check"
@@ -125,10 +125,10 @@ def owner_files(store, tenant_id, owner_id, row):
   # The generated pack is what activation wrote next to the signed one: named by the hash in its comment.
   documents = row["documents"]
   generated = {document["comment"].rpartition(" ")[2] for document in documents
-               if document["title"] == "Engagement pack" and document["comment"].startswith("baseline sha256 ")}
+               if document["title"] == SIGNED_PACK_TITLE and document["comment"].startswith(BASELINE_PREFIX)}
   for document in documents:
     if not (document["kind"] == "other" and document["sha256"] in generated):
-      add(document, document["kind"], signed_pack=document["title"] == "Engagement pack")
+      add(document, document["kind"], signed_pack=document["title"] == SIGNED_PACK_TITLE)
   for document in store.list_supporting_documents(tenant_id, owner_id):
     if document["withdrawn"] is None:
       add(document, document["document_kind"])

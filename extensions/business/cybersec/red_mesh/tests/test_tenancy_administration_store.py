@@ -175,6 +175,16 @@ class TestAdministrationStore(unittest.TestCase):
             "receipt", "alice", "request", record=record)
     self.assertEqual(owner.records, {})
 
+  def test_deleted_rows_do_not_count_against_the_enumeration_cap(self):
+    owner = Store()
+    store = CstoreTenantAdministrationStore(owner, "deployment-a")
+    store.put("receipt", "alice", "request", record={})
+    hkey, key = next(iter(owner.records))
+    rows = {key: owner.records[(hkey, key)], **{f"deleted-{number}": None for number in range(3)}}
+    with patch.object(owner, "chainstore_hgetall", return_value=rows), patch(
+        "extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration.MAX_ENUMERATED_RECORDS", 1):
+      self.assertEqual(store.list_tenants(), [])
+
   def test_enumeration_never_truncates_and_surfaced_storage_errors_are_typed(self):
     owner = Store()
     store = CstoreTenantAdministrationStore(owner, "deployment-a")

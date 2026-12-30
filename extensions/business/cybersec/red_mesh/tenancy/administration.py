@@ -468,6 +468,7 @@ class TenantAdministrationService:
       # RM-343: a pack IP that has drifted refuses before the marker, receipt, reservation or tenant is written;
       # `activate_tenant` checks again, since the IP can drift between the two calls.
       generated = terms.get("contract_generated") or {}
+      self._refuse_third_party(generated.get("nodes") or [], bool(drafts.authority(terms)))
       self._refuse_undeclared_nodes(generated.get("nodes") or [])
       self._refuse_other_operators(generated.get("nodes") or [], generated.get("third_parties"))
       self._refuse_node_ip_drift(generated.get("nodes") or [], generated.get("node_ips") or {})
@@ -594,6 +595,8 @@ class TenantAdministrationService:
         admin = self._initial_admin(receipt["initial_admin_id"], receipt["initial_admin_generation"])
         if TenantMembership("tenant_admin", receipt["tenant_id"]) not in admin.tenant_memberships:
           raise AdministrationDenied(409, "initial_admin_required")
+      self._refuse_third_party(_contract_nodes(tenant),
+                               bool(_record_authority(tenant, tenant_contracts.FIRST_CONTRACT_ID)))
       self._refuse_undeclared_nodes(_contract_nodes(tenant))
       self._refuse_other_operators(_contract_nodes(tenant), (tenant.get("contract_generated") or {}).get("third_parties"))
       self._refuse_node_ip_drift(_contract_nodes(tenant), self._contract_lineage(tenant, _contract_in_force(tenant))[3])
@@ -612,12 +615,26 @@ class TenantAdministrationService:
     if refused:
       raise AdministrationDenied(409, "node_operator_required", nodes=refused)
 
+  def _refuse_third_party(self, nodes, internal):
+    """RM-407: for a client's first contract (`contract_amendment_required`, contract 4.2 and 4.5) and for an internal
+    authority record in any version (`third_party_not_allowed`, record 3.4): neither takes a third-party node."""
+    reason = "internal_record" if internal else "first_contract"
+    third = [{"nodeAddress": entry["node_address"], "reason": reason} for entry in nodes
+             if (self.store.get("node_operator", entry["node_address"]) or {}).get("operator") == "third_party"]
+    if third:
+      raise AdministrationDenied(409, "third_party_not_allowed" if internal else "contract_amendment_required",
+                                 nodes=third)
+
   def _refuse_other_operators(self, nodes, printed):
-    """RM-407: `draft_changed`, naming each planned node whose recorded operator is not the one the document prints
+    """RM-407: `node_operator_required` for a node with no record (a pack older than the declarations), else
+    `draft_changed`, naming each planned node whose recorded operator is not the one the document prints
     (`printed`: `{address: third party name}`, None or an absent address for the Provider). Never asked of an active
     contract or engagement. Inside the lock of the write it guards."""
     changed = node_operators.differences([entry["node_address"] for entry in nodes], printed or {},
                                          lambda address: self.store.get("node_operator", address))
+    undeclared = [node for node in changed if node["reason"] == "undeclared"]
+    if undeclared:
+      raise AdministrationDenied(409, "node_operator_required", nodes=undeclared)
     if changed:
       raise AdministrationDenied(409, "draft_changed", nodes=changed)
 
@@ -646,6 +663,10 @@ class TenantAdministrationService:
     if not checked and tenant is not None:
       checked = [assignment for assignment in self.store.list_node_assignments(tenant_id)
                  if assignment["active"] is True and not assignment.get("draining")]
+    bound = self._bound_record(row)
+    internal = bool(bound and bound[1])
+    if internal or tenant is None:  # a tenant draft's child is of the first contract
+      self._refuse_third_party(checked, internal)
     if gate:
       self._refuse_undeclared_nodes(checked)
     if tenant is not None:
@@ -2319,6 +2340,8 @@ class TenantAdministrationService:
       raise AdministrationDenied(400, "ineligible_node")
     # RM-407: an assignment the tenant already holds is only answered.
     if self._assignment_conflict(tenant_id, node_address, mode or "shared")[0] != "assigned":
+      if _record_authority(tenant, _contract_in_force(tenant)):
+        self._refuse_third_party([{"node_address": node_address}], True)
       self._refuse_undeclared_nodes([{"node_address": node_address}])
       # Reached only without a node list: a third party needs an amendment that names it.
       self._refuse_operators_outside_contract(tenant, _contract_in_force(tenant), [node_address])
@@ -3182,6 +3205,7 @@ class TenantAdministrationService:
     if not valid_doc_ref(document) or document["uploaded_by"] != account.account_id:
       raise AdministrationDenied(400, "contract_invalid" if kind == "contract" else "document_invalid")
     if kind == "contract":
+      self._refuse_third_party(previous["nodes"], bool(drafts.authority(previous)))
       self._refuse_other_operators(previous["nodes"], (previous["items"][kind]["generated"] or {}).get("third_parties"))
     row = previous
     replaced = row["items"][kind]["document"]
@@ -3868,6 +3892,8 @@ class TenantAdministrationService:
       raise AdministrationDenied(409, "draft_changed")
     authority = drafts.authority(row)
     self._refuse_other_authority(json.loads(snapshot), authority)
+    if authority or not contract_id:  # a client's further contracts are amendments
+      self._refuse_third_party(nodes, bool(authority))
     self._refuse_undeclared_nodes(nodes)
     third_parties = self._snapshot_third_parties(snapshot)
     self._refuse_other_operators(nodes, third_parties)
@@ -4038,6 +4064,9 @@ class TenantAdministrationService:
     if engagement_draft_id:  # RM-407: again, under the lock of this write
       self._refuse_engagement_operators(previous, nodes or [], third_parties)
     else:
+      internal = bool(drafts.authority(previous))
+      if internal or draft_id:
+        self._refuse_third_party(nodes or [], internal)
       self._refuse_undeclared_nodes(nodes or [])
       self._refuse_other_operators(nodes or [], third_parties)
     replaced = slot["generated"]["ref"] if slot["generated"] is not None else None
@@ -4528,6 +4557,8 @@ class TenantAdministrationService:
     replaced = previous["document"]
     if replaced is not None and self._draft_named(tenant_id, contract_id):
       raise AdministrationDenied(409, "contract_draft_in_use")
+    if drafts.authority(previous):
+      self._refuse_third_party(previous["nodes"], True)
     self._refuse_other_operators(previous["nodes"], (previous["generated"] or {}).get("third_parties"))
     row = {**previous, "state": "signed", "document": dict(document)}
     return {"draft": self._write_tenant_contract_draft(row, account),
@@ -4631,6 +4662,8 @@ class TenantAdministrationService:
   def _preflight_amendment(self, actor, account, tenant, row, copies):
     """Every check before the first write of an amendment's activation."""
     tenant_id = tenant["tenant_id"]
+    if drafts.authority(row):
+      self._refuse_third_party(row["nodes"], True)
     self._refuse_undeclared_nodes(row["nodes"])
     self._refuse_other_operators(row["nodes"], row["generated"].get("third_parties"))
     for entry in row["nodes"]:
