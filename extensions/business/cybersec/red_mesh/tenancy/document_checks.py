@@ -10,7 +10,8 @@ import re
 
 from .assets import normalize_name
 from .drafts import _nonempty_text
-from .engagement_drafts import BASELINE_PREFIX, SIGNED_PACK_TITLE, valid_engagement_draft_id, valid_tenant_id
+from .engagement_drafts import (BASELINE_PREFIX, SIGNED_PACK_TITLE, SNAPSHOT_PREFIX, valid_engagement_draft_id,
+                                valid_tenant_id)
 from .engagements import DOCUMENT_KINDS, valid_engagement_id
 
 CHECK = "document_check"
@@ -103,6 +104,12 @@ def targets_of(row):
   return list(dict.fromkeys(filter(None, (target_of(asset) for asset in row["assets"]))))
 
 
+def generated_packs(documents):
+  """The sha256 of the generated pack(s) activation wrote next to the signed one: named by the hash in its comment."""
+  return {document["comment"].rpartition(" ")[2] for document in documents
+          if document["title"] == SIGNED_PACK_TITLE and document["comment"].startswith(BASELINE_PREFIX)}
+
+
 def owner_files(store, tenant_id, owner_id, row, supporting=None):
   """`{sha256: file}` of the files of an owner that the check covers (never the generated pack):
   `{ref, sha256, kind, signed_pack, mime, baseline}`; `ref` is the stored reference, `kind` the document kind.
@@ -123,13 +130,18 @@ def owner_files(store, tenant_id, owner_id, row, supporting=None):
     for document in row.get("carried_documents", []):
       add(document, document["kind"])
     return files
-  # The generated pack is what activation wrote next to the signed one: named by the hash in its comment.
   documents = row["documents"]
-  generated = {document["comment"].rpartition(" ")[2] for document in documents
-               if document["title"] == SIGNED_PACK_TITLE and document["comment"].startswith(BASELINE_PREFIX)}
+  generated = generated_packs(documents)
+  baselines = {}
   for document in documents:
-    if not (document["kind"] == "other" and document["sha256"] in generated):
-      add(document, document["kind"], signed_pack=document["title"] == SIGNED_PACK_TITLE)
+    if document["kind"] == "other" and document["sha256"] in generated:
+      baselines[document["sha256"]] = {"ref": document["ref"], "sha256": document["sha256"],
+                                       "snapshot_sha256": document["comment"].removeprefix(SNAPSHOT_PREFIX)}
+  for document in documents:
+    if document["sha256"] not in baselines or document["kind"] != "other":
+      signed = document["title"] == SIGNED_PACK_TITLE
+      add(document, document["kind"], signed_pack=signed,
+          baseline=baselines.get(document["comment"].rpartition(" ")[2]) if signed else None)
   for document in store.list_supporting_documents(tenant_id, owner_id) if supporting is None else supporting:
     if document["withdrawn"] is None:
       add(document, document["document_kind"])
@@ -153,11 +165,16 @@ def _outdated(owner_id, row, sha256, scope):
           and scope["baseline"]["sha256"] != (slot["generated"] or {}).get("sha256"))
 
 
-def needs_check(store, tenant_id, owner_id, sha256, row, kind):
-  """True when the file was never checked as this kind, or its targets were not checked for this owner."""
+def needs_check(store, tenant_id, owner_id, sha256, row, kind, compare=False):
+  """True when the file was never checked as this kind, or its targets were not checked for this owner. With
+  `compare` (it has a generated pack), also when no comparison with it is stored."""
   check = store.get(CHECK, tenant_id, sha256, kind)
   if check is None or check["status"] == "unchecked":
     return True
+  if compare and check["status"] == "checked":
+    scope = store.get(SCOPE_CHECK, tenant_id, owner_id, sha256)
+    if scope is None or scope["baseline"] is None:
+      return True
   if check["status"] == "checked" and _outdated(owner_id, row, sha256, store.get(SCOPE_CHECK, tenant_id, owner_id, sha256)):
     return True
   targets = targets_of(row) if check["status"] == "checked" and check["profile"] == "authorization" else []
@@ -175,7 +192,7 @@ def document_state(store, tenant_id, owner_id, sha256, row=None, files=None):
   `state` is `unchecked`, `not_checkable`, `no_warnings`, `warnings` or `confirmed`. `row` and `files`
   (`owner_row`, `owner_files`) spare a caller reading many files the same reads."""
   answer = {"state": "unchecked", "profile": None, "reason": None, "found": [], "missing": [], "targetsFound": [],
-            "targetsMissing": [], "baseline": None, "checkedAt": None, "confirmation": None}
+            "targetsMissing": [], "baseline": None, "checkedAt": None, "confirmation": None, "notCompared": False}
   row = owner_row(store, tenant_id, owner_id) if row is None else row
   if row is None:
     return answer
@@ -192,6 +209,8 @@ def document_state(store, tenant_id, owner_id, sha256, row=None, files=None):
                   "matches": baseline["matches"], "addedLines": baseline["added_lines"], "sha256": baseline["sha256"],
                   "snapshotSha256": baseline["snapshot_sha256"]})
   stale = outdated
+  # A file with a generated pack that was never compared with it must not read clean.
+  not_compared = check["status"] == "checked" and baseline is None and files[sha256]["baseline"] is not None
   if check["status"] == "checked" and check["profile"] == "authorization" and (targets := targets_of(row)):
     scope = _scope_of(store, tenant_id, owner_id, sha256, targets)
     # Checked against other targets than the owner holds now: that result says nothing.
@@ -203,13 +222,14 @@ def document_state(store, tenant_id, owner_id, sha256, row=None, files=None):
   if confirmation is not None and confirmation["text_sha256"] is not None:
     if confirmation["text_sha256"] not in files:
       confirmation = None
+  answer["notCompared"] = not_compared
   warned = bool(answer["missing"] or answer["targetsMissing"] or (baseline is not None and not baseline["matches"]))
   if confirmation is not None:
     answer.update(state="confirmed", confirmation=_confirmation_dto(confirmation))
   elif check["status"] == "not_checkable":
     answer["state"] = "not_checkable"
   elif check["status"] == "checked":
-    answer["state"] = "warnings" if warned else "unchecked" if stale else "no_warnings"
+    answer["state"] = "warnings" if warned else "unchecked" if stale or not_compared else "no_warnings"
   return answer
 
 

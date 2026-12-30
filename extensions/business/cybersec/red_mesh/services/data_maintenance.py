@@ -188,6 +188,8 @@ class Inventory:
     self._namespace = namespace
     self._read_json = read_json
     self._tenancy_hkey = json.dumps(["redmesh", "tenancy", 1, namespace], separators=(",", ":"))
+    # RM-111: the content-check records, their own hkey with the same field form.
+    self._check_hkey = json.dumps(["redmesh", "tenancy-checks", 1, namespace], separators=(",", ":"))
     # RM-120: the compliance key space (framework maturity self-assessments), its own hkey.
     self._compliance = CstoreComplianceStore(owner, namespace)
     self._compliance_hkey = self._compliance.hkey
@@ -216,7 +218,7 @@ class Inventory:
     self.rows(hkey)[field] = value
     self._files.pop((hkey, field), None)
     self._owed.pop((hkey, field), None)
-    if hkey == self._tenancy_hkey:
+    if hkey in (self._tenancy_hkey, self._check_hkey):
       self._tenancy = None
       self._live = None
 
@@ -255,7 +257,7 @@ class Inventory:
   def _tenancy_fields(self):
     if self._tenancy is None:
       self._tenancy = []
-      for field, value in self.rows(self._tenancy_hkey).items():
+      for field, value in (*self.rows(self._tenancy_hkey).items(), *self.rows(self._check_hkey).items()):
         try:
           decoded = json.loads(field) if isinstance(field, str) else None
         except (ValueError, RecursionError):
@@ -321,7 +323,7 @@ class Inventory:
     names.append(f"{self._instance}:demo:attest")  # RM-345: each Demo (job, event) already sent
     # RM-127: each node's self-published public IP, keyed by the node's address.
     names.append(f"{self._instance}:node_info")
-    names.extend([self._tenancy_hkey, self._compliance_hkey, self._account_hkey])
+    names.extend([self._tenancy_hkey, self._check_hkey, self._compliance_hkey, self._account_hkey])
     names.extend(sorted(self.ledgers()))
     return names
 
@@ -551,7 +553,7 @@ class Inventory:
     for suffix, kind, prefixed in _PER_JOB:
       if hkey == self._instance + suffix:
         return self._per_job_class(field, value, kind, prefixed)
-    if hkey == self._tenancy_hkey:
+    if hkey in (self._tenancy_hkey, self._check_hkey):
       for name, kind, ids, _ in self._tenancy_fields():
         if name == field:
           if kind is None:

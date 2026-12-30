@@ -75,6 +75,7 @@ def signed_pack(documents):
                if document["kind"] == "agreement" and document["title"] == SIGNED_PACK_TITLE), None)
 # The signed pack's comment names the generated pack it was signed from (activation writes it).
 BASELINE_PREFIX = "baseline sha256 "
+SNAPSHOT_PREFIX = "snapshot sha256 "
 
 
 def reserved_title(title):

@@ -2,6 +2,7 @@
 import copy
 import json
 import unittest
+from uuid import uuid4
 from unittest.mock import patch
 
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import (
@@ -174,6 +175,21 @@ class TestAdministrationStore(unittest.TestCase):
           CstoreTenantAdministrationStore(owner, namespace).put(
             "receipt", "alice", "request", record=record)
     self.assertEqual(owner.records, {})
+
+  def test_check_records_do_not_count_against_the_tenancy_cap(self):
+    owner = Store()
+    store = CstoreTenantAdministrationStore(owner, "deployment-a")
+    store.put("receipt", "alice", "request", record={})
+    tenant_id, sha256 = "tn_" + str(uuid4()), "a" * 64
+    for owner_id in ("en_" + str(uuid4()), "en_" + str(uuid4())):
+      store.put("document_scope_check", tenant_id, owner_id, sha256, record={
+        "tenant_id": tenant_id, "engagement_id": owner_id, "sha256": sha256, "found_targets": [],
+        "missing_targets": [], "baseline": None, "checked_at": "2026-12-30T00:00:00Z"})
+    with patch("extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration."
+               "MAX_ENUMERATED_RECORDS", 1):
+      self.assertEqual(store.list_tenants(), [])
+      # A tenant delete still finds every one of them, however many there are.
+      self.assertEqual(len(store.tenant_record_ids("document_scope_check", tenant_id)), 2)
 
   def test_deleted_rows_do_not_count_against_the_enumeration_cap(self):
     owner = Store()

@@ -241,6 +241,28 @@ class TestContentCheck(_ListCase):
     self.assertEqual(set(map(json.dumps, self.checks("c_1").values())), {json.dumps({"status": "unchecked"})})
     self.assertIn(contract_supporting, self.checks("c_1"))
 
+  def test_the_generated_pack_reads_unchecked_when_its_bytes_are_also_a_supporting_document(self):
+    draft_id = self.signed_draft(self.tenant_id, [PNG_B])
+    ok(self, self.update_child(draft_id, {"document": {"state": "missing"}}))
+    self.generate_pack(draft_id, raw=b"%PDF-1.7\n%the generated pack\n%%EOF\n")
+    ok(self, self.upload_pack(draft_id))
+    ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))
+    engagement_id = "en_" + draft_id[4:]
+    generated, = [row for row in self.documents_of() if row["owner_id"] == engagement_id
+                  and row["source"] == "engagement_document" and row["title"] == "Generated engagement pack (unsigned)"]
+    supporting_id = self.supporting(engagement_id, raw=b"%PDF-1.7\n%the generated pack\n%%EOF\n")
+    self.record(engagement_id, supporting_id, "not_checkable", reason="no_text")
+    checks = self.checks(engagement_id)
+    self.assertEqual((checks[supporting_id], checks[generated["document_id"]]),
+                     ({"status": "not_checkable"}, {"status": "unchecked"}))
+
+  def test_a_malformed_engagement_document_id_is_a_bad_request(self):
+    engagement_id = self.activated()
+    for document_id in ("ed_bad", "ed_0", "x"):
+      with self.subTest(document_id):
+        refused(self, self.signature(engagement_id, document_id), 400, "invalid_request")
+    refused(self, self.signature(engagement_id, "ed_99"), 404, "not_found")
+
   def test_a_withdrawn_row_never_reads_the_result_of_the_same_bytes_added_again(self):
     engagement_id = self.activated()
     withdrawn_id = self.supporting(engagement_id, raw=PNG_A)

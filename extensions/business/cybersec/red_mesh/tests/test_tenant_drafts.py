@@ -1420,6 +1420,18 @@ class TestContractTerms(_ActivationCase):
   def terms_snapshot(self, draft_id, terms=TERMS):
     return snapshot_of(self.stored(draft_id)["nodes"], terms=printed_terms(terms))
 
+  def test_a_boolean_or_fraction_in_the_snapshot_is_not_the_stored_number(self):
+    draft_id = self.create()["draft_id"]
+    terms = {**TERMS, "payment_days": 1, "liability_cap_eur": 1}
+    ok(self, self.update(draft_id, {"legal": dict(LEGAL), "nodes": PLAN, "contract_terms": terms,
+                                    "items": {"contract": {"effective_from": "2026-11-01"}}}))
+    for key in ("paymentDays", "liabilityCapEur"):
+      for value in (True, 1.0):
+        with self.subTest(key=key, value=value):
+          refused(self, self.generate(draft_id, snapshot=snapshot_of(PLAN, terms={**printed_terms(terms), key: value})),
+                  409, "draft_changed")
+    ok(self, self.generate(draft_id, snapshot=self.terms_snapshot(draft_id, terms)))
+
   def test_terms_are_stored_with_defaults_and_a_row_without_them_has_no_key(self):
     draft_id = self.create()["draft_id"]
     self.assertNotIn("contract_terms", ok(self, self.plugin.get_tenant_draft(self.actor, draft_id)))

@@ -121,6 +121,18 @@ class TestDetection(unittest.TestCase):
       self.assertEqual((result["status"], result.get("missing")), ("checked", []), language)
 
 
+class TestUrlCase(unittest.TestCase):
+  def test_a_url_matches_its_host_without_case_and_its_path_with_case(self):
+    target = "https://app.example.com/admin?Key=a"
+    for text, named in (("HTTPS://App.Example.COM/admin?Key=a", True), ("https://app.example.com/Admin?Key=a", False),
+                        ("https://app.example.com/admin?key=a", False), ("https://app.example.com/admin?Key=A", False)):
+      with self.subTest(text=text):
+        found = content.detect(f"In scope: {text}", content.AUTHORIZATION, [target])["targets_found"]
+        self.assertEqual(found, [target] if named else [])
+    self.assertEqual(content.detect("Host App.Example.com", content.AUTHORIZATION,
+                                    ["app.example.com"])["targets_found"], ["app.example.com"])
+
+
 class TestBoundedExtraction(unittest.TestCase):
   def reason(self, raw):
     result = content.run_check(raw, content.AUTHORIZATION)
@@ -402,6 +414,25 @@ class TestContentCheckFlow(_EngagementDraftCase):
     self.assertEqual((check["baseline"]["matches"], check["baseline"]["addedLines"], check["state"]),
                      (False, 1, "warnings"))
     self.assertNotIn("10.0.0.0/8", json.dumps(check))
+
+  def test_a_draft_signed_with_no_stored_comparison_is_compared_after_activation_or_says_not_compared(self):
+    _, tenant_id = self.active_tenant()
+    for gone in (False, True):
+      with self.subTest(gone=gone):
+        draft_id = self.filled(tenant_id)
+        block = self.generate_pack(draft_id, raw=document(extra=[f"Clause the signed copy lacks {gone}"]))
+        with patch.object(content, "run_check", side_effect=RuntimeError):  # before the check existed
+          signed = ok(self, self.upload_pack(draft_id, build_signed(document())))
+          sha = signed["document"]["document"]["sha256"]
+          engagement_id = ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))["engagementId"]
+        if gone:
+          self.documents.envelopes.pop(block["ref"])
+        check = ok(self, self.plugin.recheck_document_content(self.actor, tenant_id, engagement_id, sha))["contentCheck"]
+        if gone:
+          self.assertEqual((check["state"], check["baseline"], check["notCompared"]), ("unchecked", None, True))
+        else:
+          self.assertEqual((check["state"], check["baseline"]["matches"], check["baseline"]["sha256"],
+                            check["notCompared"]), ("warnings", False, block["sha256"], False))
 
   def test_another_owners_matching_comparison_of_the_same_pack_does_not_clear_a_mismatch(self):
     _, tenant_id = self.active_tenant()

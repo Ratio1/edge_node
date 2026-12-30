@@ -16,6 +16,7 @@ from .test_framework_manifest import static_dir
 from .test_tenant_administration import FakeAdministrationStore
 
 TENANCY = '["redmesh","tenancy",1,"deployment"]'
+CHECKS = '["redmesh","tenancy-checks",1,"deployment"]'
 COMPLIANCE = '["redmesh","tenancy-compliance",1,"deployment"]'
 JOBS = "jobs"
 
@@ -799,7 +800,7 @@ class TestDataMaintenance(unittest.TestCase):
     store.put("document_scope_check", scope, owner_id, sha, record={
       "tenant_id": scope, "engagement_id": owner_id, "sha256": sha, "found_targets": [], "missing_targets": [],
       "baseline": None, "checked_at": "2026-12-30T00:00:00Z"})
-    return [(TENANCY, json.dumps([kind, "deployment", *ids], separators=(",", ":")))
+    return [(CHECKS, json.dumps([kind, "deployment", *ids], separators=(",", ":")))
             for kind, ids in (("document_check", (scope, sha, "agreement")),
                               ("document_scope_check", (scope, owner_id, sha)))]
 

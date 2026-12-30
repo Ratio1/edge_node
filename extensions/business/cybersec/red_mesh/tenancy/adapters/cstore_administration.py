@@ -38,6 +38,9 @@ _KINDS = frozenset({"tenant", "receipt", "domain", "tenant_node", "integration",
                     "super_tenant_branding", "super_tenant_integration", "account_profile", "supporting_document",
                     "document_check", "document_scope_check",
                      "node_operator"})
+# RM-111: the check records grow with every checked file, so they have their own hash: they never count against
+# the cap of the hash that tenant reads and deletes load.
+_CHECK_KINDS = frozenset({"document_check", "document_scope_check"})
 
 
 class CstoreTenantAdministrationStore:
@@ -74,7 +77,8 @@ class CstoreTenantAdministrationStore:
         or kind not in _KINDS or not ids
         or any(not isinstance(value, str) or not value.strip() for value in ids)):
       raise TenantStoreError("Invalid tenant storage binding")
-    hkey = json.dumps(["redmesh", "tenancy", 1, self._namespace], separators=(",", ":"))
+    hkey = json.dumps(["redmesh", "tenancy-checks" if kind in _CHECK_KINDS else "tenancy", 1, self._namespace],
+                      separators=(",", ":"))
     key = json.dumps([kind, self._namespace, *ids], separators=(",", ":"))
     return hkey, key
 
@@ -243,34 +247,36 @@ class CstoreTenantAdministrationStore:
         rows.append(decoded)
     return rows
 
-  def _records(self):
-    hkey, _ = self._location("tenant", ("enumeration",))
+  def _records(self, kind="tenant"):
+    hkey, _ = self._location(kind, ("enumeration",))
     try:
       records = self._owner.chainstore_hgetall(hkey=hkey)
     except Exception as exc:
       raise TenantStoreUnavailable("Tenant storage cannot be enumerated") from exc
     # Deleted fields (None) do not count against the cap.
-    if not isinstance(records, dict) or sum(raw is not None for raw in records.values()) > MAX_ENUMERATED_RECORDS:
+    # The check hash is not capped: only delete, activation and maintenance read it whole, and they need every row.
+    if not isinstance(records, dict) or (kind not in _CHECK_KINDS
+        and sum(raw is not None for raw in records.values()) > MAX_ENUMERATED_RECORDS):
       raise TenantStoreUnavailable("Tenant storage enumeration is unavailable")
     if self._lenient and None in records.values():
-      listed = self._listed()  # a field deleted since is not listed any more; one still listed failed to read
+      listed = self._listed(kind)  # a field deleted since is not listed any more; one still listed failed to read
       records = {key: raw for key, raw in records.items() if raw is not None or key in listed}
       if records and all(raw is None for raw in records.values()):
         raise TenantStoreUnavailable("Tenant storage cannot be read")
     return records
 
-  def _listed(self):
+  def _listed(self, kind="tenant"):
     try:
-      return set(self._owner.chainstore_hkeys(hkey=self._location("tenant", ("enumeration",))[0]))
+      return set(self._owner.chainstore_hkeys(hkey=self._location(kind, ("enumeration",))[0]))
     except Exception as exc:
       raise TenantStoreUnavailable("Tenant storage cannot be enumerated") from exc
 
   def unread(self, kind, *ids):
     """True when a row `get` answered None for is still listed: its read failed."""
-    return self._location(kind, ids)[1] in self._listed()
+    return self._location(kind, ids)[1] in self._listed(kind)
 
   def _fields(self, kind, tenant_id=None, node_address=None):
-    for key, raw in self._records().items():
+    for key, raw in self._records(kind).items():
       # A deleted record (RM-107 `delete`) is a tombstone, not a row.
       if raw is None and not self._lenient:
         continue
